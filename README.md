@@ -66,3 +66,40 @@ Success prints `OK 19 objects, centres within 0.01 mm`. The script deletes every
 ## What comes later
 
 Drop tests, more shapes, a smoke preview, an OpenFOAM airflow export, and strength or temperature all read this same build file. None of them becomes the source of truth. See [docs/PLAN.md](docs/PLAN.md).
+
+## Physics slice (branch physics-slice-20261211)
+
+Setup once (PowerShell, then open a new window):
+
+```text
+setx FORGECAD_BLENDER "C:\Program Files\Blender Foundation\Blender 5.3\blender.exe"
+setx FORGECAD_WSL_DISTRO "Ubuntu-22.04"
+```
+
+OpenFOAM ESI v2606 must be installed in that WSL distribution (`openfoam2606-default` from
+dl.openfoam.com; see docs/HANDOVER.md).
+
+The forge_v2 chain (run from the repository folder):
+
+```text
+python -m forgecad check examples/forge_v2.json
+python -m forgecad simulate stability examples/forge_v2.json
+python -m forgecad simulate thermal examples/forge_v2.json --cell-mm 20 --iterations 1000
+& $env:FORGECAD_BLENDER --factory-startup --background --python scripts/show_build.py -- out/forge_v2/thermal/forge_v2.json --color-by temperature_c --render out/forge_v2_temperature.png
+& $env:FORGECAD_BLENDER --python scripts/show_build.py -- out/forge_v2/thermal/forge_v2.json --color-by temperature_c
+python -m forgecad draw examples/forge_v2.json
+```
+
+Each simulation writes `out/<build>/<sim>/<build>.json` (the input with `state` filled in) and
+`report.txt`. The thermal case itself lives in WSL at `~/forgecad_cases/<build>`.
+`--color-by` accepts any numeric state field (`temperature_c` = cell-volume mean,
+`temperature_max_c`, `max_translation_mm`, ...): blue = lowest, red = highest, grey = no value.
+
+### What each simulation can and cannot predict (slice)
+
+- Stability: rigid bricks under gravity in Bullet for 2 s. It says whether a stack stands or
+  tips. It knows nothing about mortar, thermal expansion or cracking.
+- Thermal: a coarse steady airflow + heat run with the fire as a uniform heat source in the
+  coke bed. It gives a first idea of where the heat goes. It has no radiation and no
+  chemistry, and uses constant material properties, so gas and bed peak temperatures are far
+  too high and brick temperatures are rough. Treat its numbers as trends, not values.

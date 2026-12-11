@@ -1,3 +1,59 @@
+# Physics slice handover (2026-12-11, branch physics-slice-20261211)
+
+A one-hour, bare-minimum slice through every physics stage, built and run on the target
+Windows 11 PC (Blender 5.3.1, OpenFOAM ESI v2606 in WSL Ubuntu-22.04). Not pushed.
+The full specification this slice follows is the physics prompt (schema 3.1, gates 4 and 5).
+
+## What works (seen running on the PC)
+
+1. Schema and shapes: `props` on entries; part `material` may be a key into
+   `parts/materials.json` (SI; converted in `model.resolve_material`); new shapes
+   `box_with_hole`, `tube`, `granular_bed` in `forgecad/shapes/solids.py`;
+   `examples/forge_v2.json`. `python -m forgecad check examples/forge_v2.json` gives 22
+   entries, bounds 578 x 858 x 344 mm, 35 contacts, 0 overlaps, 75.413 kg. A tube through
+   A2 without a hole is reported as an overlap (test).
+2. Stability: `python -m forgecad simulate stability BUILD` runs `scripts/stability_run.py` in
+   Blender Bullet (2 s, 60 fps, 20 substeps, friction sqrt(mu)), writes poses.json, merges into
+   `out/<build>/stability/<build>.json`. forge_v2: STABLE, max 0.034 mm, 0.000 deg; coke bed,
+   tuyere and blower omitted (bed is granular; tuyere and blower touch no movable entry).
+3. Thermal: `python -m forgecad simulate thermal BUILD --cell-mm 20 --iterations 1000` writes
+   a chtMultiRegionSimpleFoam case (forgecad/simulate/foamfiles.py), copies it to
+   `~/forgecad_cases/<build>` in WSL, runs blockMesh, topoSet, createPatch, splitMeshRegions,
+   topoSet -region gas (bed zone), the solver, writeCellCentres/writeCellVolumes, and writes
+   `state.temperature_c` (cell-volume mean), `state.temperature_max_c` and `gas_samples`.
+   Regions gas / firebrick_dense / steel_s235; kOmegaSST; DarcyForchheimer bed
+   (d 7.97e5, f 845) plus scalarSemiImplicitSource h = 9531.7 W; inlet 585.3 mm2 at 4.746 m/s.
+   forge_v2 at 20 mm: 77,400 cells, 1000 iterations, 144 s solve; final initial residuals
+   about 5e-5 (Ux), 1.3e-4 (h), 3.5e-4 (p_rgh).
+4. Viewing: `scripts/show_build.py BUILD --color-by FIELD [--render PNG]` colours objects by a
+   numeric state field (obj.color + Workbench OBJECT colour), blue low, red high, grey none.
+5. Tests: tests/test_physics.py (forge_v2 gate, tube-without-hole overlap, stability stable;
+   stability skips when FORGECAD_BLENDER is missing).
+
+## UNVERIFIED or crude (do these next)
+
+- No radiation. The spec's viewFactor route (multiRegionHeaterRadiation) is not implemented.
+  Without it the bed/gas peak reaches about 3220 C, which is not physical. Add viewFactor
+  radiation first; it is the biggest error.
+- Energy balance is NOT computed (gate: within 2 %). Add postProcess wallHeatFlux and
+  boundary enthalpy flux.
+- Constant properties (air cp 1093, mu 3.62e-5; brick k 1.0; steel k 45 as a mid value).
+  The spec asks for janafThermo / temperature-dependent properties.
+- Validation builds (plates_gas, slab_heat) and the 10 mm refinement are not done.
+- Inlet handling covers only "blower feeds a tube that crosses the domain"; the
+  blower-outlet-face case is not written. Domain-face rules: only ground wall at z = 0 and
+  "open" elsewhere; solids crossing the domain get a zeroGradient (adiabatic) face.
+- Per-entry results use the entry's snapped bounding box filtered by region, so a box with a
+  hole and a tube are treated as their bounding boxes there.
+- Shapes: geometry tests use bounding boxes except the exact tube-in-coaxial-hole radial test;
+  drawing and Blender show tubes and holes as boxes; no per-shape ray test, no cylinder mesh;
+  show_build --check does not yet compare mesh volume or bounds. CYLINDER collision for tubes
+  is coded but not exercised (the tuyere is omitted in forge_v2).
+- Not run as a pytest test: thermal (takes minutes). No gas_samples arrows in Blender, no
+  sheet legend for result fields. docs/RESEARCH.md, DECISIONS.md, PLAN.md not updated.
+- Mass of granular beds uses material voidage and particle density; centre of gravity of a
+  box with an off-centre hole uses the box centre.
+
 # ForgeCAD handover
 
 Written 11 December 2026, and updated the same day when the open-work list was closed. No commit has been made. This folder has no git repository; do not run `git init`. Do not edit `fixtures/`. Do not regenerate the golden file. Do not delete `forge-engine.blend` or `forge-engine.blend1` unless the owner says so.

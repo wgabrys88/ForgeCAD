@@ -25,6 +25,12 @@ standard library only and never imports bpy.
 & $env:FORGECAD_BLENDER --python scripts/forgecad_live.py -- examples/forge_v2.json --start
 ```
 
+To open Blender as a normal window at a fixed place instead of maximised, add `--window-geometry <x> <y> <width> <height>` (pixels, x and y from the bottom-left corner of the screen), for example:
+
+```powershell
+& $env:FORGECAD_BLENDER --window-geometry 553 0 1371 1031 --python scripts/forgecad_live.py -- examples/forge_v2.json --start
+```
+
 In Blender the sidebar (N) opens on Item: the ForgeCAD live panel has Start and Stop (--start presses Start for you; Esc or Stop ends it). What happens:
 
 - Bullet rigid bodies run live: 150 coke lumps pour into the firebox and settle. Bricks, the

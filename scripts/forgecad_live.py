@@ -52,7 +52,7 @@ def overlay():
     blf.shadow(0, 3, 0.0, 0.0, 0.0, 1.0)
     blf.color(0, 1.0, 1.0, 1.0, 1.0)
     for i, line in enumerate(STATE["status"].split(" | ")):
-        blf.position(0, 60, h - 80 - i * 22, 0)
+        blf.position(0, 60, h - 140 - i * 22, 0)
         blf.draw(0, line)
 
 

@@ -31,6 +31,14 @@ To open Blender as a normal window at a fixed place instead of maximised, add `-
 & $env:FORGECAD_BLENDER --window-geometry 553 0 1371 1031 --python scripts/forgecad_live.py -- examples/forge_v2.json --start
 ```
 
+The viewport opens at the camera set by `LIVE_VIEW` in `forgecad/config.py` (target x y z in metres, rotation quaternion w x y z, distance in metres), the same for any furnace. Override it per launch by adding `--view x y z qw qx qy qz dist` after the JSON path, for example:
+
+```powershell
+& $env:FORGECAD_BLENDER --window-geometry 553 0 1371 1031 --python scripts/forgecad_live.py -- examples/forge_v2.json --start --view 0.3827 0.1598 0.1842 0.60512 0.30997 0.33432 0.65267 0.9163
+```
+
+To read the camera you have now: save the file in Blender (Ctrl+S), then run `blender -b your.blend --python-expr "import bpy; r=[a for a in bpy.context.window_manager.windows[0].screen.areas if a.type=='VIEW_3D'][0].spaces.active.region_3d; print(*r.view_location, *r.view_rotation, r.view_distance)"` and paste the eight numbers after `--view` or into `LIVE_VIEW`.
+
 In Blender the sidebar (N) opens on Item: the ForgeCAD live panel has Start and Stop (--start presses Start for you; Esc or Stop ends it). What happens:
 
 - Bullet rigid bodies run live: 150 coke lumps pour into the firebox and settle. Bricks, the

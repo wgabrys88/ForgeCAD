@@ -25,6 +25,7 @@ ARGS = sys.argv[sys.argv.index("--") + 1 :] if "--" in sys.argv else ["examples/
 BUILD = str((Path.cwd() / ARGS[0]).resolve())
 VERIFY = "--verify" in ARGS
 START = VERIFY or "--start" in ARGS
+VIEW = [float(v) for v in ARGS[ARGS.index("--view") + 1 : ARGS.index("--view") + 9]] if "--view" in ARGS else config.LIVE_VIEW
 STATE = {"stop": False, "status": "idle"}
 
 
@@ -111,8 +112,10 @@ class Live:
                     sp = area.spaces.active
                     sp.shading.type = "SOLID"
                     sp.shading.color_type = "OBJECT"
-                    sp.region_3d.view_location = (0.29, 0.05, 0.15)
-                    sp.region_3d.view_distance = 1.9
+                    sp.region_3d.view_perspective = "PERSP"
+                    sp.region_3d.view_location = VIEW[:3]
+                    sp.region_3d.view_rotation = VIEW[3:7]
+                    sp.region_3d.view_distance = VIEW[7]
 
     def set_label(self, text):
         STATE["status"] = text

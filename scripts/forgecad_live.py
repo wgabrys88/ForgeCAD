@@ -1,6 +1,6 @@
 """ForgeCAD live co-simulation for Blender 5.3 (UI). Run:
     blender --python scripts/forgecad_live.py -- examples/forge_v2.json
-then press Start in the 3D View sidebar (N) > ForgeCAD. Bullet runs live; each tick the
+then press Start in the 3D View sidebar (N) > Item > ForgeCAD live (or add --start to auto-start). Bullet runs live; each tick the
 current positions go to forgecad.simulate.live (OpenFOAM in WSL, worker thread) and the
 temperatures and air tracers come back. Esc or Stop ends it."""
 
@@ -24,6 +24,7 @@ from show_build import build_scene, clear_objects  # noqa: E402
 ARGS = sys.argv[sys.argv.index("--") + 1 :] if "--" in sys.argv else ["examples/forge_v2.json"]
 BUILD = str((Path.cwd() / ARGS[0]).resolve())
 VERIFY = "--verify" in ARGS
+START = VERIFY or "--start" in ARGS
 STATE = {"stop": False, "status": "idle"}
 
 
@@ -160,6 +161,7 @@ class Live:
     def apply(self, res):
         if "error" in res:
             self.set_label("simulator error: " + res["error"][-200:])
+            print("ERROR", res["error"], flush=True)
             return
         for name, t in res["entries"].items():
             bpy.data.objects[name].color = heat(t)
@@ -212,7 +214,7 @@ class FORGECAD_OT_stop(bpy.types.Operator):
 class FORGECAD_PT_live(bpy.types.Panel):
     bl_space_type = "VIEW_3D"
     bl_region_type = "UI"
-    bl_category = "ForgeCAD"
+    bl_category = "Item"
     bl_label = "ForgeCAD live"
 
     def draw(self, context):
@@ -228,7 +230,7 @@ for cls in (FORGECAD_OT_live, FORGECAD_OT_stop, FORGECAD_PT_live):
 
 
 def _verify():
-    """--verify: start the loop, move the tuyere after tick 2, screenshot after tick 4, quit."""
+    """--start: just start the loop. --verify: start the loop, move the tuyere after tick 2, screenshot after tick 4, quit."""
     win = bpy.context.window_manager.windows[0]
     area = next(a for a in win.screen.areas if a.type == "VIEW_3D")
     region = next(r for r in area.regions if r.type == "WINDOW")
@@ -237,7 +239,7 @@ def _verify():
         area.spaces.active.show_region_ui = True
         with bpy.context.temp_override(window=win, area=area, region=region):
             bpy.ops.forgecad.live_start("INVOKE_DEFAULT")
-        return 1.0
+        return 1.0 if VERIFY else None
     if LIVE.session.ticks >= 4 and LIVE.thread is not None:
         shot = ROOT / "out" / "live_loop.png"
         with bpy.context.temp_override(window=win, area=area, region=region):
@@ -248,5 +250,5 @@ def _verify():
     return 1.0
 
 
-if VERIFY:
+if START:
     bpy.app.timers.register(_verify, first_interval=3.0)

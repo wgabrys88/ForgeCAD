@@ -22,10 +22,10 @@ standard library only and never imports bpy.
 ## Live co-simulation (the main way to use it)
 
 ```text
-& $env:FORGECAD_BLENDER --python scripts/forgecad_live.py -- examples/forge_v2.json
+& $env:FORGECAD_BLENDER --python scripts/forgecad_live.py -- examples/forge_v2.json --start
 ```
 
-In Blender press N, open the ForgeCAD tab, press Start (Esc or Stop ends it). What happens:
+In Blender the sidebar (N) opens on Item: the ForgeCAD live panel has Start and Stop (--start presses Start for you; Esc or Stop ends it). What happens:
 
 - Bullet rigid bodies run live: 150 coke lumps pour into the firebox and settle. Bricks, the
   tuyere and the blower are kinematic, so you can grab and move them (G) while it runs and

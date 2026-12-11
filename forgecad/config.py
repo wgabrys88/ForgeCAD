@@ -3,7 +3,7 @@
 import os
 
 BLENDER = os.environ.get("FORGECAD_BLENDER", "")
-WSL_DISTRO = os.environ.get("FORGECAD_WSL_DISTRO", "")
+WSL_DISTRO = os.environ.get("FORGECAD_WSL_DISTRO", "Ubuntu-22.04")
 OPENFOAM_BASHRC = "/usr/lib/openfoam/openfoam2606/etc/bashrc"
 CASES = "~/forgecad_cases"
 

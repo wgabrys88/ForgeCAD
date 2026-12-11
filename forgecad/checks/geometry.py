@@ -6,6 +6,7 @@ import math
 
 from forgecad.quat import conjugate, is_identity, rotate
 from forgecad.shapes import get_shape
+from forgecad.shapes.solids import tube_hole_relation
 from forgecad.vec import add, centre, cross, dot, length, scale, sub
 
 TOL_MM = 0.01
@@ -30,7 +31,10 @@ def bounds_mm(build) -> tuple[float, float, float]:
 
 
 def entry_mass_kg(entry) -> float:
-    volume = get_shape(entry.part.shape).volume(entry.part, entry)
+    shape = get_shape(entry.part.shape)
+    if hasattr(shape, "mass_kg"):
+        return shape.mass_kg(entry)
+    volume = shape.volume(entry.part, entry)
     return entry.part.material.density * volume
 
 
@@ -91,6 +95,9 @@ def contact_pairs(build) -> set[frozenset[str]]:
 
 
 def _relation(a, b) -> tuple[str, float | None]:
+    special = tube_hole_relation(a, b, TOL_MM)
+    if special is not None:
+        return special
     if is_identity(a.rotation) and is_identity(b.rotation):
         return _aabb_relation(a, b)
     return _sat_relation(a, b)

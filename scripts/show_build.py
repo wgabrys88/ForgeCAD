@@ -23,6 +23,8 @@ def main(argv: list[str]) -> None:
     parser.add_argument("--check", action="store_true")
     parser.add_argument("--expect-count", type=int)
     parser.add_argument("--part", default=None)
+    parser.add_argument("--color-by", default=None, help="numeric state field, e.g. temperature_max_c")
+    parser.add_argument("--render", default=None, help="write a PNG and exit")
     parsed = parser.parse_args(args)
     path = Path(parsed.build)
     part_path = Path(parsed.part) if parsed.part else default_part_path()
@@ -30,9 +32,16 @@ def main(argv: list[str]) -> None:
         build = load_build(path, default_part=part_path)
     except (OSError, ValueError) as exc:
         _fail(str(exc))
-    _clear_objects()
-    _build_scene(build)
+    clear_objects()
+    build_scene(build)
+    if parsed.color_by:
+        _color_by(build, parsed.color_by)
+    if parsed.render:
+        _render(build, parsed.render)
+        return
     if not parsed.check:
+        if parsed.color_by:
+            bpy.app.timers.register(_viewport_object_colors, first_interval=0.5)
         return
     count = len(build.boxes)
     objects = list(bpy.data.objects)
@@ -56,12 +65,12 @@ def main(argv: list[str]) -> None:
     print(f"OK {count} objects, centres within 0.01 mm")
 
 
-def _clear_objects() -> None:
+def clear_objects() -> None:
     for obj in list(bpy.data.objects):
         bpy.data.objects.remove(obj, do_unlink=True)
 
 
-def _build_scene(build) -> None:
+def build_scene(build) -> None:
     scene = bpy.context.scene
     scene.unit_settings.system = "METRIC"
     scene.unit_settings.scale_length = 1.0
@@ -81,6 +90,67 @@ def _build_scene(build) -> None:
         obj.rotation_quaternion = entry.rotation
         obj.data.materials.append(_material(build, entry, materials))
         scene.collection.objects.link(obj)
+
+
+def _color_by(build, field: str) -> None:
+    values = {e.name: e.state[field] for e in build.boxes if isinstance(e.state.get(field), (int, float))}
+    lo, hi = min(values.values()), max(values.values())
+    print(f"colour by {field}: blue {lo:.1f} -> red {hi:.1f} (grey = no value)")
+    for obj in bpy.data.objects:
+        if obj.name not in values:
+            obj.color = (0.6, 0.6, 0.6, 0.25)
+            continue
+        t = (values[obj.name] - lo) / (hi - lo) if hi > lo else 1.0
+        obj.color = _ramp(t)
+        obj[field] = values[obj.name]
+
+
+def _ramp(t: float) -> tuple[float, float, float, float]:
+    stops = [(0.0, (0.05, 0.1, 0.9)), (0.33, (0.0, 0.8, 0.9)), (0.66, (1.0, 0.85, 0.0)), (1.0, (0.9, 0.05, 0.0))]
+    for (t0, c0), (t1, c1) in zip(stops, stops[1:]):
+        if t <= t1:
+            s = (t - t0) / (t1 - t0)
+            return (*[a + (b - a) * s for a, b in zip(c0, c1)], 1.0)
+    return (*stops[-1][1], 1.0)
+
+
+def _viewport_object_colors():
+    for window in bpy.context.window_manager.windows:
+        for area in window.screen.areas:
+            if area.type == "VIEW_3D":
+                shading = area.spaces.active.shading
+                shading.type = "SOLID"
+                shading.color_type = "OBJECT"
+                area.spaces.active.clip_end = 100.0
+    return None
+
+
+def _render(build, png: str) -> None:
+    scene = bpy.context.scene
+    scene.render.engine = "BLENDER_WORKBENCH"
+    scene.display.shading.color_type = "OBJECT"
+    scene.display.shading.light = "STUDIO"
+    scene.render.resolution_x = 1400
+    scene.render.resolution_y = 1000
+    xs = [c for e in build.boxes for c in (e.x, e.x + e.dx)]
+    ys = [c for e in build.boxes for c in (e.y, e.y + e.dy)]
+    zs = [c for e in build.boxes for c in (e.z, e.z + e.dz)]
+    centre = ((min(xs) + max(xs)) / 2000, (min(ys) + max(ys)) / 2000, (min(zs) + max(zs)) / 2000)
+    span = max(max(xs) - min(xs), max(ys) - min(ys), max(zs) - min(zs)) / 1000
+    target = bpy.data.objects.new("target", None)
+    target.location = centre
+    scene.collection.objects.link(target)
+    cam = bpy.data.objects.new("camera", bpy.data.cameras.new("camera"))
+    cam.location = (centre[0] - 1.3 * span, centre[1] - 1.0 * span, centre[2] + 1.3 * span)
+    track = cam.constraints.new("TRACK_TO")
+    track.target = target
+    track.track_axis = "TRACK_NEGATIVE_Z"
+    track.up_axis = "UP_Y"
+    scene.collection.objects.link(cam)
+    scene.camera = cam
+    scene.render.filepath = str(Path(png).resolve())
+    bpy.ops.render.render(write_still=True)
+    print(f"rendered {png}")
 
 
 def _material(build, entry, cache):

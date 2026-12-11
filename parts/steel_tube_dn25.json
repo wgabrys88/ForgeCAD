@@ -1,0 +1,7 @@
+{
+  "name": "steel_tube_dn25",
+  "shape": "tube",
+  "outer_diameter_mm": 33.7,
+  "wall_mm": 3.2,
+  "material": "steel_s235"
+}

@@ -1,0 +1,6 @@
+{
+  "name": "blower_box",
+  "shape": "box",
+  "size": [100, 200, 100],
+  "material": "blower_housing"
+}

@@ -27,6 +27,7 @@ _ENTRY_KEYS = {
     "phantom",
     "part",
     "state",
+    "props",
     "rotation",
     "color",
     "edge",
@@ -45,10 +46,11 @@ class Material:
 class Part:
     name: str
     shape: str
-    size: tuple[float, float, float]
+    size: tuple[float, float, float] | None
     material: Material
     extra: dict = field(default_factory=dict)
     path: Path | None = None
+    material_ref: str | None = None
 
 
 @dataclass
@@ -65,6 +67,7 @@ class Entry:
     label_at: str | None = None
     phantom: bool = False
     state: dict = field(default_factory=dict)
+    props: dict = field(default_factory=dict)
     rotation: tuple[float, float, float, float] = IDENTITY
     part_ref: str | None = None
     color: str | None = None
@@ -108,12 +111,12 @@ def load_part(path: Path | str) -> Part:
     data = json.loads(path.read_text(encoding="utf-8"))
     if not isinstance(data, dict):
         raise ValueError(f"{path} is not a part object")
-    size = tuple(float(v) for v in data["size"])
-    if len(size) != 3:
+    size = tuple(float(v) for v in data["size"]) if "size" in data else None
+    if size is not None and len(size) != 3:
         raise ValueError(f"{path} size must have three lengths")
     material = data.get("material", {})
-    if not isinstance(material, dict) or "density" not in material:
-        raise ValueError(f"{path} material needs a density")
+    material_ref = material if isinstance(material, str) else None
+    material = resolve_material(path.parent, material)
     shape = data.get("shape", "box")
     get_shape(shape)
     return Part(
@@ -127,19 +130,41 @@ def load_part(path: Path | str) -> Part:
         ),
         extra={k: v for k, v in data.items() if k not in _PART_KEYS},
         path=path,
+        material_ref=material_ref,
     )
+
+
+def load_materials(folder: Path) -> dict:
+    return json.loads((folder / "materials.json").read_text(encoding="utf-8"))
+
+
+def resolve_material(folder: Path, material) -> dict:
+    """The one place where material units are converted: a string key into
+    materials.json (SI, rho kg/m3) becomes {name, density kg/mm3, ...SI values}.
+    An object material keeps its density and gains SI values from a matching alias."""
+    if isinstance(material, str):
+        data = dict(load_materials(folder)[material])
+        return {"name": material, "density": data["rho"] * 1e-9, **data}
+    if not isinstance(material, dict) or "density" not in material:
+        raise ValueError("material needs a density")
+    library = folder / "materials.json"
+    if library.is_file():
+        for key, data in load_materials(folder).items():
+            if material.get("name") in data.get("aliases", []):
+                return {**data, **material, "key": key}
+    return material
 
 
 def save_part(part: Part, path: Path | str) -> None:
     path = Path(path)
-    material = {"name": part.material.name, "density": part.material.density}
-    material.update(part.material.extra)
+    material = part.material_ref or {"name": part.material.name, "density": part.material.density, **part.material.extra}
     payload = {
         "name": part.name,
         "shape": part.shape,
-        "size": [_num(v) for v in part.size],
         "material": material,
     }
+    if part.size is not None:
+        payload["size"] = [_num(v) for v in part.size]
     payload.update(part.extra)
     path.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
 
@@ -215,7 +240,11 @@ def _load_entry(raw: dict, resolve) -> Entry:
         raise ValueError(f"Part {raw.get('name', '?')} size must be positive")
     part_ref = raw.get("part")
     part = resolve(part_ref if isinstance(part_ref, str) else None)
-    if not _is_permutation(size, part.size, SIZE_TOL_MM):
+    props = raw.get("props", {})
+    shape = get_shape(part.shape)
+    if hasattr(shape, "check_size"):
+        shape.check_size(raw.get("name", "?"), size, part, props)
+    elif not _is_permutation(size, part.size, SIZE_TOL_MM):
         sx, sy, sz = part.size
         raise ValueError(
             f"Part {raw.get('name', '?')} size "
@@ -241,6 +270,7 @@ def _load_entry(raw: dict, resolve) -> Entry:
         label_at=raw.get("label_at"),
         phantom=bool(raw.get("phantom", False)),
         state=dict(state),
+        props=dict(props),
         rotation=rotation,
         part_ref=part_ref if isinstance(part_ref, str) else None,
         color=raw.get("color"),
@@ -270,6 +300,8 @@ def _dump_entry(entry: Entry) -> dict:
         raw["color"] = entry.color
     if entry.edge is not None:
         raw["edge"] = entry.edge
+    if entry.props:
+        raw["props"] = entry.props
     if entry.state:
         raw["state"] = entry.state
     if not is_identity(entry.rotation):

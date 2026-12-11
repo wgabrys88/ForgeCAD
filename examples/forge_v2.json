@@ -1,0 +1,295 @@
+{
+ "title": "forge_v2: forge base with coke bed, tuyere and blower",
+ "note": "forge_base_v1 plus a coke bed, a DN25 steel tuyere through a hole in A2, and a 10 m3/h blower.",
+ "part": "../parts/firebrick.json",
+ "ambient": {
+  "temperature_c": 20,
+  "pressure_pa": 101325
+ },
+ "boxes": [
+  {
+   "name": "A1",
+   "x": 0,
+   "y": 0,
+   "z": 0,
+   "dx": 114,
+   "dy": 64,
+   "dz": 230,
+   "group": "W1"
+  },
+  {
+   "name": "B1",
+   "x": 116,
+   "y": 0,
+   "z": 0,
+   "dx": 114,
+   "dy": 64,
+   "dz": 230,
+   "group": "W1"
+  },
+  {
+   "name": "C1",
+   "x": 0,
+   "y": 0,
+   "z": 230,
+   "dx": 230,
+   "dy": 64,
+   "dz": 114,
+   "group": "W1"
+  },
+  {
+   "name": "A2",
+   "x": 232,
+   "y": 0,
+   "z": 0,
+   "dx": 114,
+   "dy": 64,
+   "dz": 230,
+   "group": "W1",
+   "part": "../parts/firebrick_with_hole.json",
+   "props": {
+    "hole": {
+     "axis": "y",
+     "diameter_mm": 35,
+     "offset_mm": [
+      57,
+      100
+     ]
+    }
+   }
+  },
+  {
+   "name": "B2",
+   "x": 348,
+   "y": 0,
+   "z": 0,
+   "dx": 114,
+   "dy": 64,
+   "dz": 230,
+   "group": "W1"
+  },
+  {
+   "name": "C2",
+   "x": 232,
+   "y": 0,
+   "z": 230,
+   "dx": 230,
+   "dy": 64,
+   "dz": 114,
+   "group": "W1"
+  },
+  {
+   "name": "A3",
+   "x": 464,
+   "y": 0,
+   "z": 0,
+   "dx": 114,
+   "dy": 64,
+   "dz": 230,
+   "group": "W1"
+  },
+  {
+   "name": "A1'",
+   "x": 0,
+   "y": 294,
+   "z": 0,
+   "dx": 114,
+   "dy": 64,
+   "dz": 230,
+   "group": "W2"
+  },
+  {
+   "name": "B1'",
+   "x": 116,
+   "y": 294,
+   "z": 0,
+   "dx": 114,
+   "dy": 64,
+   "dz": 230,
+   "group": "W2"
+  },
+  {
+   "name": "C1'",
+   "x": 0,
+   "y": 294,
+   "z": 230,
+   "dx": 230,
+   "dy": 64,
+   "dz": 114,
+   "group": "W2"
+  },
+  {
+   "name": "A2'",
+   "x": 232,
+   "y": 294,
+   "z": 0,
+   "dx": 114,
+   "dy": 64,
+   "dz": 230,
+   "group": "W2"
+  },
+  {
+   "name": "B2'",
+   "x": 348,
+   "y": 294,
+   "z": 0,
+   "dx": 114,
+   "dy": 64,
+   "dz": 230,
+   "group": "W2"
+  },
+  {
+   "name": "C2'",
+   "x": 232,
+   "y": 294,
+   "z": 230,
+   "dx": 230,
+   "dy": 64,
+   "dz": 114,
+   "group": "W2"
+  },
+  {
+   "name": "A3'",
+   "x": 464,
+   "y": 294,
+   "z": 0,
+   "dx": 114,
+   "dy": 64,
+   "dz": 230,
+   "group": "W2"
+  },
+  {
+   "name": "F1",
+   "x": 0,
+   "y": 64,
+   "z": 0,
+   "dx": 114,
+   "dy": 230,
+   "dz": 64,
+   "label_at": "top",
+   "group": "F"
+  },
+  {
+   "name": "F2",
+   "x": 116,
+   "y": 64,
+   "z": 0,
+   "dx": 114,
+   "dy": 230,
+   "dz": 64,
+   "label_at": "top",
+   "group": "F"
+  },
+  {
+   "name": "F3",
+   "x": 232,
+   "y": 64,
+   "z": 0,
+   "dx": 114,
+   "dy": 230,
+   "dz": 64,
+   "label_at": "top",
+   "group": "F"
+  },
+  {
+   "name": "F4",
+   "x": 348,
+   "y": 64,
+   "z": 0,
+   "dx": 114,
+   "dy": 230,
+   "dz": 64,
+   "label_at": "top",
+   "group": "F"
+  },
+  {
+   "name": "F5",
+   "x": 464,
+   "y": 64,
+   "z": 0,
+   "dx": 114,
+   "dy": 230,
+   "dz": 64,
+   "label_at": "top",
+   "group": "F"
+  },
+  {
+   "name": "coke_bed",
+   "x": 0,
+   "y": 64,
+   "z": 64,
+   "dx": 578,
+   "dy": 230,
+   "dz": 100,
+   "label_at": "top",
+   "group": "K",
+   "part": "../parts/coke_bed.json"
+  },
+  {
+   "name": "tuyere",
+   "x": 272.15,
+   "y": -300,
+   "z": 83.15,
+   "dx": 33.7,
+   "dy": 364,
+   "dz": 33.7,
+   "group": "T",
+   "part": "../parts/steel_tube_dn25.json",
+   "props": {
+    "axis": "y",
+    "anchored": true
+   }
+  },
+  {
+   "name": "blower",
+   "x": 239,
+   "y": -500,
+   "z": 50,
+   "dx": 100,
+   "dy": 200,
+   "dz": 100,
+   "group": "B",
+   "part": "../parts/blower_box.json",
+   "props": {
+    "anchored": true,
+    "blower": {
+     "flow_m3h": 10,
+     "temperature_c": 20,
+     "outlet_face": "+y"
+    }
+   }
+  }
+ ],
+ "groups": {
+  "W1": {
+   "label": "W1 front wall (depth 0–64)",
+   "color": "#e9a070",
+   "edge": "#7a2e00"
+  },
+  "F": {
+   "label": "F floor, flat (depth 64–294)",
+   "color": "#9ccc8a",
+   "edge": "#1f5e1a"
+  },
+  "W2": {
+   "label": "W2 back wall, copy of W1 (depth 294–358)",
+   "color": "#7fb0e0",
+   "edge": "#0b3d91"
+  },
+  "K": {
+   "label": "K coke bed (granular)",
+   "color": "#555555",
+   "edge": "#111111"
+  },
+  "T": {
+   "label": "T steel tuyere DN25",
+   "color": "#b0b8c0",
+   "edge": "#30363d"
+  },
+  "B": {
+   "label": "B blower 10 m3/h",
+   "color": "#e0d060",
+   "edge": "#6b5e00"
+  }
+ }
+}

@@ -1,8 +1,9 @@
-"""Shape registry. ``box`` is the only shape in this slice."""
+"""Shape registry: box, box_with_hole, tube, granular_bed."""
 
 from __future__ import annotations
 
 from forgecad.shapes.box import BoxShape
+from forgecad.shapes.solids import BoxWithHoleShape, GranularBedShape, TubeShape
 
 SHAPES: dict[str, BoxShape] = {}
 
@@ -19,3 +20,6 @@ def get_shape(name: str):
 
 
 register_shape("box", BoxShape())
+register_shape("box_with_hole", BoxWithHoleShape())
+register_shape("tube", TubeShape())
+register_shape("granular_bed", GranularBedShape())

@@ -2,7 +2,9 @@
     blender --python scripts/forgecad_live.py -- examples/forge_v2.json
 then press Start in the 3D View sidebar (N) > Item > ForgeCAD live (or add --start to auto-start). Bullet runs live; each tick the
 current positions go to forgecad.simulate.live (OpenFOAM in WSL, worker thread) and the
-temperatures and air tracers come back. Esc or Stop ends it."""
+temperatures come back; the engine's air markers (Session.air) are stepped and drawn every timer
+step. Esc or Stop ends it and writes a dated snapshot. Launch options after the JSON path:
+--start, --view x y z qw qx qy qz dist, --tracers N, --resume [snapshot folder] (default newest)."""
 
 from __future__ import annotations
 
@@ -26,6 +28,9 @@ BUILD = str((Path.cwd() / ARGS[0]).resolve())
 VERIFY = "--verify" in ARGS
 START = VERIFY or "--start" in ARGS
 VIEW = [float(v) for v in ARGS[ARGS.index("--view") + 1 : ARGS.index("--view") + 9]] if "--view" in ARGS else config.LIVE_VIEW
+TRACERS = int(ARGS[ARGS.index("--tracers") + 1]) if "--tracers" in ARGS else config.LIVE_TRACERS
+_R = ARGS[ARGS.index("--resume") + 1 :][:1] if "--resume" in ARGS else None
+RESUME = None if _R is None else (Path.cwd() / _R[0]).resolve() if _R and not _R[0].startswith("--") else max((ROOT / "out" / Path(BUILD).stem).glob("snapshot_*"))
 STATE = {"stop": False, "status": "idle"}
 
 
@@ -46,7 +51,7 @@ def air(t):
 
 class Live:
     def __init__(self):
-        self.session = Session(BUILD)
+        self.session = Session(BUILD, RESUME, TRACERS)
         b = self.session.build
         clear_objects()
         build_scene(b)
@@ -72,6 +77,11 @@ class Live:
                 v.co = (v.co.x * s[0], v.co.y * s[1], v.co.z * s[2])
             obj.location = ((bed.x + bed.dx / 2) / 1000 + rng.uniform(-0.07, 0.07), (bed.y + bed.dy / 2) / 1000 + rng.uniform(-0.04, 0.04), 0.26 + i * 0.0015)
             obj.color = heat(20.0)
+            if self.session.lumps:
+                t = self.session.lumps[i]
+                obj.location = t[:3]
+                obj.rotation_mode = "QUATERNION"
+                obj.rotation_quaternion = t[3:7]
             self.lumps.append(obj)
         for obj, kind in [(ground, "PASSIVE")] + [(bpy.data.objects[e.name], "PASSIVE") for e in self.entries] + [(o, "ACTIVE") for o in self.lumps]:
             bpy.ops.object.select_all(action="DESELECT")
@@ -95,17 +105,16 @@ class Live:
         scene.render.fps = 24
         bpy.ops.mesh.primitive_ico_sphere_add(subdivisions=1, radius=0.005)
         dot = bpy.context.active_object
-        self.tracers = [dot] + [bpy.data.objects.new(f"air_{i:02d}", dot.data) for i in range(1, config.LIVE_TRACERS)]
-        dot.name = "air_00"
+        self.tracers = [dot] + [bpy.data.objects.new(f"air_{i:03d}", dot.data) for i in range(1, TRACERS)]
+        dot.name = "air_000"
         for t in self.tracers[1:]:
             scene.collection.objects.link(t)
         for t in self.tracers:
             t.hide_set(True)
-        self.paths = []
-        self.step = 0
         self.thread = None
         self.result = None
-        self.set_label("ForgeCAD live: press Start (sidebar N > ForgeCAD)")
+        self.resumed = f"resumed {RESUME.name} at {self.session.sim_s / 60:.0f} min, tick {self.session.ticks}" if RESUME else "new run"
+        self.set_label(f"ForgeCAD live: press Start (sidebar N > ForgeCAD) | {self.resumed}")
         for screen in bpy.data.screens:
             for area in screen.areas:
                 if area.type == "VIEW_3D":
@@ -127,17 +136,20 @@ class Live:
             pos[e.name] = (t.x * 1000 - e.dx / 2, t.y * 1000 - e.dy / 2, t.z * 1000 - e.dz / 2)
         return pos, [tuple(v * 1000 for v in o.matrix_world.translation) for o in self.lumps]
 
+    def lump_states(self):
+        return [[round(v, 5) for v in (*o.matrix_world.translation, *o.matrix_world.to_quaternion())] for o in self.lumps]
+
     def update(self):
-        self.step += 1
+        pts = self.session.air.step(config.LIVE_TRACER_DT)
         for i, t in enumerate(self.tracers):
-            path = self.paths[i] if i < len(self.paths) else []
-            if len(path) < 2:
+            if i < len(pts):
+                x, y, z, c = pts[i]
+                t.location = (x / 1000, y / 1000, z / 1000)
+                t.color = air(c)
+                if t.hide_get():
+                    t.hide_set(False)
+            elif not t.hide_get():
                 t.hide_set(True)
-                continue
-            p = path[self.step % len(path)]
-            t.hide_set(False)
-            t.location = (p[0] / 1000, p[1] / 1000, p[2] / 1000)
-            t.color = air(p[3])
         if self.thread and not self.thread.is_alive():
             self.apply(self.result)
             self.thread = None
@@ -162,7 +174,6 @@ class Live:
             bpy.data.objects[name].color = heat(t)
         for o, t in zip(self.lumps, res["lumps"]):
             o.color = heat(t)
-        self.paths = res["tracers"]
         hot = max(res["lumps"]) if res["lumps"] else 0
         self.set_label(f"sim t = {res['sim_s'] / 60:.0f} min | tick {res['ticks']} took {res['tick_s']} s | "
                        f"blower {'ON' if res['blower'] else 'NO INLET'} fire {res['q_w'] / 1000:.1f} kW | "
@@ -184,13 +195,15 @@ class FORGECAD_OT_live(bpy.types.Operator):
         self._timer = context.window_manager.event_timer_add(config.LIVE_TIMER_S, window=context.window)
         if not context.screen.is_animation_playing:
             bpy.ops.screen.animation_play()
-        LIVE.set_label("running: pouring coke, first OpenFOAM tick starts at 2.5 s")
+        LIVE.set_label(f"running: pouring coke, first OpenFOAM tick starts at 2.5 s | {LIVE.resumed}")
         return {"RUNNING_MODAL"}
 
     def modal(self, context, event):
         if event.type == "ESC" or STATE["stop"]:
             context.window_manager.event_timer_remove(self._timer)
-            LIVE.set_label("stopped | " + STATE["status"])
+            snap = LIVE.session.snapshot(LIVE.lump_states())
+            LIVE.set_label(f"stopped, snapshot {snap.name} | " + STATE["status"])
+            print("SNAPSHOT", snap, flush=True)
             return {"CANCELLED"}
         if event.type == "TIMER":
             LIVE.update()

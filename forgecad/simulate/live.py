@@ -2,14 +2,18 @@
 worker thread: the current entry positions are voxelised into the coarse grid, the previous
 temperatures are mapped onto it, then one WSL call runs quasi-steady air
 (chtMultiRegionSimpleFoam) and a transient solid heat-up with the air frozen
-(chtMultiRegionFoam frozenFlow). Results go back into state and out/<build>/live/."""
+(chtMultiRegionFoam frozenFlow). Results go back into state and out/<build>/live/.
+Air markers are engine particles (Air) moved through the latest gas field; snapshot() saves the
+live state and Session(..., resume=folder) continues from it."""
 
 from __future__ import annotations
 
 import bisect
 import copy
+import json
 import math
 import random
+import shutil
 import subprocess
 import time
 from pathlib import Path
@@ -22,19 +26,49 @@ from forgecad.simulate.thermal import RHO_AIR, Q_PER_KG_AIR, build_geometry
 
 
 class Session:
-    def __init__(self, build_path: str):
+    def __init__(self, build_path: str, resume: Path | None = None, tracers: int = config.LIVE_TRACERS):
         self.build = load_build(build_path, default_part=default_part_path())
         self.materials = load_materials(repo_root() / "parts")
         self.build.extra["domain_mm"] = self._domain()
-        self.folder = repo_root() / "out" / Path(build_path).stem / "live"
+        self.root = repo_root() / "out" / Path(build_path).stem
+        self.folder = self.root / "live"
         self.folder.mkdir(parents=True, exist_ok=True)
         self.case = f"{config.CASES}/{Path(build_path).stem}_live"
         self.sim_s = 0.0
         self.previous = None  # (centres mm, T K) of the last tick, all regions
         self.ticks = 0
-        self.rng = random.Random(7)
+        self.air = Air(tracers)
+        self.lumps = None  # saved lump transforms [x y z qw qx qy qz] (m) when resuming
         bed = next(e for e in self.build.boxes if e.part.shape == "granular_bed")
         self.firebox = [(bed.x, bed.x + bed.dx), (bed.y, bed.y + bed.dy), (bed.z, bed.z + 1000.0)]
+        if resume:
+            self._resume(resume)
+
+    def _resume(self, folder: Path):
+        """Previous temperatures from a snapshot: its own JSON rebuilds the cells in the same order as its T files."""
+        old = load_build(folder / self.build.source_path.name, default_part=default_part_path())
+        geo = build_geometry(old, self.materials)
+        names = ["gas", *sorted({rg for _, rg, _ in geo["solids"]})]
+        cells = self._cells(geo, names[1:])
+        temps = {rg: read_scalar_field((folder / "result" / f"T.{rg}").read_text(encoding="utf-8")) for rg in names}
+        self.previous = ([p for rg in names for p in cells["centres"][rg]], [t for rg in names for t in temps[rg]])
+        self.sim_s, self.ticks = old.extra["live"]["sim_s"], old.extra["live"]["ticks"]
+        u = read_vector_field((folder / "result" / "U.gas").read_text(encoding="utf-8"))
+        self.air.field = Field(cells, temps["gas"], u, geo, _flow(old, geo))
+        saved = folder / "lumps.json"
+        self.lumps = json.loads(saved.read_text(encoding="utf-8"))["lumps"] if saved.exists() else None
+
+    def snapshot(self, lumps: list) -> Path:
+        """Dated copy of the last tick (JSON, T.*, U.gas) plus lump transforms, sim_s and ticks; never overwrites."""
+        folder = self.root / time.strftime("snapshot_%Y%m%d_%H%M")
+        if folder.exists():
+            folder = self.root / time.strftime("snapshot_%Y%m%d_%H%M%S")
+        (folder / "result").mkdir(parents=True)
+        shutil.copy2(self.folder / self.build.source_path.name, folder)
+        for f in (self.folder / "result").glob("[TU].*"):
+            shutil.copy2(f, folder / "result")
+        (folder / "lumps.json").write_text(json.dumps({"sim_s": self.sim_s, "ticks": self.ticks, "lumps": lumps}), encoding="utf-8")
+        return folder
 
     def _domain(self):
         free = [e for e in self.build.boxes if not e.props.get("anchored")]
@@ -61,7 +95,7 @@ class Session:
         regions = sorted({rg for _, rg, _ in geo["solids"]})
         cells = self._cells(geo, regions)
         blower = next(e for e in b.boxes if "blower" in e.props)
-        flow = blower.props["blower"]["flow_m3h"] / 3600.0 if geo["inlets"] else 0.0
+        flow = _flow(b, geo)
         q = flow * RHO_AIR * Q_PER_KG_AIR
         axis, side = (geo["inlets"][0][1], geo["inlets"][0][2]) if geo["inlets"] else (1, 0)
         tube = geo["inlets"][0][0] if geo["inlets"] else None
@@ -105,7 +139,9 @@ class Session:
         self.previous = ([p for rg in ["gas", *regions] for p in cells["centres"][rg]], [t for rg in ["gas", *regions] for t in temps[rg]])
         self.sim_s += config.LIVE_TICK_SIM_S
         self.ticks += 1
-        result = self._results(geo, cells, temps, u, lumps, regions)
+        field = Field(cells, temps["gas"], u, geo, flow)
+        result = self._results(geo, cells, temps, field, lumps)
+        self.air.field = field
         result.update({"sim_s": self.sim_s, "tick_s": round(time.time() - t0, 1), "blower": bool(geo["inlets"]),
                        "q_w": round(q), "cells": sum(len(c) for c in cells["centres"].values()), "ticks": self.ticks})
         b.extra["live"] = {k: result[k] for k in ("sim_s", "tick_s", "blower", "q_w", "cells", "ticks")}
@@ -203,7 +239,7 @@ PIMPLE {{ frozenFlow yes; momentumPredictor no; nOuterCorrectors 1; nCorrectors 
         tr["constant.transient/gas/fvOptions"] = files["constant/gas/fvOptions"]
         return {**files, **fields, **tr}
 
-    def _results(self, geo, cells, temps, u, lumps, regions):
+    def _results(self, geo, cells, temps, field, lumps):
         centres = cells["centres"]
         out = {"entries": {}}
         for e, rg, box in geo["solids"]:
@@ -213,33 +249,68 @@ PIMPLE {{ frozenFlow yes; momentumPredictor no; nOuterCorrectors 1; nCorrectors 
                 e.state["temperature_c"] = round(mean, 1)
                 e.state["temperature_max_c"] = round(max(temps[rg][i] for i in ids) - 273.15, 1)
                 out["entries"][e.name] = e.state["temperature_c"]
-        gas = centres["gas"]
-        edges = cells["edges"]
-        index = {tuple(_slot(edges[k], p[k]) for k in range(3)): i for i, p in enumerate(gas)}
-
-        def cell(p):
-            return index.get(tuple(_slot(edges[k], p[k]) for k in range(3)))
-
-        out["lumps"] = [round(temps["gas"][c] - 273.15, 1) if (c := cell(p)) is not None else 20.0 for p in lumps]
-        d = geo["domain"]
-        seeds = []
-        if geo["inlets"]:
-            bx = geo["inlets"][0][3]
-            seeds += [[self.rng.uniform(bx[0][0] + 2, bx[0][1] - 2), d[1][0] + 5, self.rng.uniform(bx[2][0] + 2, bx[2][1] - 2)] for _ in range(config.LIVE_TRACERS // 2)]
-        while len(seeds) < config.LIVE_TRACERS:
-            seeds.append([self.rng.uniform(d[0][0] + 20, d[0][1] - 20), self.rng.uniform(d[1][0] + 20, d[1][1] - 20), self.rng.uniform(20, 300)])
-        paths = []
-        for p in seeds:
-            path = []
-            for _ in range(40):
-                c = cell(p)
-                if c is None:
-                    break
-                path.append([round(v, 1) for v in p] + [round(temps["gas"][c] - 273.15)])
-                p = [p[k] + u[c][k] * 0.02 * 1000 for k in range(3)]
-            paths.append(path)
-        out["tracers"] = paths
+        out["lumps"] = [round(temps["gas"][c] - 273.15, 1) if (c := field.cell(p)) is not None else 20.0 for p in lumps]
         return out
+
+
+class Field:
+    """Gas cells of one tick: U (m/s) and T (K) per cell, nearest-cell lookup by position (mm),
+    and the blower inlet (axis, side, bore box mm) with its flow (m3/s)."""
+
+    def __init__(self, cells, t, u, geo, flow):
+        self.edges, self.t, self.u, self.flow = cells["edges"], t, u, flow
+        self.inlet = geo["inlets"][0][1:4] if geo["inlets"] else None
+        self.index = {tuple(_slot(self.edges[k], p[k]) for k in range(3)): i for i, p in enumerate(cells["centres"]["gas"])}
+
+    def cell(self, p):
+        return self.index.get(tuple(_slot(self.edges[k], p[k]) for k in range(3)))
+
+
+class Air:
+    """Persistent air markers (mm). Released on the inlet face of the blower tube at
+    LIVE_TRACER_PER_L markers per litre of blown air (scaled with the cap), moved each step
+    through the latest Field (nearest cell, RK2 midpoint), coloured by the gas T where they are,
+    dropped when they leave the gas cells or pass LIVE_TRACER_AGE_S. At most cap live."""
+
+    def __init__(self, cap: int):
+        self.cap, self.field, self.points, self.due = cap, None, [], 0.0
+        self.per_litre = config.LIVE_TRACER_PER_L * cap / config.LIVE_TRACERS
+        self.rng = random.Random(7)
+
+    def step(self, dt: float) -> list:
+        """Advance dt simulated seconds; returns (x, y, z mm, T C) per live marker."""
+        f = self.field
+        if f is None:
+            return []
+        if f.inlet:
+            axis, side, box = f.inlet
+            self.due = min(self.due + f.flow * 1000.0 * dt * self.per_litre, self.cap - len(self.points))
+            while self.due >= 1.0:
+                self.due -= 1.0
+                p = [self.rng.uniform(a + 1.0, b - 1.0) for a, b in box]
+                p[axis] = box[axis][side] + (-1.0 if side else 1.0)
+                self.points.append((p, 0.0))
+        kept, out = [], []
+        for p, age in self.points:
+            c = f.cell(p)
+            if c is None or age > config.LIVE_TRACER_AGE_S:
+                continue
+            c = f.cell([p[k] + f.u[c][k] * 500.0 * dt for k in range(3)])
+            if c is None:
+                continue
+            q = [p[k] + f.u[c][k] * 1000.0 * dt for k in range(3)]
+            if (c := f.cell(q)) is None:
+                continue
+            kept.append((q, age + dt))
+            out.append((*q, f.t[c] - 273.15))
+        self.points = kept
+        return out
+
+
+def _flow(build, geo):
+    """Blower air flow (m3/s) when its tube forms an inlet, else 0."""
+    blower = next(e for e in build.boxes if "blower" in e.props)
+    return blower.props["blower"]["flow_m3h"] / 3600.0 if geo["inlets"] else 0.0
 
 
 def _in(p, box):

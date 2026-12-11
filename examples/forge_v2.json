@@ -1,6 +1,6 @@
 {
- "title": "forge_v2: forge base with coke bed, tuyere and blower",
- "note": "forge_base_v1 plus a coke bed, a DN25 steel tuyere through a hole in A2, and a 10 m3/h blower.",
+ "title": "forge_v2: forge base with coke bed, front tuyere and blower",
+ "note": "forge_base_v1 plus a coke bed, a level DN25 steel tuyere entering through the open front end (x = 578) 10 mm above the floor, and a 10 m3/h blower in front of it.",
  "part": "../parts/firebrick.json",
  "ambient": {
   "temperature_c": 20,
@@ -45,18 +45,7 @@
    "dx": 114,
    "dy": 64,
    "dz": 230,
-   "group": "W1",
-   "part": "../parts/firebrick_with_hole.json",
-   "props": {
-    "hole": {
-     "axis": "y",
-     "diameter_mm": 35,
-     "offset_mm": [
-      57,
-      100
-     ]
-    }
-   }
+   "group": "W1"
   },
   {
    "name": "B2",
@@ -227,24 +216,24 @@
   },
   {
    "name": "tuyere",
-   "x": 272.15,
-   "y": -300,
-   "z": 83.15,
-   "dx": 33.7,
-   "dy": 364,
+   "x": 420,
+   "y": 162.15,
+   "z": 74,
+   "dx": 310,
+   "dy": 33.7,
    "dz": 33.7,
    "group": "T",
    "part": "../parts/steel_tube_dn25.json",
    "props": {
-    "axis": "y",
+    "axis": "x",
     "anchored": true
    }
   },
   {
    "name": "blower",
-   "x": 239,
-   "y": -500,
-   "z": 50,
+   "x": 730,
+   "y": 79,
+   "z": 40.85,
    "dx": 100,
    "dy": 200,
    "dz": 100,
@@ -255,7 +244,7 @@
     "blower": {
      "flow_m3h": 10,
      "temperature_c": 20,
-     "outlet_face": "+y"
+     "outlet_face": "-x"
     }
    }
   }
@@ -282,12 +271,12 @@
    "edge": "#111111"
   },
   "T": {
-   "label": "T steel tuyere DN25",
+   "label": "T steel tuyere DN25, level through the open front",
    "color": "#b0b8c0",
    "edge": "#30363d"
   },
   "B": {
-   "label": "B blower 10 m3/h",
+   "label": "B blower 10 m3/h, in front of the open end",
    "color": "#e0d060",
    "edge": "#6b5e00"
   }

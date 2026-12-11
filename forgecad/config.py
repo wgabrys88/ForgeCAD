@@ -14,7 +14,10 @@ LIVE_TIMER_S = 0.1           # Blender UI timer
 # Live viewport start camera: target x y z (m), rotation quaternion w x y z, distance (m). Override with --view x y z qw qx qy qz dist.
 LIVE_VIEW = (0.3827, 0.1598, 0.1842, 0.60512, 0.30997, 0.33432, 0.65267, 0.9163)
 LIVE_LUMPS = 150
-LIVE_TRACERS = 60
+LIVE_TRACERS = 300           # air marker cap (--tracers N)
+LIVE_TRACER_PER_L = 100.0    # markers released per litre of blower air (scaled by cap / LIVE_TRACERS)
+LIVE_TRACER_DT = 0.005       # simulated seconds the markers advance per UI timer step
+LIVE_TRACER_AGE_S = 1.0      # simulated seconds a marker lives
 
 # Linear solvers (CPU today). For a CUDA GPU swap these for the OGL/Ginkgo solvers here.
 LINEAR = {

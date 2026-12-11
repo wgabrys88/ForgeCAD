@@ -37,6 +37,12 @@ The viewport opens at the camera set by `LIVE_VIEW` in `forgecad/config.py` (tar
 & $env:FORGECAD_BLENDER --window-geometry 553 0 1371 1031 --python scripts/forgecad_live.py -- examples/forge_v2.json --start --view 0.3827 0.1598 0.1842 0.60512 0.30997 0.33432 0.65267 0.9163
 ```
 
+Launch options after the JSON path: `--tracers N` sets the air marker cap (default `LIVE_TRACERS` = 300; the release rate scales with it), and `--resume [folder]` continues from a snapshot (default: the newest `out/<build>/snapshot_*`). Stop or Esc writes `out/<build>/snapshot_YYYYMMDD_HHMM/` (never overwritten): the last tick's `<build>.json`, `result/T.*` and `result/U.gas`, and `lumps.json` (every lump's location and rotation, `sim_s`, `ticks`). Resume rebuilds the snapshot's cells from its own JSON, so its temperatures map onto the geometry of the JSON on the command line (you can move parts between runs); sim time, tick count and the air field carry on, and the lumps go back to their saved places (or are poured again when the snapshot has no `lumps.json`).
+
+```powershell
+& $env:FORGECAD_BLENDER --window-geometry 553 0 1371 1031 --python scripts/forgecad_live.py -- examples/forge_v2.json --start --resume out/forge_v2/snapshot_20261212_0032 --tracers 300
+```
+
 To read the camera you have now: save the file in Blender (Ctrl+S), then run `blender -b your.blend --python-expr "import bpy; r=[a for a in bpy.context.window_manager.windows[0].screen.areas if a.type=='VIEW_3D'][0].spaces.active.region_3d; print(*r.view_location, *r.view_rotation, r.view_distance)"` and paste the eight numbers after `--view` or into `LIVE_VIEW`.
 
 In Blender the sidebar (N) opens on Item: the ForgeCAD live panel has Start and Stop (--start presses Start for you; Esc or Stop ends it). What happens:
@@ -52,13 +58,17 @@ In Blender the sidebar (N) opens on Item: the ForgeCAD live panel has Start and 
   splitMeshRegions, then `chtMultiRegionSimpleFoam` (quasi-steady air, 120 iterations), then
   `chtMultiRegionFoam` with `frozenFlow` for 60 simulated seconds of solid heat-up.
 - Results come back: lumps, bricks and the tuyere are coloured by temperature (dark grey,
-  red, orange, yellow, white over 20-1300 C), 60 air tracers move along the current velocity
-  field (blue cold to red hot), and the label and sidebar show simulated time, tick time,
+  red, orange, yellow, white over 20-1300 C). Air markers are engine particles
+  (`Air` in live.py): released on the blower tube's inlet face at `LIVE_TRACER_PER_L` per litre
+  of blown air, moved every timer step by `LIVE_TRACER_DT` simulated seconds through the latest
+  air field, coloured by air temperature (blue cold to red hot), dropped when they leave the air
+  or pass `LIVE_TRACER_AGE_S`, at most `LIVE_TRACERS` live. And the label and sidebar show simulated time, tick time,
   blower state, fire power and the hottest lump.
 - Every tick writes `out/<build>/live/<build>.json` (moved positions, `state` temperatures,
   `live` info) and the case in `out/<build>/live/case`; OpenFOAM runs in
   `~/forgecad_cases/<build>_live`.
-- Moving the tuyere so it no longer crosses the domain edge removes the inlet: the blower
+- The inlet is where a tube crosses any face of the air domain (any axis, either side; in
+  forge_v2 the tuyere runs level along x through the open front end). Moving the tuyere so it no longer crosses the domain edge removes the inlet: the blower
   shows NO INLET, the fire (which is tied to the air flow) stops, and the parts cool.
 
 Measured on an i5-1145G7 (4 cores, serial OpenFOAM): about 5 s per tick at 11,178 cells.
@@ -98,7 +108,7 @@ python -m forgecad simulate thermal examples/forge_v2.json --cell-mm 20 --iterat
   jittered icospheres; bricks are boxes.
 - Air: real OpenFOAM flow (kOmegaSST, buoyancy) but quasi-steady per tick and on a coarse
   40 mm grid (3.2 mm planes where the tube wall is). Tracers are advected with the cell
-  velocity, 20 ms per step.
+  velocity (nearest cell, RK2), 5 ms of simulated time per UI step.
 - Heat: transient conduction in bricks and steel over real simulated time, with the air held
   frozen during each 60 s step. No radiation, constant material properties and no chemistry,
   so the gas in the bed reaches unphysical peaks (thousands of C) and brick temperatures are

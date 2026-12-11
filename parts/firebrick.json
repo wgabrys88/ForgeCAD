@@ -1,0 +1,10 @@
+{
+  "name": "firebrick",
+  "shape": "box",
+  "size": [230, 114, 64],
+  "material": {
+    "name": "firebrick",
+    "density": 2.0857170099160945e-06,
+    "comment": "3.5 kg for one 230 x 114 x 64 mm brick"
+  }
+}

@@ -1,0 +1,23 @@
+"""Every swappable choice in one place: programs, mesh size, tick, linear solvers."""
+
+import os
+
+BLENDER = os.environ.get("FORGECAD_BLENDER", "")
+WSL_DISTRO = os.environ.get("FORGECAD_WSL_DISTRO", "")
+OPENFOAM_BASHRC = "/usr/lib/openfoam/openfoam2606/etc/bashrc"
+CASES = "~/forgecad_cases"
+
+LIVE_CELL_MM = 40.0          # coarse voxel grid for the live loop
+LIVE_STEADY_ITERS = 120      # quasi-steady air per tick (chtMultiRegionSimpleFoam)
+LIVE_TICK_SIM_S = 60.0       # simulated seconds of solid heat-up per tick (frozen air)
+LIVE_TIMER_S = 0.1           # Blender UI timer
+LIVE_LUMPS = 150
+LIVE_TRACERS = 60
+
+# Linear solvers (CPU today). For a CUDA GPU swap these for the OGL/Ginkgo solvers here.
+LINEAR = {
+    "rho": "solver PCG; preconditioner DIC; tolerance 1e-7; relTol 0;",
+    "p_rgh": "solver GAMG; tolerance 1e-6; relTol 0.01; smoother GaussSeidel;",
+    "transport": "solver PBiCGStab; preconditioner DILU; tolerance 1e-7; relTol 0.1;",
+    "solid_h": "solver PCG; preconditioner DIC; tolerance 1e-6; relTol 0.1;",
+}

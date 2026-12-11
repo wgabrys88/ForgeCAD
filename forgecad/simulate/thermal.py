@@ -6,11 +6,11 @@ round sections as equal-area squares, constant material properties, no radiation
 from __future__ import annotations
 
 import math
-import os
 import subprocess
 import time
 from pathlib import Path
 
+from forgecad import config
 from forgecad.model import load_materials, repo_root
 from forgecad.simulate import out_dir, save_result
 from forgecad.simulate.foamfiles import (
@@ -20,12 +20,12 @@ from forgecad.simulate.foamfiles import (
 GAP_MM = 3.0
 RHO_AIR = 1.204
 Q_PER_KG_AIR = 2.85e6
-BASHRC = "/usr/lib/openfoam/openfoam2606/etc/bashrc"
+BASHRC = config.OPENFOAM_BASHRC
 
 
 def wsl(case: str, command: str) -> subprocess.CompletedProcess:
     line = f"source {BASHRC} && mkdir -p {case} && cd {case} && {command}"
-    return subprocess.run(["wsl", "-d", os.environ["FORGECAD_WSL_DISTRO"], "--exec", "bash", "-lc", line],
+    return subprocess.run(["wsl", "-d", config.WSL_DISTRO, "--exec", "bash", "-lc", line],
                           capture_output=True, text=True, stdin=subprocess.DEVNULL)
 
 

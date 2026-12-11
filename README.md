@@ -1,105 +1,99 @@
 # ForgeCAD
 
-ForgeCAD checks and draws a physical build from JSON. A brick is the first part, not a special case. Blender 5.3.1 only displays the build: one object per entry. The JSON file stays the source of truth.
+JSON-first physics sandbox for DIY builds (the example is a brick coke forge). JSON files are
+the only source of truth; Blender 5.3.1 is the viewer and the live game-engine front end;
+OpenFOAM ESI v2606 (in WSL2) is the heat and air solver.
 
-Lengths in the files are millimetres.
-
-## Setup (Windows)
-
-1. Install [Python 3.11 or newer](https://www.python.org/downloads/) for the checks and the drawing. Blender's own Python is separate.
-2. Install [Blender 5.3.1](https://www.blender.org/download/) for the viewer. The commands below use `C:\Program Files\Blender Foundation\Blender 5.3\blender.exe`.
-3. In this folder:
-
-```powershell
-python -m pip install pytest
-python -m pytest
-```
-
-## Optional PNG report
-
-```powershell
-python scripts/png_diff.py examples/forge_base_v1.json --part parts/firebrick.json
-```
-
-This writes `out/forge_base_v1_render.png`, `out/forge_base_v1_diff.png`, and `out/forge_base_v1_diff.txt`. It needs matplotlib and Pillow. A pixel counts as different when any channel differs by more than 16. The percentage is a report, not a test. Fonts and stroke widths differ from [examples/forge_base_v1_reference.png](examples/forge_base_v1_reference.png).
-
-## Edit a build
-
-Open [examples/forge_base_v1.json](examples/forge_base_v1.json). Each object in `boxes` is one solid: `name`, `group`, minimum corner `x`, `y`, `z`, size `dx`, `dy`, `dz`, and optional `label_at`, `phantom`, `part`, `state`, and `rotation`. `state` is an open object (a missing state means `{}`). `rotation` is a unit quaternion `[w, x, y, z]` about the box centre. Names and groups are labels. Group `color` and `edge` are the drawing colours.
-
-Part files live in [parts/](parts/). [parts/firebrick.json](parts/firebrick.json) is a box, 230 × 114 × 64 mm when lying flat. This example does not name a part, so pass the firebrick file on the command line. A box whose size is not a permutation of that part (within 0.01 mm) is rejected.
-
-To copy a group in memory, use `forgecad.edit.copy_group`. It appends new entries (names primed, `state` reset to `{}`) and does not write a file until you save.
-
-## Run the checks
-
-```powershell
-python -m forgecad check examples/forge_base_v1.json --part parts/firebrick.json
-```
-
-The forge base is 578 × 358 × 344 mm, 19 bricks, 66.5 kg, with the centre of gravity at x 276.789, y 179.000, z 129.368 mm, and 18 face contacts.
-
-## Draw
-
-```powershell
-python -m forgecad draw examples/forge_base_v1.json --part parts/firebrick.json -o out/forge_base_v1.svg
-```
-
-The drawing is an A3 landscape sheet (420 × 297 mm). The scale is the largest ISO 5455 reduction that fits the projected model in the drawing area. For this forge that is `SCALE 1:5`. Visible lines stay 0.50 mm on the paper and hidden lines stay 0.25 mm. Do not scale the SVG down to print it: that would shrink the line widths.
-
-## View in Blender
-
-Showing the build:
-
-```powershell
-& "C:\Program Files\Blender Foundation\Blender 5.3\blender.exe" --python scripts/show_build.py -- examples/forge_base_v1.json
-```
-
-Headless check. `--python-exit-code 1` is required: without it, a Python exception still exits 0.
-
-```powershell
-& "C:\Program Files\Blender Foundation\Blender 5.3\blender.exe" --factory-startup --background --python-exit-code 1 --python scripts/show_build.py -- --check examples/forge_base_v1.json --expect-count 19
-```
-
-Success prints `OK 19 objects, centres within 0.01 mm`. The script deletes every object in the scene, then creates one mesh per entry. It does not write the build file. Set `FORGECAD_BLENDER` if the executable is somewhere else. The viewer tests skip, with a reason, when that path and the default path are both missing.
-
-## What comes later
-
-Drop tests, more shapes, a smoke preview, an OpenFOAM airflow export, and strength or temperature all read this same build file. None of them becomes the source of truth. See [docs/PLAN.md](docs/PLAN.md).
-
-## Physics slice (branch physics-slice-20261211)
-
-Setup once (PowerShell, then open a new window):
+## Setup (Windows 11, once)
 
 ```text
 setx FORGECAD_BLENDER "C:\Program Files\Blender Foundation\Blender 5.3\blender.exe"
 setx FORGECAD_WSL_DISTRO "Ubuntu-22.04"
+wsl -d Ubuntu-22.04
+sudo apt-get update && sudo apt-get install -y curl ca-certificates
+curl -s https://dl.openfoam.com/add-debian-repo.sh | sudo bash
+sudo apt-get install -y openfoam2606-default
 ```
 
-OpenFOAM ESI v2606 must be installed in that WSL distribution (`openfoam2606-default` from
-dl.openfoam.com; see docs/HANDOVER.md).
+One interpreter: the core runs inside Blender or with Blender's bundled Python 3.13
+(`C:\Program Files\Blender Foundation\Blender 5.3\5.3\python\bin\python.exe`). The core is
+standard library only and never imports bpy.
 
-The forge_v2 chain (run from the repository folder):
+## Live co-simulation (the main way to use it)
 
 ```text
-python -m forgecad check examples/forge_v2.json
-python -m forgecad simulate stability examples/forge_v2.json
-python -m forgecad simulate thermal examples/forge_v2.json --cell-mm 20 --iterations 1000
-& $env:FORGECAD_BLENDER --factory-startup --background --python scripts/show_build.py -- out/forge_v2/thermal/forge_v2.json --color-by temperature_c --render out/forge_v2_temperature.png
-& $env:FORGECAD_BLENDER --python scripts/show_build.py -- out/forge_v2/thermal/forge_v2.json --color-by temperature_c
-python -m forgecad draw examples/forge_v2.json
+& $env:FORGECAD_BLENDER --python scripts/forgecad_live.py -- examples/forge_v2.json
 ```
 
-Each simulation writes `out/<build>/<sim>/<build>.json` (the input with `state` filled in) and
-`report.txt`. The thermal case itself lives in WSL at `~/forgecad_cases/<build>`.
-`--color-by` accepts any numeric state field (`temperature_c` = cell-volume mean,
-`temperature_max_c`, `max_translation_mm`, ...): blue = lowest, red = highest, grey = no value.
+In Blender press N, open the ForgeCAD tab, press Start (Esc or Stop ends it). What happens:
 
-### What each simulation can and cannot predict (slice)
+- Bullet rigid bodies run live: 150 coke lumps pour into the firebox and settle. Bricks, the
+  tuyere and the blower are kinematic, so you can grab and move them (G) while it runs and
+  the lumps react.
+- From 2.5 s on, a worker thread runs one simulator tick after another without freezing the
+  UI. Each tick sends every entry position and every lump position to
+  `forgecad/simulate/live.py`, which re-voxelises the scene into the coarse grid (the coke
+  bed zone becomes the bounding box of the lumps inside the firebox), maps the previous
+  temperatures onto the new cells, and makes one WSL call: blockMesh, topoSet, createPatch,
+  splitMeshRegions, then `chtMultiRegionSimpleFoam` (quasi-steady air, 120 iterations), then
+  `chtMultiRegionFoam` with `frozenFlow` for 60 simulated seconds of solid heat-up.
+- Results come back: lumps, bricks and the tuyere are coloured by temperature (dark grey,
+  red, orange, yellow, white over 20-1300 C), 60 air tracers move along the current velocity
+  field (blue cold to red hot), and the label and sidebar show simulated time, tick time,
+  blower state, fire power and the hottest lump.
+- Every tick writes `out/<build>/live/<build>.json` (moved positions, `state` temperatures,
+  `live` info) and the case in `out/<build>/live/case`; OpenFOAM runs in
+  `~/forgecad_cases/<build>_live`.
+- Moving the tuyere so it no longer crosses the domain edge removes the inlet: the blower
+  shows NO INLET, the fire (which is tied to the air flow) stops, and the parts cool.
 
-- Stability: rigid bricks under gravity in Bullet for 2 s. It says whether a stack stands or
-  tips. It knows nothing about mortar, thermal expansion or cracking.
-- Thermal: a coarse steady airflow + heat run with the fire as a uniform heat source in the
-  coke bed. It gives a first idea of where the heat goes. It has no radiation and no
-  chemistry, and uses constant material properties, so gas and bed peak temperatures are far
-  too high and brick temperatures are rough. Treat its numbers as trends, not values.
+Measured on an i5-1145G7 (4 cores, serial OpenFOAM): about 5 s per tick at 11,178 cells.
+
+## Other commands
+
+```text
+python -m forgecad check examples/forge_v2.json     # bounds, mass, contacts, overlaps
+python -m forgecad draw examples/forge_v2.json      # ISO 128-2 A3 sheet (SVG)
+python -m forgecad simulate stability examples/forge_v2.json
+python -m forgecad simulate thermal examples/forge_v2.json --cell-mm 20 --iterations 1000
+& $env:FORGECAD_BLENDER --python scripts/show_build.py -- out/forge_v2/thermal/forge_v2.json --color-by temperature_c
+```
+
+## Model
+
+- A build has title, note, groups, boxes, an optional top-level `part`, `ambient`, and
+  `domain_mm`. Each entry: name, group, x, y, z (minimum corner, mm), dx, dy, dz, optional
+  rotation (unit quaternion [w, x, y, z] about the box centre), `part`, `props` (inputs),
+  `state` (results only).
+- Shapes: box, box_with_hole (`props.hole`), tube (`outer_diameter_mm`, `wall_mm`,
+  `props.axis`), granular_bed. Materials: `parts/materials.json` (SI; firebrick, steel,
+  coke, air...). Props: `anchored`, `blower {flow_m3h, temperature_c, outlet_face}`.
+- Fire: Q = air mass flow x 2.85 MJ/kg (complete burn to CO2), spread over the coke bed;
+  coke use = Q / 28.2 MJ/kg. The bed is a DarcyForchheimer porous zone (Ergun: d = 150 (1-e)^2
+  / (e^3 dp^2), f = 3.5 (1-e) / (e^3 dp)).
+- Meshing rules: gaps of 3 mm or less are treated as mortar; round sections are equal-area
+  squares; a hole holding a part is merged into the holder; regions are per material (gas,
+  firebrick_dense, steel_s235).
+- One place for every swappable choice: `forgecad/config.py` (programs from the environment,
+  live mesh size, tick length, iterations, timer, lump and tracer counts, and the linear
+  solvers in `LINEAR`, which is where CPU solvers get swapped for OGL/Ginkgo on a CUDA GPU).
+
+## What it can and cannot predict (honest)
+
+- Rigid bodies: real Bullet physics (stacking, tipping, pouring). Lumps are convex hulls of
+  jittered icospheres; bricks are boxes.
+- Air: real OpenFOAM flow (kOmegaSST, buoyancy) but quasi-steady per tick and on a coarse
+  40 mm grid (3.2 mm planes where the tube wall is). Tracers are advected with the cell
+  velocity, 20 ms per step.
+- Heat: transient conduction in bricks and steel over real simulated time, with the air held
+  frozen during each 60 s step. No radiation, constant material properties and no chemistry,
+  so the gas in the bed reaches unphysical peaks (thousands of C) and brick temperatures are
+  rough. The coke bed has no solid heat capacity (it is porous gas).
+- The CFD voxelises entries by their axis-aligned bounding box: rotations are ignored there.
+
+## Status and next steps
+
+- Done and seen running on the target PC: check/draw, stability, steady thermal, live loop.
+- Next: radiation (viewFactor or fvDOM), temperature-dependent properties, an energy
+  balance, coke solid heat capacity, parallel runs (mpirun hung in WSL on 2026-12-11; check
+  OpenMPI settings), rotated-entry voxelisation, the GPU solver swap in `config.LINEAR`.

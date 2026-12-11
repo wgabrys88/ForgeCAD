@@ -1,4 +1,4 @@
-"""Command line: check a build, or draw it."""
+"""Command line: check, draw, or simulate a build."""
 
 from __future__ import annotations
 

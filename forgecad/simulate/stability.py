@@ -3,9 +3,9 @@
 from __future__ import annotations
 
 import json
-import os
 import subprocess
 
+from forgecad import config
 from forgecad.model import repo_root
 from forgecad.simulate import out_dir, save_result
 
@@ -17,7 +17,7 @@ def run_stability(build) -> int:
     folder = out_dir(build, "stability")
     poses = folder / "poses.json"
     command = [
-        os.environ["FORGECAD_BLENDER"], "--factory-startup", "--background", "--python-exit-code", "1",
+        config.BLENDER, "--factory-startup", "--background", "--python-exit-code", "1",
         "--python", str(repo_root() / "scripts" / "stability_run.py"), "--",
         str(build.source_path.resolve()), str(poses.resolve()),
     ]

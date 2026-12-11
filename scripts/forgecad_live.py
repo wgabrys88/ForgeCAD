@@ -11,6 +11,7 @@ import sys
 import threading
 from pathlib import Path
 
+import blf
 import bpy
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -41,6 +42,18 @@ def heat(t):
 def air(t):
     s = max(0.0, min(1.0, (t - 20.0) / 800.0))
     return (0.2 + 0.8 * s, 0.9 - 0.6 * s, 1.0 - 0.9 * s, 1.0)
+
+
+def overlay():
+    """Status pinned to the viewport's top-left corner, the same from every view angle."""
+    h = bpy.context.region.height
+    blf.size(0, 15)
+    blf.enable(0, blf.SHADOW)
+    blf.shadow(0, 3, 0.0, 0.0, 0.0, 1.0)
+    blf.color(0, 1.0, 1.0, 1.0, 1.0)
+    for i, line in enumerate(STATE["status"].split(" | ")):
+        blf.position(0, 60, h - 80 - i * 22, 0)
+        blf.draw(0, line)
 
 
 class Live:
@@ -100,13 +113,7 @@ class Live:
             scene.collection.objects.link(t)
         for t in self.tracers:
             t.hide_set(True)
-        curve = bpy.data.curves.new("forgecad_label", "FONT")
-        curve.size = 0.03
-        self.label = bpy.data.objects.new("forgecad_label", curve)
-        self.label.location = (-0.15, -0.6, 0.75)
-        self.label.rotation_euler = (1.5708, 0.0, 0.0)
-        self.label.color = (1, 1, 1, 1)
-        scene.collection.objects.link(self.label)
+        bpy.types.SpaceView3D.draw_handler_add(overlay, (), "WINDOW", "POST_PIXEL")
         self.paths = []
         self.step = 0
         self.thread = None
@@ -122,7 +129,6 @@ class Live:
                     sp.region_3d.view_distance = 1.9
 
     def set_label(self, text):
-        self.label.data.body = text
         STATE["status"] = text
 
     def geometry(self):

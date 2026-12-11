@@ -160,7 +160,7 @@ def run_thermal(build, cell_mm: float, iterations: int) -> int:
         "topoSet > log.topoSet 2>&1",
         "createPatch -overwrite > log.createPatch 2>&1",
         "splitMeshRegions -cellZones -overwrite > log.split 2>&1",
-        "topoSet -region gas -dict system/topoSetDict.bed > log.topoSet.bed 2>&1",
+        "topoSet -region gas > log.topoSet.bed 2>&1",
         "rm -rf 0 && cp -r 0.regions 0",
     ]
     t0 = time.time()
@@ -178,7 +178,7 @@ def run_thermal(build, cell_mm: float, iterations: int) -> int:
     if r.returncode != 0:
         print("SOLVER FAILED\n" + tail)
         return 1
-    latest = wsl(case, "foamListTimes -latestTime -region gas | tail -1").stdout.strip()
+    latest = wsl(case, "ls -d [0-9]* | sort -n | tail -1").stdout.strip()
     cells = {}
     for region in ["gas", *regions]:
         wsl(case, f"postProcess -region {region} -latestTime -func writeCellCentres > log.cc.{region} 2>&1 && postProcess -region {region} -latestTime -func writeCellVolumes > log.cv.{region} 2>&1")

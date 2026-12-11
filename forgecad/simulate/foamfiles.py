@@ -61,7 +61,7 @@ boundary
     files["system/topoSetDict"] = _file("topoSetDict", "actions\n(\n    " + "\n    ".join(actions) + "\n);")
     files["system/createPatchDict"] = _file("createPatchDict", "pointSync false;\npatches\n(\n    { name inlet; patchInfo { type patch; } constructFrom set; set inletFaces; }\n);")
     bed, bed_box = geo["zones"][0]
-    files["system/topoSetDict.bed"] = _file("topoSetDict", f"""actions
+    files["system/gas/topoSetDict"] = _file("topoSetDict", f"""actions
 (
     {{ name bedSet; type cellSet; action new; source boxToCell; box {_m(bed_box)}; }}
     {{ name bed; type cellZoneSet; action new; source setToCellZone; set bedSet; }}

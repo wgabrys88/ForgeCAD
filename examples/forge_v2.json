@@ -1,6 +1,6 @@
 {
  "title": "forge_v2: forge base with coke bed, front tuyere and blower",
- "note": "forge_base_v1 plus a coke bed, a level DN25 steel tuyere entering through the open front end (x = 578) 10 mm above the floor, and a 10 m3/h blower in front of it. The far end (x = 0) is closed by three standing bricks facing the blower, with one on-edge brick centred on top, level with the side walls.",
+ "note": "forge_base_v1 plus a coke bed, a level DN25 steel tuyere entering through the open front end (x = 578) 10 mm above the floor, and a 10 m3/h blower in front of it. The far end (x = 0) is closed by three standing bricks facing the blower, with two on-edge bricks stacked centred on top; the side walls get a second on-edge course (D) over C, the front bricks A3 and A3' stay single.",
  "part": "../parts/firebrick.json",
  "ambient": {
   "temperature_c": 20,
@@ -38,6 +38,16 @@
    "group": "W1"
   },
   {
+   "name": "D1",
+   "x": 0,
+   "y": 0,
+   "z": 344,
+   "dx": 230,
+   "dy": 64,
+   "dz": 114,
+   "group": "W1"
+  },
+  {
    "name": "A2",
    "x": 232,
    "y": 0,
@@ -62,6 +72,16 @@
    "x": 232,
    "y": 0,
    "z": 230,
+   "dx": 230,
+   "dy": 64,
+   "dz": 114,
+   "group": "W1"
+  },
+  {
+   "name": "D2",
+   "x": 232,
+   "y": 0,
+   "z": 344,
    "dx": 230,
    "dy": 64,
    "dz": 114,
@@ -108,6 +128,16 @@
    "group": "W2"
   },
   {
+   "name": "D1'",
+   "x": 0,
+   "y": 294,
+   "z": 344,
+   "dx": 230,
+   "dy": 64,
+   "dz": 114,
+   "group": "W2"
+  },
+  {
    "name": "A2'",
    "x": 232,
    "y": 294,
@@ -132,6 +162,16 @@
    "x": 232,
    "y": 294,
    "z": 230,
+   "dx": 230,
+   "dy": 64,
+   "dz": 114,
+   "group": "W2"
+  },
+  {
+   "name": "D2'",
+   "x": 232,
+   "y": 294,
+   "z": 344,
    "dx": 230,
    "dy": 64,
    "dz": 114,
@@ -243,6 +283,16 @@
    "group": "E"
   },
   {
+   "name": "E5",
+   "x": -66,
+   "y": 64,
+   "z": 344,
+   "dx": 64,
+   "dy": 230,
+   "dz": 114,
+   "group": "E"
+  },
+  {
    "name": "coke_bed",
    "x": 0,
    "y": 64,
@@ -321,7 +371,7 @@
    "edge": "#6b5e00"
   },
   "E": {
-   "label": "E end wall behind the firepot: 3 standing bricks facing the blower, 1 on-edge brick centred on top (x -66 to -2, top 344 like the side walls)",
+   "label": "E end wall behind the firepot: 3 standing bricks facing the blower, 2 on-edge bricks centred on top (x -66 to -2, top 458 like the side walls)",
    "color": "#c890d8",
    "edge": "#5a1f70"
   }

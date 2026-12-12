@@ -1,10 +1,7 @@
-"""GPU engine (NVIDIA Warp, CUDA). Every part of the build JSON becomes cells of one voxel grid
-(air, porous coke, solid with its material). Air: D3Q19 lattice Boltzmann (Smagorinsky BGK), solids
-bounce back, open faces at constant density (no gravity, so no hydrostatic error), floor is a wall,
-inlet cells at the blower outlet inside the tube bore. Coke cells: Ergun drag. Heat: upwind advection
-plus diffusion in air, conduction in solids, one temperature field. Fire: heat release = air mass
-flow entering the coke cells x FIRE_J_PER_KG_AIR, shared by coke cells by local speed. advance(dt)
-moves air, heat, fire and air markers together to the same sim time."""
+"""Wind on the GPU (NVIDIA Warp): every box of the build JSON is voxelised as solid cells, and air is a D3Q19
+lattice Boltzmann flow (regularised BGK + Smagorinsky LES). Uniform wind along -x, parallel to the ground:
+far field and sponges on the inlet (x max), sides and top, zero-gradient outlet at x min, bounce-back floor and
+bricks. Mean wind is averaged after SPIN_FT flow-through times; dead() gives the still-air share of the pit."""
 
 from __future__ import annotations
 
@@ -14,10 +11,9 @@ import numpy as np
 import warp as wp
 
 from forgecad import config
-from forgecad.model import default_part_path, load_build, load_materials, repo_root
+from forgecad.model import default_part_path, load_build
 from forgecad.quat import rotate
 
-AIR, POROUS, SOLID, INLET = 0, 1, 2, 3
 C = [(0, 0, 0), (1, 0, 0), (-1, 0, 0), (0, 1, 0), (0, -1, 0), (0, 0, 1), (0, 0, -1), (1, 1, 0), (-1, -1, 0), (1, -1, 0), (-1, 1, 0),
      (1, 0, 1), (-1, 0, -1), (1, 0, -1), (-1, 0, 1), (0, 1, 1), (0, -1, -1), (0, 1, -1), (0, -1, 1)]
 W = [1 / 3] + [1 / 18] * 6 + [1 / 36] * 12
@@ -25,123 +21,62 @@ OPP = [C.index(tuple(-v for v in c)) for c in C]
 
 
 @wp.func
-def feq(q: int, rho: float, u: wp.vec3, cx: wp.array(dtype=int), cy: wp.array(dtype=int), cz: wp.array(dtype=int), w: wp.array(dtype=float)):
-    cu = float(cx[q]) * u[0] + float(cy[q]) * u[1] + float(cz[q]) * u[2]
-    return w[q] * rho * (1.0 + 3.0 * cu + 4.5 * cu * cu - 1.5 * wp.dot(u, u))
+def feq_in(q: int, uin: float, cx: wp.array(dtype=int), w: wp.array(dtype=float)):
+    cu = float(cx[q]) * uin
+    return w[q] * (1.0 + 3.0 * cu + 4.5 * cu * cu - 1.5 * uin * uin)
 
 
 @wp.kernel
-def k_voxel(n: wp.vec3i, lo: wp.vec3, dx: float, ne: int, kind: wp.array(dtype=int), cen: wp.array(dtype=wp.vec3), r0: wp.array(dtype=wp.vec3),
-            r1: wp.array(dtype=wp.vec3), r2: wp.array(dtype=wp.vec3), half: wp.array(dtype=wp.vec3), axis: wp.array(dtype=int), ro: wp.array(dtype=float),
-            ri: wp.array(dtype=float), mat: wp.array(dtype=int), nl: int, lumps: wp.array(dtype=wp.vec3), lr: float, ic: wp.vec3, i0: wp.vec3, i1: wp.vec3,
-            i2: wp.vec3, ih: wp.vec3, bmat: int, bown: int, mk: wp.array(dtype=float), mrc: wp.array(dtype=float), typ: wp.array(dtype=int), k: wp.array(dtype=float),
-            rc: wp.array(dtype=float), owner: wp.array(dtype=int), count: wp.array(dtype=float), f: wp.array(dtype=float), uu: wp.array(dtype=wp.vec3),
-            cx: wp.array(dtype=int), cy: wp.array(dtype=int), cz: wp.array(dtype=int), w: wp.array(dtype=float)):
+def k_voxel(n: wp.vec3i, lo: wp.vec3, dx: float, ne: int, cen: wp.array(dtype=wp.vec3), r0: wp.array(dtype=wp.vec3), r1: wp.array(dtype=wp.vec3),
+            r2: wp.array(dtype=wp.vec3), half: wp.array(dtype=wp.vec3), solid: wp.array(dtype=int)):
     i = wp.tid()
-    x = i % n[0]
-    y = (i // n[0]) % n[1]
-    z = i // (n[0] * n[1])
-    p = lo + wp.vec3((float(x) + 0.5) * dx, (float(y) + 0.5) * dx, (float(z) + 0.5) * dx)
-    t = int(AIR)
-    m = int(0)
-    o = int(-1)
-    bore = int(0)
+    p = lo + wp.vec3((float(i % n[0]) + 0.5) * dx, (float((i // n[0]) % n[1]) + 0.5) * dx, (float(i // (n[0] * n[1])) + 0.5) * dx)
+    s = int(0)
     for e in range(ne):
         d = p - cen[e]
-        l = wp.vec3(wp.dot(d, r0[e]), wp.dot(d, r1[e]), wp.dot(d, r2[e]))
         h = half[e]
-        if wp.abs(l[0]) <= h[0] and wp.abs(l[1]) <= h[1] and wp.abs(l[2]) <= h[2]:
-            if kind[e] == 1:
-                rr = wp.dot(l, l) - l[axis[e]] * l[axis[e]]
-                if rr <= ri[e] * ri[e]:
-                    bore = 1
-                elif rr <= ro[e] * ro[e]:
-                    t = SOLID
-                    m = mat[e]
-                    o = e
-            elif kind[e] == 2:
-                if nl == 0 and t == AIR:
-                    t = POROUS
-                    m = mat[e]
-                    o = e
-            else:
-                t = SOLID
-                m = mat[e]
-                o = e
-    d = p - ic
-    nozzle = wp.abs(wp.dot(d, i0)) <= ih[0] and wp.abs(wp.dot(d, i1)) <= ih[1] and wp.abs(wp.dot(d, i2)) <= ih[2]
-    if bore == 1:
-        t = AIR
-        m = 0
-        o = -1
-        if nozzle:
-            t = INLET
-    if t == AIR:
-        for j in range(nl):
-            if wp.length(p - lumps[j]) <= lr:
-                t = POROUS
-                m = 1
-                o = ne + j
-    if t == AIR or t == INLET:
-        m = 0
-    if typ[i] == SOLID and t != SOLID:
-        for q in range(19):
-            f[q * n[0] * n[1] * n[2] + i] = w[q]
-        uu[i] = wp.vec3(0.0, 0.0, 0.0)
-    typ[i] = t
-    k[i] = mk[m]
-    rc[i] = mrc[m]
-    owner[i] = o
-    if o >= 0:
-        wp.atomic_add(count, o, 1.0)
+        if wp.abs(wp.dot(d, r0[e])) < h[0] and wp.abs(wp.dot(d, r1[e])) < h[1] and wp.abs(wp.dot(d, r2[e])) < h[2]:
+            s = 1
+    solid[i] = s
 
 
 @wp.kernel
-def k_lbm(n: wp.vec3i, f0: wp.array(dtype=float), f1: wp.array(dtype=float), typ: wp.array(dtype=int), uu: wp.array(dtype=wp.vec3),
-          tau0: float, smag: float, umax: float, drag_lin: float, drag_quad: float, fan: float, fdir: wp.vec3, fsum: wp.array(dtype=float), cx: wp.array(dtype=int), cy: wp.array(dtype=int), cz: wp.array(dtype=int),
-          w: wp.array(dtype=float), opp: wp.array(dtype=int)):
+def k_step(n: wp.vec3i, f: wp.array(dtype=float), g: wp.array(dtype=float), solid: wp.array(dtype=int), sfull: wp.array(dtype=float),
+           spres: wp.array(dtype=float), tau0: float, cs: float, uin: float, avg: int, acc: wp.array(dtype=wp.vec4), uu: wp.array(dtype=wp.vec3),
+           cx: wp.array(dtype=int), cy: wp.array(dtype=int), cz: wp.array(dtype=int), w: wp.array(dtype=float), opp: wp.array(dtype=int)):
     i = wp.tid()
-    t = typ[i]
-    if t == SOLID:
+    if solid[i] == 1:
         return
     nn = n[0] * n[1] * n[2]
     x = i % n[0]
     y = (i // n[0]) % n[1]
     z = i // (n[0] * n[1])
-    up = uu[i]
     fl = wp.vector(dtype=float, length=19)
+    fe = wp.vector(dtype=float, length=19)
     rho = float(0.0)
     mom = wp.vec3(0.0, 0.0, 0.0)
     for q in range(19):
-        sx = x - cx[q]
-        sy = y - cy[q]
-        sz = z - cz[q]
+        a = x - cx[q]
+        b = y - cy[q]
+        c = z - cz[q]
         v = float(0.0)
-        if sz < 0:
-            v = f0[opp[q] * nn + i]
-        elif sx < 0 or sy < 0 or sx >= n[0] or sy >= n[1] or sz >= n[2]:
-            v = feq(q, 1.0, wp.vec3(0.0, 0.0, 0.0), cx, cy, cz, w)
+        if c < 0:
+            v = f[opp[q] * nn + i]
+        elif a < 0:
+            v = f[q * nn + i + 1]
+        elif a >= n[0] or b < 0 or b >= n[1] or c >= n[2]:
+            v = feq_in(q, uin, cx, w)
         else:
-            j = sx + n[0] * (sy + n[1] * sz)
-            if typ[j] == SOLID:
-                v = f0[opp[q] * nn + i]
+            j = a + n[0] * (b + n[1] * c)
+            if solid[j] == 1:
+                v = f[opp[q] * nn + i]
             else:
-                v = f0[q * nn + j]
+                v = f[q * nn + j]
         fl[q] = v
         rho += v
         mom += wp.vec3(float(cx[q]), float(cy[q]), float(cz[q])) * v
     u = mom / rho
-    sp = wp.length(u)
-    if sp > umax:
-        u = u * (umax / sp)
-    if t == INLET:
-        wp.atomic_add(fsum, 0, wp.dot(u, fdir))
-        u = u + fan * fdir
-        sp = wp.length(u)
-        if sp > umax:
-            u = u * (umax / sp)
-    if t == POROUS:
-        u = u / (1.0 + drag_lin + drag_quad * wp.length(u))
+    usq = wp.dot(u, u)
     pxx = float(0.0)
     pyy = float(0.0)
     pzz = float(0.0)
@@ -149,98 +84,38 @@ def k_lbm(n: wp.vec3i, f0: wp.array(dtype=float), f1: wp.array(dtype=float), typ
     pxz = float(0.0)
     pyz = float(0.0)
     for q in range(19):
-        ne = fl[q] - feq(q, rho, u, cx, cy, cz, w)
-        a = float(cx[q])
-        b = float(cy[q])
-        c = float(cz[q])
-        pxx += a * a * ne
-        pyy += b * b * ne
-        pzz += c * c * ne
-        pxy += a * b * ne
-        pxz += a * c * ne
-        pyz += b * c * ne
-    pi = wp.sqrt(pxx * pxx + pyy * pyy + pzz * pzz + 2.0 * (pxy * pxy + pxz * pxz + pyz * pyz))
-    tau = 0.5 * (tau0 + wp.sqrt(tau0 * tau0 + smag * pi / rho))
+        ea = float(cx[q])
+        eb = float(cy[q])
+        ec = float(cz[q])
+        cu = ea * u[0] + eb * u[1] + ec * u[2]
+        fe[q] = w[q] * rho * (1.0 + 3.0 * cu + 4.5 * cu * cu - 1.5 * usq)
+        d = fl[q] - fe[q]
+        pxx += ea * ea * d
+        pyy += eb * eb * d
+        pzz += ec * ec * d
+        pxy += ea * eb * d
+        pxz += ea * ec * d
+        pyz += eb * ec * d
+    pn = wp.sqrt(pxx * pxx + pyy * pyy + pzz * pzz + 2.0 * (pxy * pxy + pxz * pxz + pyz * pyz))
+    tau = 0.5 * (tau0 + wp.sqrt(tau0 * tau0 + 18.0 * wp.sqrt(2.0) * cs * cs * pn / rho))
+    om = 1.0 - 1.0 / tau
+    sf = sfull[i]
+    sp = spres[i]
     for q in range(19):
-        e = feq(q, rho, u, cx, cy, cz, w)
-        f1[q * nn + i] = fl[q] - (fl[q] - e) / tau
+        ea = float(cx[q])
+        eb = float(cy[q])
+        ec = float(cz[q])
+        f1 = 4.5 * w[q] * ((ea * ea - 1.0 / 3.0) * pxx + (eb * eb - 1.0 / 3.0) * pyy + (ec * ec - 1.0 / 3.0) * pzz + 2.0 * (ea * eb * pxy + ea * ec * pxz + eb * ec * pyz))
+        v2 = fe[q] + om * f1
+        v2 += sf * (feq_in(q, uin, cx, w) - v2) + sp * (fe[q] / rho - fe[q])
+        g[q * nn + i] = v2
+    if avg == 1:
+        acc[i] = acc[i] + wp.vec4(rho, rho * u[0], rho * u[1], rho * u[2])
     uu[i] = u
 
 
 @wp.kernel
-def k_fire(n: wp.vec3i, typ: wp.array(dtype=int), uu: wp.array(dtype=wp.vec3), flux: float, sums: wp.array(dtype=float)):
-    i = wp.tid()
-    if typ[i] != POROUS:
-        return
-    x = i % n[0]
-    y = (i // n[0]) % n[1]
-    z = i // (n[0] * n[1])
-    wp.atomic_add(sums, 1, wp.length(uu[i]))
-    for s in range(6):
-        d = wp.vec3i(0, 0, 0)
-        d[s // 2] = 1 - 2 * (s % 2)
-        xx = x + d[0]
-        yy = y + d[1]
-        zz = z + d[2]
-        if xx >= 0 and yy >= 0 and zz >= 0 and xx < n[0] and yy < n[1] and zz < n[2]:
-            j = xx + n[0] * (yy + n[1] * zz)
-            if typ[j] == AIR or typ[j] == INLET:
-                un = -wp.dot(uu[j], wp.vec3(float(d[0]), float(d[1]), float(d[2])))
-                if un > 0.0:
-                    wp.atomic_add(sums, 0, un * flux)
-
-
-@wp.kernel
-def k_heat(n: wp.vec3i, typ: wp.array(dtype=int), uu: wp.array(dtype=wp.vec3), t0: wp.array(dtype=float), t1: wp.array(dtype=float),
-           k: wp.array(dtype=float), rc: wp.array(dtype=float), sums: wp.array(dtype=float), dt: float, dx: float, ul: float, rca: float,
-           tamb: float, tin: float, jkg: float, tmax: float, on_fire: int, on_adv: int):
-    i = wp.tid()
-    if typ[i] == INLET:
-        t1[i] = tin
-        return
-    x = i % n[0]
-    y = (i // n[0]) % n[1]
-    z = i // (n[0] * n[1])
-    ti = t0[i]
-    fluid = typ[i] != SOLID
-    s = float(0.0)
-    for f in range(6):
-        d = wp.vec3i(0, 0, 0)
-        d[f // 2] = 1 - 2 * (f % 2)
-        xx = x + d[0]
-        yy = y + d[1]
-        zz = z + d[2]
-        inside = xx >= 0 and yy >= 0 and zz >= 0 and xx < n[0] and yy < n[1] and zz < n[2]
-        tj = tamb
-        jf = False
-        un = float(0.0)
-        dv = wp.vec3(float(d[0]), float(d[1]), float(d[2]))
-        if inside:
-            j = xx + n[0] * (yy + n[1] * zz)
-            tj = t0[j]
-            jf = typ[j] != SOLID
-            s += 2.0 * k[i] * k[j] / (k[i] + k[j]) * (tj - ti) / (dx * dx)
-            un = 0.5 * wp.dot(uu[i] + uu[j], dv) * ul
-        elif zz >= 0:
-            jf = True
-            un = wp.dot(uu[i], dv) * ul
-        if on_adv == 1 and fluid and jf and un < 0.0:
-            s -= rca * un * (tj - ti) / dx
-    if on_fire == 1 and typ[i] == POROUS and sums[1] > 0.0:
-        s += sums[0] * jkg * wp.length(uu[i]) / sums[1] / (dx * dx * dx)
-    t1[i] = wp.min(ti + dt * s / rc[i], tmax)
-
-
-@wp.kernel
-def k_sum(t: wp.array(dtype=float), owner: wp.array(dtype=int), out: wp.array(dtype=float)):
-    i = wp.tid()
-    if owner[i] >= 0:
-        wp.atomic_add(out, owner[i], t[i])
-    wp.atomic_max(out, out.shape[0] - 1, t[i])
-
-
-@wp.kernel
-def k_markers(n: wp.vec3i, lo: wp.vec3, dx: float, ul: float, typ: wp.array(dtype=int), uu: wp.array(dtype=wp.vec3), pos: wp.array(dtype=wp.vec3),
+def k_markers(n: wp.vec3i, lo: wp.vec3, dx: float, ul: float, solid: wp.array(dtype=int), uu: wp.array(dtype=wp.vec3), pos: wp.array(dtype=wp.vec3),
               age: wp.array(dtype=float), dt: float, steps: int, amax: float):
     i = wp.tid()
     if age[i] < 0.0:
@@ -248,14 +123,11 @@ def k_markers(n: wp.vec3i, lo: wp.vec3, dx: float, ul: float, typ: wp.array(dtyp
     p = pos[i]
     for s in range(steps):
         g = (p - lo) / dx
-        x = int(g[0])
-        y = int(g[1])
-        z = int(g[2])
-        if g[0] < 0.0 or g[1] < 0.0 or g[2] < 0.0 or x >= n[0] or y >= n[1] or z >= n[2]:
+        if g[0] < 0.0 or g[1] < 0.0 or g[2] < 0.0 or g[0] >= float(n[0]) or g[1] >= float(n[1]) or g[2] >= float(n[2]):
             age[i] = -1.0
             return
-        j = x + n[0] * (y + n[1] * z)
-        if typ[j] == SOLID:
+        j = int(g[0]) + n[0] * (int(g[1]) + n[1] * int(g[2]))
+        if solid[j] == 1:
             age[i] = -1.0
             return
         p = p + uu[j] * ul * dt
@@ -265,179 +137,117 @@ def k_markers(n: wp.vec3i, lo: wp.vec3, dx: float, ul: float, typ: wp.array(dtyp
         age[i] = -1.0
 
 
-class Engine:
-    """Voxel grid + GPU physics of one build. set_geometry() re-voxelises moved parts and lumps, advance(dt) steps everything to sim_s + dt."""
+class Wind:
+    """Grid, sponges and lattice of one build; advance(steps) runs the GPU, dead() measures still air in PIT_MM."""
 
-    def __init__(self, build_path: str, tracers: int = config.LIVE_TRACERS):
+    def __init__(self, build_path: str, cell_mm: float = config.WIND_CELL_MM, tracers: int = config.LIVE_TRACERS):
         wp.init()
         self.device = wp.get_device(config.WARP_DEVICE)
         wp.set_device(self.device)
         self.build = load_build(build_path, default_part=default_part_path())
-        self.materials = load_materials(repo_root() / "parts")
-        b, m = self.build, self.materials
-        self.dx = config.CELL_MM / 1000.0
-        boxes = [self._aabb(e) for e in b.boxes]
-        g = config.DOMAIN_MARGIN_MM
-        lo = [min(a[i][0] for a in boxes) - g[2 * i] for i in range(3)]
-        hi = [max(a[i][1] for a in boxes) + g[2 * i + 1] for i in range(3)]
-        self.n = [math.ceil((hi[i] - lo[i]) / config.CELL_MM) for i in range(3)]
-        self.lo = [v / 1000.0 for v in lo]
-        self.cells = self.n[0] * self.n[1] * self.n[2]
-        blower = next(e for e in b.boxes if "blower" in e.props)
-        bl = blower.props["blower"]
-        self.flow = bl["flow_m3h"] / 3600.0
-        air = m["air"]
-        self.rho_air = config.AIR_RHO
-        self.rca = self.rho_air * air["cp"]
-        bed = next(e for e in b.boxes if e.part.shape == "granular_bed")
-        coke = m[bed.part.material.extra.get("key", bed.part.material.name)]
-        eps, dp = coke["voidage"], coke["particle_diameter_mm"] / 1000.0
-        self.lump_r = config.LUMP_POROUS_SCALE * dp / 2
-        names = sorted({self._key(e) for e in b.boxes if e.part.shape != "granular_bed"})
-        self.mat_index = {"air": 0, "coke": 1, **{k: i + 2 for i, k in enumerate(names)}}
-        mk = [air["k"], coke["k"]] + [m[k]["k"] for k in names]
-        mrc = [self.rca, eps * self.rca + (1 - eps) * coke["particle_density_kg_m3"] * coke["cp"]] + [m[k]["rho"] * m[k]["cp"] for k in names]
-        tube = next(e for e in b.boxes if e.part.shape == "tube")
-        bore = (tube.part.extra["outer_diameter_mm"] - 2 * tube.part.extra["wall_mm"]) / 1000.0
-        self.u_phys = self.flow / (math.pi / 4 * bore * bore)
-        self.dt = config.LBM_U_LATTICE * self.dx / self.u_phys
+        b = self.build.boxes
+        blo = np.array([[e.x, e.y, e.z] for e in b]).min(0)
+        bhi = np.array([[e.x + e.dx, e.y + e.dy, e.z + e.dz] for e in b]).max(0)
+        self.blo, self.bhi = blo, bhi
+        m, s, dx = config.MARGIN_MM, config.SPONGE_MM, cell_mm
+        lo = np.floor((blo - [m["down"] + s, m["side"] + s, 0]) / dx) * dx
+        lo[2] = 0.0
+        self.n = np.ceil((bhi + [m["up"] + s, m["side"] + s, m["top"] + s] - lo) / dx).astype(int)
+        self.lo_mm, self.dx_mm, self.dx = lo, dx, dx / 1000
+        self.cells = int(self.n.prod())
+        self.dt = config.U_LB * self.dx / config.WIND_MS
         self.ul = self.dx / self.dt
-        nu = air["mu"] / self.rho_air * self.dt / (self.dx * self.dx)
-        self.tau0 = max(0.5 + 3 * nu, config.LBM_TAU_MIN)
-        self.drag_lin = config.ON_DRAG * air["mu"] / self.rho_air * 150 * (1 - eps) ** 2 / (eps ** 3 * dp * dp) * self.dt
-        self.drag_quad = config.ON_DRAG * 0.5 * 2 * 1.75 * (1 - eps) / (eps ** 3 * dp) * self.dx
-        self.tamb = b.extra["ambient"]["temperature_c"] + 273.15
-        self.tin = bl["temperature_c"] + 273.15
-        self.blower = blower
-        d = lambda dt, v=0.0: wp.full(self.cells, v, dtype=dt, device=self.device)
+        self.tau0 = 0.5 + 3 * config.NU_AIR * self.dt / self.dx ** 2
+        self.uin = -config.U_LB
+        ft = int(self.n[0] / config.U_LB)
+        self.spin, self.total = int(config.SPIN_FT * ft), int((config.SPIN_FT + config.AVG_FT) * ft)
+        nx, ny, nz = self.n
+        Z, Y, X = np.meshgrid(*[np.arange(k, dtype=float) for k in (nz, ny, nx)], indexing="ij")
+        ns = s / dx
+        ramp = lambda d: config.SPONGE_MAX * np.clip(1 - d / ns, 0, 1) ** 2
+        self.sfull = wp.array(np.maximum.reduce([ramp(nx - 1 - X), ramp(Y), ramp(ny - 1 - Y), ramp(nz - 1 - Z)]).ravel(), dtype=float)
+        self.spres = wp.array(ramp(X).ravel(), dtype=float)
         self.cx, self.cy, self.cz = (wp.array([c[k] for c in C], dtype=int) for k in range(3))
         self.w, self.opp = wp.array(W, dtype=float), wp.array(OPP, dtype=int)
-        self.f0 = wp.array(np.repeat(np.array(W, dtype=np.float32), self.cells), dtype=float)
-        self.f1 = wp.zeros_like(self.f0)
-        self.typ, self.k, self.rc, self.owner = d(int, SOLID), d(float), d(float), d(int, -1)
+        self.solid = wp.zeros(self.cells, dtype=int)
+        self.acc = wp.zeros(self.cells, dtype=wp.vec4)
         self.uu = wp.zeros(self.cells, dtype=wp.vec3)
-        self.t0, self.t1 = d(float, self.tamb), d(float, self.tamb)
-        self.mk, self.mrc = wp.array(mk, dtype=float), wp.array(mrc, dtype=float)
-        self.sums = wp.zeros(2, dtype=float)
-        self.fsum = wp.zeros(1, dtype=float)
-        self.fan = 0.01 * config.ON_AIR  # fan push per step (lattice velocity), tuned each frame so the bore carries the blower flow
-        self.cap = tracers
-        self.pos = wp.zeros(tracers, dtype=wp.vec3)
-        self.age = wp.full(tracers, -1.0, dtype=float)
+        self.poses = None
+        self.set_geometry({})
+        feq = np.array([w * (1 + 3 * c[0] * self.uin + 4.5 * (c[0] * self.uin) ** 2 - 1.5 * self.uin ** 2) for c, w in zip(C, W)], dtype=np.float32)
+        f = np.repeat(feq, self.cells).reshape(19, self.cells)
+        f[:, self.solid.numpy() == 1] = 0
+        self.f, self.g = wp.array(f.ravel(), dtype=float), wp.array(f.ravel(), dtype=float)
+        self.steps, self.cap, self.due = 0, tracers, 0.0
+        self.pos, self.age = wp.zeros(tracers, dtype=wp.vec3), wp.full(tracers, -1.0, dtype=float)
         self.rng = np.random.default_rng(7)
-        self.due, self.sim_s, self.steps, self.q_w, self.mdot = 0.0, 0.0, 0, 0.0, 0.0
-        self.nl, self.entries = 0, list(b.boxes)
 
-    def _key(self, e):
-        return e.part.material.extra.get("key", e.part.material.name)
-
-    def _aabb(self, e):
-        r = [rotate(e.rotation, (float(k == 0), float(k == 1), float(k == 2))) for k in range(3)]
-        h, c = [e.dx / 2, e.dy / 2, e.dz / 2], e.centre
-        ext = [sum(abs(r[k][i]) * h[k] for k in range(3)) for i in range(3)]
-        return [(c[i] - ext[i], c[i] + ext[i]) for i in range(3)]
-
-    def set_geometry(self, positions: dict, lumps: list):
-        """positions: entry name -> (min corner mm of the unrotated box, rotation w x y z); lumps: lump centres (mm)."""
-        for e in self.entries:
+    def set_geometry(self, positions: dict):
+        """positions: entry name -> (min corner mm of the unrotated box, rotation w x y z); re-voxelises only when a pose changed."""
+        for e in self.build.boxes:
             if e.name in positions:
                 p = positions[e.name]
                 e.x, e.y, e.z = p[:3]
                 e.rotation = tuple(p[3:])
-        rows = []
-        for e in self.entries:
-            r = [rotate(e.rotation, (float(k == 0), float(k == 1), float(k == 2))) for k in range(3)]
-            shape = e.part.shape
-            kind = 1 if shape == "tube" else 2 if shape == "granular_bed" else 0
-            ax = "xyz".index(e.props.get("axis", "z"))
-            ro = e.part.extra.get("outer_diameter_mm", 0.0) / 2000
-            ri = ro - e.part.extra.get("wall_mm", 0.0) / 1000
-            ro = max(ro, ri + 1.5 * self.dx) if kind == 1 else ro  # wall at least 1.5 cells, else air leaks between cell centres (also diagonally)
-            mat = 1 if kind == 2 else self.mat_index[self._key(e)]
-            half = [e.dx / 2000, e.dy / 2000, e.dz / 2000]
-            if kind == 1:
-                half = [half[i] if i == ax else ro for i in range(3)]
-            rows.append((kind, [v / 1000 for v in e.centre], *r, half, ax, ro, ri, mat))
-        col = lambda i, dt: wp.array([row[i] for row in rows], dtype=dt)
-        bl = self.blower
-        face = bl.props["blower"]["outlet_face"]
-        a = "xyz".index(face[1])
-        s = -1.0 if face[0] == "-" else 1.0
-        r = [rotate(bl.rotation, (float(k == 0), float(k == 1), float(k == 2))) for k in range(3)]
-        h = [bl.dx / 2000, bl.dy / 2000, bl.dz / 2000]
-        out = [s * v for v in r[a]]
-        c = [bl.centre[i] / 1000 + out[i] * (h[a] + config.INLET_CELLS * self.dx / 2) for i in range(3)]
-        ih = list(h)
-        ih[a] = config.INLET_CELLS * self.dx / 2
-        self.fdir = wp.vec3(*out)
-        self.nl = len(lumps)
-        lp = wp.array([[v / 1000 for v in p] for p in lumps] or [[0.0, 0.0, 0.0]], dtype=wp.vec3)
-        self.count = wp.zeros(len(self.entries) + max(self.nl, 1), dtype=float)
-        wp.launch(k_voxel, self.cells, [wp.vec3i(*self.n), wp.vec3(*self.lo), self.dx, len(rows), col(0, int), col(1, wp.vec3), col(2, wp.vec3),
-                  col(3, wp.vec3), col(4, wp.vec3), col(5, wp.vec3), col(6, int), col(7, float), col(8, float), col(9, int), self.nl, lp, self.lump_r,
-                  wp.vec3(*c), wp.vec3(*r[0]), wp.vec3(*r[1]), wp.vec3(*r[2]), wp.vec3(*ih), self.mat_index[self._key(bl)], self.entries.index(bl), self.mk, self.mrc, self.typ, self.k, self.rc, self.owner,
-                  self.count, self.f0, self.uu, self.cx, self.cy, self.cz, self.w])
-        typ = self.typ.numpy()
-        self.counts = {"air": int((typ == AIR).sum()), "coke": int((typ == POROUS).sum()), "solid": int((typ == SOLID).sum()), "inlet": int((typ == INLET).sum())}
-        g = (np.argwhere(typ.reshape(self.n[2], self.n[1], self.n[0]) == INLET)[:, ::-1] + 0.5) * self.dx + np.array(self.lo)
-        self.inlet_pts = g
+        poses = [(e.x, e.y, e.z, *e.rotation) for e in self.build.boxes]
+        if poses == self.poses:
+            return
+        self.poses = poses
+        b = self.build.boxes
+        axes = [[rotate(e.rotation, (float(k == 0), float(k == 1), float(k == 2))) for k in range(3)] for e in b]
+        v3 = lambda rows: wp.array(rows, dtype=wp.vec3)
+        wp.launch(k_voxel, self.cells, [wp.vec3i(*self.n), wp.vec3(*(self.lo_mm / 1000)), self.dx, len(b), v3([[c / 1000 for c in e.centre] for e in b]),
+                  v3([a[0] for a in axes]), v3([a[1] for a in axes]), v3([a[2] for a in axes]), v3([[e.dx / 2000, e.dy / 2000, e.dz / 2000] for e in b]), self.solid])
+        self.solid_cells = int(self.solid.numpy().sum())
 
-    def advance(self, dt: float):
-        """Air, heat, fire and markers to sim_s + dt, all on the GPU, then sync."""
-        steps = max(1, round(dt / self.dt))
+    def advance(self, steps: int):
         n = wp.vec3i(*self.n)
-        self.fsum.zero_()
-        jkg = config.FIRE_J_PER_KG_AIR
         for _ in range(steps):
-            if config.ON_AIR or config.ON_DRAG:
-                wp.launch(k_lbm, self.cells, [n, self.f0, self.f1, self.typ, self.uu, self.tau0, config.LBM_SMAGORINSKY, config.LBM_U_MAX, self.drag_lin, self.drag_quad,
-                          self.fan, self.fdir, self.fsum, self.cx, self.cy, self.cz, self.w, self.opp])
-                self.f0, self.f1 = self.f1, self.f0
-            self.sums.zero_()
-            if config.ON_FIRE:
-                wp.launch(k_fire, self.cells, [n, self.typ, self.uu, self.rho_air * self.ul * self.dx * self.dx, self.sums])
-            if config.ON_HEAT:
-                wp.launch(k_heat, self.cells, [n, self.typ, self.uu, self.t0, self.t1, self.k, self.rc, self.sums, self.dt, self.dx, self.ul, self.rca,
-                          self.tamb, self.tin, jkg, config.FIRE_TMAX_C + 273.15, int(config.ON_FIRE), int(config.ON_AIR)])
-                self.t0, self.t1 = self.t1, self.t0
+            wp.launch(k_step, self.cells, [n, self.f, self.g, self.solid, self.sfull, self.spres, self.tau0, config.CS, self.uin, int(self.steps >= self.spin),
+                      self.acc, self.uu, self.cx, self.cy, self.cz, self.w, self.opp])
+            self.f, self.g = self.g, self.f
+            self.steps += 1
         self._markers(steps * self.dt)
-        mean = float(self.fsum.numpy()[0]) / max(1, self.counts["inlet"] * steps)
-        self.fan = self.fan * min(max(config.LBM_U_LATTICE / mean, 0.5), 2.0) if mean > 0 else self.fan * 2.0
-        self.fan = min(self.fan, config.FAN_MAX) * config.ON_AIR
-        self.fsum.zero_()
-        self.inlet_speed = mean * self.ul
         wp.synchronize_device(self.device)
-        self.steps += steps
-        self.sim_s += steps * self.dt
-        self.mdot = float(self.sums.numpy()[0])
-        self.q_w = self.mdot * jkg if config.ON_FIRE else 0.0
 
     def _markers(self, dt):
         age = self.age.numpy()
-        self.due = min(self.due + self.flow * 1000.0 * dt * config.LIVE_TRACER_PER_L * config.ON_AIR, float((age < 0).sum()))
+        self.due = min(self.due + config.LIVE_TRACER_PER_S * dt, float((age < 0).sum()))
         free = np.flatnonzero(age < 0)[: int(self.due)]
-        if len(free) and len(self.inlet_pts):
+        if len(free):
             self.due -= len(free)
+            w = config.LIVE_TRACER_WINDOW_MM
+            k = len(free)
+            p = np.stack([np.full(k, self.lo_mm[0] + (self.n[0] - 1) * self.dx_mm - config.SPONGE_MM),
+                          self.rng.uniform(self.blo[1] - w, self.bhi[1] + w, k), self.rng.uniform(self.dx_mm, self.bhi[2] + w, k)], 1) / 1000
             pos = self.pos.numpy()
-            pos[free] = self.inlet_pts[self.rng.integers(0, len(self.inlet_pts), len(free))] + self.rng.uniform(-0.5, 0.5, (len(free), 3)) * self.dx
-            age[free] = 0.0
+            pos[free], age[free] = p, 0.0
             self.pos, self.age = wp.array(pos, dtype=wp.vec3), wp.array(age, dtype=float)
-        sub = max(1, round(dt / (0.3 * self.dx / self.u_phys)))
-        wp.launch(k_markers, self.cap, [wp.vec3i(*self.n), wp.vec3(*self.lo), self.dx, self.ul, self.typ, self.uu, self.pos, self.age, dt / sub, sub, config.LIVE_TRACER_AGE_S])
+        sub = max(1, round(dt * config.WIND_MS / (0.3 * self.dx)))
+        wp.launch(k_markers, self.cap, [wp.vec3i(*self.n), wp.vec3(*(self.lo_mm / 1000)), self.dx, self.ul, self.solid, self.uu, self.pos, self.age,
+                  dt / sub, sub, config.LIVE_TRACER_AGE_S])
 
-    def result(self) -> dict:
-        """Mean T (C) per entry and lump, live markers (x y z mm, T C), fire and flow numbers."""
-        ne = len(self.entries)
-        s = wp.zeros(ne + max(self.nl, 1) + 1, dtype=float)
-        wp.launch(k_sum, self.cells, [self.t0, self.owner, s])
-        tot, cnt = s.numpy(), self.count.numpy()
-        mean = [tot[i] / cnt[i] - 273.15 if cnt[i] else None for i in range(len(cnt))]
+    def markers(self) -> list:
+        """(x, y, z mm, speed / free stream) per live marker."""
         age, pos = self.age.numpy(), self.pos.numpy()
         live = np.flatnonzero(age >= 0)
-        t = self.t0.numpy()
-        g = np.clip(((pos[live] - np.array(self.lo)) / self.dx).astype(int), 0, np.array(self.n) - 1)
-        mt = t[g[:, 0] + self.n[0] * (g[:, 1] + self.n[1] * g[:, 2])] - 273.15 if len(live) else []
-        return {"entries": {e.name: round(mean[i], 1) for i, e in enumerate(self.entries) if mean[i] is not None},
-                "lumps": [round(mean[ne + j], 1) if mean[ne + j] is not None else 20.0 for j in range(self.nl)],
-                "markers": [(*(pos[i] * 1000), mt[k]) for k, i in enumerate(live)], "t_max_c": round(float(tot[-1]) - 273.15, 1),
-                "sim_s": self.sim_s, "steps": self.steps, "q_w": self.q_w, "pipe_kg_h": self.inlet_speed * self.rho_air * self.counts["inlet"] / config.INLET_CELLS * self.dx * self.dx * 3600, "mdot_kg_h": self.mdot * 3600, "cells": self.counts}
+        u = self.uu.numpy()
+        g = np.clip(((pos[live] - self.lo_mm / 1000) / self.dx).astype(int), 0, self.n - 1)
+        sp = np.linalg.norm(u[g[:, 0] + self.n[0] * (g[:, 1] + self.n[1] * g[:, 2])], axis=1) / config.U_LB
+        return [(*(pos[i] * 1000), s) for i, s in zip(live, sp)]
+
+    def dead(self) -> float:
+        """Share of pit air cells whose mean speed (instantaneous before averaging starts) is below DEAD x free stream."""
+        nx, ny, nz = self.n
+        solid = self.solid.numpy().reshape(nz, ny, nx).astype(bool)
+        if self.steps > self.spin:
+            a = self.acc.numpy().reshape(nz, ny, nx, 4)
+            u = a[..., 1:] / np.where(solid, 1, a[..., 0])[..., None]
+        else:
+            u = self.uu.numpy().reshape(nz, ny, nx, 3)
+        sp = np.where(solid, 0, np.linalg.norm(u, axis=-1)) / config.U_LB
+        c = [self.lo_mm[k] + (np.arange(self.n[k]) + 0.5) * self.dx_mm for k in range(3)]
+        idx = [np.where((c[k] > r[0]) & (c[k] < r[1]))[0] for k, r in enumerate(config.PIT_MM.values())]
+        sl = np.ix_(idx[2], idx[1], idx[0])
+        air = ~solid[sl]
+        return float(((sp[sl] < config.DEAD) & air).sum() / air.sum())

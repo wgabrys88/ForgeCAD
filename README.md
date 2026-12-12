@@ -45,13 +45,13 @@ Launch options after the JSON path: `--tracers N` sets the air marker cap (defau
 
 To read the camera you have now: save the file in Blender (Ctrl+S), then run `blender -b your.blend --python-expr "import bpy; r=[a for a in bpy.context.window_manager.windows[0].screen.areas if a.type=='VIEW_3D'][0].spaces.active.region_3d; print(*r.view_location, *r.view_rotation, r.view_distance)"` and paste the eight numbers after `--view` or into `LIVE_VIEW`.
 
-In Blender the sidebar (N) opens on Item: the ForgeCAD live panel has Start and Stop (--start presses Start for you; Esc or Stop ends it). What happens:
+In Blender the sidebar (N) opens on Item: the ForgeCAD live panel has Start and Stop (--start presses Start for you; Esc or Stop ends it) and Save to JSON, which writes every part's current Blender location and rotation back into the build JSON (coke lumps are not saved). What happens:
 
 - Bullet rigid bodies run live: 150 coke lumps pour into the firebox and settle. Bricks, the
   tuyere and the blower are kinematic, so you can grab and move them (G) while it runs and
   the lumps react.
 - From 2.5 s on, a worker thread runs one simulator tick after another without freezing the
-  UI. Each tick sends every entry position and every lump position to
+  UI. Each tick sends every entry pose (location and rotation, anchored parts too) and every lump position to
   `forgecad/simulate/live.py`, which re-voxelises the scene into the coarse grid (the coke
   bed zone becomes the bounding box of the lumps inside the firebox), maps the previous
   temperatures onto the new cells, and makes one WSL call: blockMesh, topoSet, createPatch,
@@ -67,11 +67,12 @@ In Blender the sidebar (N) opens on Item: the ForgeCAD live panel has Start and 
 - Every tick writes `out/<build>/live/<build>.json` (moved positions, `state` temperatures,
   `live` info) and the case in `out/<build>/live/case`; OpenFOAM runs in
   `~/forgecad_cases/<build>_live`.
-- The inlet is where a tube crosses any face of the air domain (any axis, either side; in
-  forge_v2 the tuyere runs level along x through the open front end). Moving the tuyere so it no longer crosses the domain edge removes the inlet: the blower
+- The inlet is where a tube bore crosses a face of the air domain from its outer (blower) end.
+  The air enters along the tube axis, so a tilted tube blows at its angle, at the speed that
+  gives exactly the blower flow (in forge_v2 the tuyere runs 5 degrees down through the open front end). Moving the tuyere so it no longer crosses the domain edge removes the inlet: the blower
   shows NO INLET, the fire (which is tied to the air flow) stops, and the parts cool.
 
-Measured on an i5-1145G7 (4 cores, serial OpenFOAM): about 5 s per tick at 11,178 cells.
+Measured on an i5-1145G7 (4 cores, serial OpenFOAM): about 8-12 s per tick at 16,900 cells (forge_v2, 2026-12-12).
 
 ## Other commands
 
@@ -113,11 +114,12 @@ python -m forgecad simulate thermal examples/forge_v2.json --cell-mm 20 --iterat
   frozen during each 60 s step. No radiation, constant material properties and no chemistry,
   so the gas in the bed reaches unphysical peaks (thousands of C) and brick temperatures are
   rough. The coke bed has no solid heat capacity (it is porous gas).
-- The CFD voxelises entries by their axis-aligned bounding box: rotations are ignored there.
+- The CFD voxelises every entry by its pose: a cell belongs to a part when its centre lies inside
+  the part's rotated box, so a tilted thin tube wall is only partly resolved on the 40 mm grid.
 
 ## Status and next steps
 
 - Done and seen running on the target PC: check/draw, stability, steady thermal, live loop.
 - Next: radiation (viewFactor or fvDOM), temperature-dependent properties, an energy
   balance, coke solid heat capacity, parallel runs (mpirun hung in WSL on 2026-12-11; check
-  OpenMPI settings), rotated-entry voxelisation, the GPU solver swap in `config.LINEAR`.
+  OpenMPI settings), the GPU solver swap in `config.LINEAR`.

@@ -1,13 +1,14 @@
 """ForgeCAD live co-simulation for Blender 5.3 (UI). Run:
     blender --python scripts/forgecad_live.py -- examples/forge_v2.json
 then press Start in the 3D View sidebar (N) > Item > ForgeCAD live (or add --start to auto-start). Bullet runs live; each tick the
-current positions go to forgecad.simulate.live (OpenFOAM in WSL, worker thread) and the
+current poses (location and rotation) go to forgecad.simulate.live (OpenFOAM in WSL, worker thread) and the
 temperatures come back; the engine's air markers (Session.air) are stepped and drawn every timer
 step. Esc or Stop ends it and writes a dated snapshot. Launch options after the JSON path:
 --start, --view x y z qw qx qy qz dist, --tracers N, --resume [snapshot folder] (default newest)."""
 
 from __future__ import annotations
 
+import json
 import random
 import sys
 import threading
@@ -130,10 +131,14 @@ class Live:
         STATE["status"] = text
 
     def geometry(self):
+        """Entry poses: min corner (mm) of the unrotated box and rotation w x y z (w >= 0); lump centres (mm)."""
         pos = {}
         for e in self.entries:
-            t = bpy.data.objects[e.name].matrix_world.translation
-            pos[e.name] = (t.x * 1000 - e.dx / 2, t.y * 1000 - e.dy / 2, t.z * 1000 - e.dz / 2)
+            m = bpy.data.objects[e.name].matrix_world
+            t, q = m.translation, m.to_quaternion()
+            if q.w < 0:
+                q.negate()
+            pos[e.name] = (t.x * 1000 - e.dx / 2, t.y * 1000 - e.dy / 2, t.z * 1000 - e.dz / 2, *q)
         return pos, [tuple(v * 1000 for v in o.matrix_world.translation) for o in self.lumps]
 
     def lump_states(self):
@@ -219,6 +224,30 @@ class FORGECAD_OT_stop(bpy.types.Operator):
         return {"FINISHED"}
 
 
+class FORGECAD_OT_save(bpy.types.Operator):
+    """Write every entry's Blender pose back to the build JSON (moved coordinates to 0.1 mm, rotation to 7 decimals)"""
+    bl_idname = "forgecad.save_json"
+    bl_label = "Save to JSON"
+
+    def execute(self, context):
+        path, pos = Path(BUILD), LIVE.geometry()[0]
+        data = json.loads(path.read_text(encoding="utf-8"))
+        for raw in data["boxes"]:
+            if raw["name"] in pos:
+                p = pos[raw["name"]]
+                for k, v in zip("xyz", p):
+                    if abs(v - raw[k]) >= 0.05:
+                        raw[k] = int(r) if (r := round(v, 1)).is_integer() else r
+                q = [round(c, 7) + 0.0 for c in p[3:]]
+                if q == [1.0, 0.0, 0.0, 0.0]:
+                    raw.pop("rotation", None)
+                else:
+                    raw["rotation"] = [int(c) if c.is_integer() else c for c in q]
+        path.write_text(json.dumps(data, indent=1, ensure_ascii=False) + "\n", encoding="utf-8", newline="\n")
+        LIVE.set_label(f"saved {path.name}")
+        return {"FINISHED"}
+
+
 class FORGECAD_PT_live(bpy.types.Panel):
     bl_space_type = "VIEW_3D"
     bl_region_type = "UI"
@@ -229,11 +258,12 @@ class FORGECAD_PT_live(bpy.types.Panel):
         row = self.layout.row()
         row.operator("forgecad.live_start", icon="PLAY")
         row.operator("forgecad.live_stop", icon="PAUSE")
+        self.layout.operator("forgecad.save_json", icon="FILE_TICK")
         for line in STATE["status"].split(" | "):
             self.layout.label(text=line)
 
 
-for cls in (FORGECAD_OT_live, FORGECAD_OT_stop, FORGECAD_PT_live):
+for cls in (FORGECAD_OT_live, FORGECAD_OT_stop, FORGECAD_OT_save, FORGECAD_PT_live):
     bpy.utils.register_class(cls)
 
 

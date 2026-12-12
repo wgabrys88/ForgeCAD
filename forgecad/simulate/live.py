@@ -1,4 +1,4 @@
-"""Live co-simulation driver (stdlib, no bpy). Blender calls Session.tick(geometry) from a
+﻿"""Live co-simulation driver (stdlib, no bpy). Blender calls Session.tick(geometry) from a
 worker thread: the current entry positions are voxelised into the coarse grid, the previous
 temperatures are mapped onto it, then one WSL call runs quasi-steady air
 (chtMultiRegionSimpleFoam) and a transient solid heat-up with the air frozen
@@ -11,7 +11,6 @@ from __future__ import annotations
 import bisect
 import copy
 import json
-import math
 import random
 import shutil
 import subprocess
@@ -22,14 +21,15 @@ from forgecad import config
 from forgecad.model import load_build, load_materials, repo_root, default_part_path
 from forgecad.simulate import save_result
 from forgecad.simulate.foamfiles import case_files, field_files, read_scalar_field, read_vector_field
-from forgecad.simulate.thermal import RHO_AIR, Q_PER_KG_AIR, build_geometry
+from forgecad.simulate.thermal import RHO_AIR, Q_PER_KG_AIR, build_geometry, domain, inlet_velocity, inside, voxels
 
 
 class Session:
     def __init__(self, build_path: str, resume: Path | None = None, tracers: int = config.LIVE_TRACERS):
         self.build = load_build(build_path, default_part=default_part_path())
         self.materials = load_materials(repo_root() / "parts")
-        self.build.extra["domain_mm"] = self._domain()
+        d = domain(self.build)
+        self.build.extra["domain_mm"] = [d[0][0], d[1][0], d[2][0], *(b - a for a, b in d)]
         self.root = repo_root() / "out" / Path(build_path).stem
         self.folder = self.root / "live"
         self.folder.mkdir(parents=True, exist_ok=True)
@@ -49,7 +49,7 @@ class Session:
         old = load_build(folder / self.build.source_path.name, default_part=default_part_path())
         geo = build_geometry(old, self.materials)
         names = ["gas", *sorted({rg for _, rg, _ in geo["solids"]})]
-        cells = self._cells(geo, names[1:])
+        cells = self._cells(geo)
         temps = {rg: read_scalar_field((folder / "result" / f"T.{rg}").read_text(encoding="utf-8")) for rg in names}
         self.previous = ([p for rg in names for p in cells["centres"][rg]], [t for rg in names for t in temps[rg]])
         self.sim_s, self.ticks = old.extra["live"]["sim_s"], old.extra["live"]["ticks"]
@@ -70,19 +70,15 @@ class Session:
         (folder / "lumps.json").write_text(json.dumps({"sim_s": self.sim_s, "ticks": self.ticks, "lumps": lumps}), encoding="utf-8")
         return folder
 
-    def _domain(self):
-        free = [e for e in self.build.boxes if not e.props.get("anchored")]
-        lo = [min((e.x, e.y, e.z)[i] for e in free) for i in range(3)]
-        hi = [max((e.x + e.dx, e.y + e.dy, e.z + e.dz)[i] for e in free) for i in range(3)]
-        return [lo[0] - 150, lo[1] - 150, 0.0, hi[0] - lo[0] + 300, hi[1] - lo[1] + 300, hi[2] + 400]
-
     def tick(self, positions: dict, lumps: list) -> dict:
-        """positions: entry name -> min corner (mm); lumps: lump centres (mm)."""
+        """positions: entry name -> pose (min corner mm of the unrotated box, rotation w x y z); lumps: lump centres (mm)."""
         t0 = time.time()
         b = self.build
         for e in b.boxes:
             if e.name in positions:
-                e.x, e.y, e.z = (round(v, 2) for v in positions[e.name])
+                p = positions[e.name]
+                e.x, e.y, e.z = (round(v, 2) for v in p[:3])
+                e.rotation = tuple(p[3:])
         bed = next(e for e in b.boxes if e.part.shape == "granular_bed")
         r = bed.part.material.extra["particle_diameter_mm"] / 2
         heap = [p for p in lumps if _in(p, self.firebox)]
@@ -93,14 +89,12 @@ class Session:
             bed.dx, bed.dy, bed.dz = (hi[i] - lo[i] for i in range(3))
         geo = build_geometry(b, self.materials)
         regions = sorted({rg for _, rg, _ in geo["solids"]})
-        cells = self._cells(geo, regions)
+        cells = self._cells(geo)
         blower = next(e for e in b.boxes if "blower" in e.props)
         flow = _flow(b, geo)
         q = flow * RHO_AIR * Q_PER_KG_AIR
-        axis, side = (geo["inlets"][0][1], geo["inlets"][0][2]) if geo["inlets"] else (1, 0)
-        tube = geo["inlets"][0][0] if geo["inlets"] else None
-        velocity = flow / (math.pi / 4 * (tube.part.extra["outer_diameter_mm"] - 2 * tube.part.extra["wall_mm"]) ** 2 * 1e-6) if tube else 0.0
-        files = self._files(geo, regions, cells, q, velocity, axis, side, blower)
+        u = inlet_velocity(geo, cells, flow)[0] if geo["inlets"] else [0.0, 0.0, 0.0]
+        files = self._files(geo, regions, cells, q, u, blower)
         stage = self.folder / "case"
         for rel, text in files.items():
             path = stage / rel
@@ -148,33 +142,11 @@ class Session:
         save_result(copy.deepcopy(b), self.folder)
         return result
 
-    def _cells(self, geo, regions):
-        """Cell centres per region in splitMeshRegions order, same rules as the topoSetDict."""
-        axes, edges = [], []
-        for planes in geo["planes"]:
-            c, f = [], [planes[0]]
-            for a, b2 in zip(planes, planes[1:]):
-                k = max(1, math.ceil((b2 - a) / config.LIVE_CELL_MM - 1e-9))
-                c.extend(a + (i + 0.5) * (b2 - a) / k for i in range(k))
-                f.extend(a + (i + 1) * (b2 - a) / k for i in range(k))
-            axes.append(c)
-            edges.append(f)
-        tube_outer = [(rg, bx) for e, rg, bx in geo["solids"] if e.part.shape == "tube"]
-        sets = {rg: ([bx for _, r2, bx in geo["solids"] if r2 == rg], [bx for r2, bx in tube_outer if r2 != rg] + geo["carve"]) for rg in regions}
-        centres = {rg: [] for rg in ["gas", *regions]}
-        for z in axes[2]:
-            for y in axes[1]:
-                for x in axes[0]:
-                    p = (x, y, z)
-                    owner = "gas"
-                    for rg in regions:
-                        inc, cut = sets[rg]
-                        if any(_in(p, bx) for bx in inc) and not any(_in(p, bx) for bx in cut):
-                            owner = rg
-                            break
-                    centres[owner].append(p)
-        mapped = {rg: self._map(pts) for rg, pts in centres.items()}
-        return {"axes": axes, "edges": edges, "centres": centres, "mapped": mapped}
+    def _cells(self, geo):
+        """Cells of the grid (thermal.voxels) plus the previous temperatures mapped onto them."""
+        cells = voxels(geo, config.LIVE_CELL_MM)
+        cells["mapped"] = {rg: self._map(pts) for rg, pts in cells["centres"].items()}
+        return cells
 
     def _map(self, pts):
         ambient = self.build.extra["ambient"]["temperature_c"] + 273.15
@@ -193,11 +165,11 @@ class Session:
             out.append(min(near, key=lambda c: (c[0][0] - p[0]) ** 2 + (c[0][1] - p[1]) ** 2 + (c[0][2] - p[2]) ** 2)[1] if near else ambient)
         return out
 
-    def _files(self, geo, regions, cells, q, velocity, axis, side, blower):
+    def _files(self, geo, regions, cells, q, u, blower):
         n = config.LIVE_STEADY_ITERS
         ambient = self.build.extra["ambient"]
-        files = case_files(geo, self.materials, config.LIVE_CELL_MM, n, q, ambient["pressure_pa"])
-        fields = field_files(regions, axis, side, velocity, blower.props["blower"]["temperature_c"] + 273.15, ambient)
+        files = case_files(geo, cells, self.materials, config.LIVE_CELL_MM, n, q, ambient["pressure_pa"])
+        fields = field_files(regions, u, blower.props["blower"]["temperature_c"] + 273.15, ambient)
         ta = ambient["temperature_c"] + 273.15
         for rg in ["gas", *regions]:
             vals = cells["mapped"][rg]
@@ -242,8 +214,8 @@ PIMPLE {{ frozenFlow yes; momentumPredictor no; nOuterCorrectors 1; nCorrectors 
     def _results(self, geo, cells, temps, field, lumps):
         centres = cells["centres"]
         out = {"entries": {}}
-        for e, rg, box in geo["solids"]:
-            ids = [i for i, p in enumerate(centres[rg]) if _in(p, box)]
+        for e, rg, ob in geo["solids"]:
+            ids = [i for i, p in enumerate(centres[rg]) if inside(p, ob)]
             if ids:
                 mean = sum(temps[rg][i] for i in ids) / len(ids) - 273.15
                 e.state["temperature_c"] = round(mean, 1)

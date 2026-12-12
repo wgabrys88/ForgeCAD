@@ -25,7 +25,7 @@ def _grading(planes, cell_mm):
     return total_n, f"({parts})"
 
 
-def case_files(geo, materials, cell_mm, iterations, q_w, p0):
+def case_files(geo, cells, materials, cell_mm, iterations, q_w, p0):
     (x0, x1), (y0, y1), (z0, z1) = geo["domain"]
     nx, gx = _grading(geo["planes"][0], cell_mm)
     ny, gy = _grading(geo["planes"][1], cell_mm)
@@ -41,29 +41,19 @@ boundary
     open {{ type patch; faces ((4 5 6 7) (0 1 5 4) (3 7 6 2) (0 4 7 3) (1 2 6 5)); }}
 );""")
     regions = sorted({r for _, r, _ in geo["solids"]})
-    tube_outer = [(r, b) for e, r, b in geo["solids"] if e.part.shape == "tube"]
     actions = []
-    for region in regions:
-        boxes = " ".join(_m(b) for _, r, b in geo["solids"] if r == region)
-        actions.append(f"{{ name {region}Set; type cellSet; action new; source boxToCell; boxes ({boxes}); }}")
-        cut = [b for r, b in tube_outer if r != region] + geo["carve"]
-        if cut:
-            actions.append(f"{{ name {region}Set; type cellSet; action subtract; source boxToCell; boxes ({' '.join(_m(b) for b in cut)}); }}")
-    actions.append(f"{{ name gasSet; type cellSet; action new; source cellToCell; sets ({' '.join(r + 'Set' for r in regions)}); }}")
-    actions.append("{ name gasSet; type cellSet; action invert; }")
     for region in [*regions, "gas"]:
+        ids = " ".join(str(i) for i, o in enumerate(cells["owner"]) if o == region)
+        actions.append(f"{{ name {region}Set; type cellSet; action new; source labelToCell; value ({ids}); }}")
         actions.append(f"{{ name {region}; type cellZoneSet; action new; source setToCellZone; set {region}Set; }}")
-    for e, axis, side, box, _area in geo["inlets"]:
-        face = list(box)
-        c = geo["domain"][axis][side]
-        face[axis] = (c - 0.1, c + 0.1)
+    for *_, face, _d in geo["inlets"]:
         actions.append(f"{{ name inletFaces; type faceSet; action new; source boxToFace; box {_m(face)}; }}")
     files["system/topoSetDict"] = _file("topoSetDict", "actions\n(\n    " + "\n    ".join(actions) + "\n);")
     files["system/createPatchDict"] = _file("createPatchDict", "pointSync false;\npatches\n(\n    { name inlet; patchInfo { type patch; } constructFrom set; set inletFaces; }\n);")
-    bed, bed_box = geo["zones"][0]
+    bed = geo["zones"][0][0]
     files["system/gas/topoSetDict"] = _file("topoSetDict", f"""actions
 (
-    {{ name bedSet; type cellSet; action new; source boxToCell; box {_m(bed_box)}; }}
+    {{ name bedSet; type cellSet; action new; source labelToCell; value ({' '.join(map(str, cells['bed']))}); }}
     {{ name bed; type cellZoneSet; action new; source setToCellZone; set bedSet; }}
 );""")
     files["system/controlDict"] = _file("controlDict", f"""application chtMultiRegionSimpleFoam;
@@ -149,11 +139,10 @@ def _field(obj, cls, dims, internal, patches):
     return _file(obj, body + "}", cls=cls)
 
 
-def field_files(regions, axis, side, velocity, t_in, ambient):
+def field_files(regions, u, t_in, ambient):
     ta = ambient["temperature_c"] + 273.15
     p0 = ambient["pressure_pa"]
-    u = [0.0, 0.0, 0.0]
-    u[axis] = velocity if side == 0 else -velocity
+    velocity = math.sqrt(sum(v * v for v in u))
     uin = f"({u[0]} {u[1]} {u[2]})"
     k_in = 1.5 * (0.05 * velocity) ** 2
     om_in = math.sqrt(k_in) / (0.09 ** 0.25 * 0.0019)

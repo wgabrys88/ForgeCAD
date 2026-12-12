@@ -23,6 +23,10 @@ ARROW_RGBA = (0.05, 0.25, 0.95, 1.0)
 ARROW_OFFSET_M = 0.0005      # arrows sit just off the sheet
 GROUND_MARGIN_MM = 200.0     # ground extends past the static build
 GROUND_THICK_MM = 100.0      # slab thickness, top face on z = 0
+GRID_PAD_MM = 0.0            # extra air around the static boxes, before the margins
+POSE_POS_DIGITS = 1          # pose key, 0.1 mm
+POSE_ROT_DIGITS = 4          # pose key, 1e-4 on the quaternion
+WALL_EPS = 1e-4              # m/s and rad/s; a slower solid is a still wall
 
 LIVE_FPS = 24                # one Blender frame = 1 / LIVE_FPS s of sim time; Blender waits for the GPU
 LIVE_TIMER_S = 0.02

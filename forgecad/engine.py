@@ -5,8 +5,6 @@ bricks. Mean wind is averaged after SPIN_FT flow-through times; dead() gives the
 
 from __future__ import annotations
 
-import math
-
 import numpy as np
 import warp as wp
 

@@ -1,3 +1,0 @@
-{
- "firebrick_dense": {"aliases": ["firebrick"], "phase": "solid", "rho": 2085.717, "k": 1.0, "cp": 960, "emissivity": 0.85, "max_service_c": 1300, "friction": 0.5, "restitution": 0}
-}

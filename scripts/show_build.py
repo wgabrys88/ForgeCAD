@@ -4,7 +4,26 @@ from __future__ import annotations
 
 import bpy
 
-from forgecad.shapes.box import FACES, SIGNS
+# Local corner order matches fixtures/techdraw3d.py, before the centre offset.
+SIGNS = (
+    (-1.0, -1.0, -1.0),
+    (1.0, -1.0, -1.0),
+    (1.0, 1.0, -1.0),
+    (-1.0, 1.0, -1.0),
+    (-1.0, -1.0, 1.0),
+    (1.0, -1.0, 1.0),
+    (1.0, 1.0, 1.0),
+    (-1.0, 1.0, 1.0),
+)
+
+FACES = (
+    (0, 1, 2, 3),
+    (4, 5, 6, 7),
+    (0, 1, 5, 4),
+    (2, 3, 7, 6),
+    (1, 2, 6, 5),
+    (0, 3, 7, 4),
+)
 
 
 def clear_objects() -> None:

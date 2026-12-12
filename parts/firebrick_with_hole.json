@@ -1,6 +1,0 @@
-{
-  "name": "firebrick_with_hole",
-  "shape": "box_with_hole",
-  "size": [230, 114, 64],
-  "material": {"name": "firebrick", "density": 2.0857170099160945e-06}
-}

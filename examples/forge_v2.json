@@ -2,10 +2,6 @@
  "title": "forge_v2: forge base bricks only (wind case)",
  "note": "forge_base_v1 plus a second on-edge side course D and on-edge E4, E5 over the closed far end (x = 0); front A3, A3 prime single. Blower, tuyere and coke bed removed for the wind-only case.",
  "part": "../parts/firebrick.json",
- "ambient": {
-  "temperature_c": 20,
-  "pressure_pa": 101325
- },
  "boxes": [
   {
    "name": "A1",
@@ -195,7 +191,6 @@
    "dx": 114,
    "dy": 230,
    "dz": 64,
-   "label_at": "top",
    "group": "F"
   },
   {
@@ -206,7 +201,6 @@
    "dx": 114,
    "dy": 230,
    "dz": 64,
-   "label_at": "top",
    "group": "F"
   },
   {
@@ -217,7 +211,6 @@
    "dx": 114,
    "dy": 230,
    "dz": 64,
-   "label_at": "top",
    "group": "F"
   },
   {
@@ -228,7 +221,6 @@
    "dx": 114,
    "dy": 230,
    "dz": 64,
-   "label_at": "top",
    "group": "F"
   },
   {
@@ -239,7 +231,6 @@
    "dx": 114,
    "dy": 230,
    "dz": 64,
-   "label_at": "top",
    "group": "F"
   },
   {
@@ -296,23 +287,19 @@
  "groups": {
   "W1": {
    "label": "W1 front wall (depth 0–64)",
-   "color": "#e9a070",
-   "edge": "#7a2e00"
+   "color": "#e9a070"
   },
   "F": {
    "label": "F floor, flat (depth 64–294)",
-   "color": "#9ccc8a",
-   "edge": "#1f5e1a"
+   "color": "#9ccc8a"
   },
   "W2": {
    "label": "W2 back wall, copy of W1 (depth 294–358)",
-   "color": "#7fb0e0",
-   "edge": "#0b3d91"
+   "color": "#7fb0e0"
   },
   "E": {
    "label": "E end wall behind the firepot: 3 standing bricks facing the blower, on-edge bricks E4 and E5 centred on top (x -66 to -2, top 458 like the side walls)",
-   "color": "#c890d8",
-   "edge": "#5a1f70"
+   "color": "#c890d8"
   }
  }
 }

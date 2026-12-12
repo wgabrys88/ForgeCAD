@@ -56,6 +56,9 @@ class Live:
         for t in self.tracers:
             t.hide_set(True)
         self.thread, self.result, self.wall, self.t0 = None, None, 0.0, None
+        log_dir = ROOT / "out"
+        log_dir.mkdir(exist_ok=True)
+        self.log = (log_dir / "live.log").open("w", encoding="utf-8")
         self.set_label(f"ForgeCAD wind: press Start | GPU {self.wind.device.name}")
         for screen in bpy.data.screens:
             for area in screen.areas:
@@ -118,9 +121,18 @@ class Live:
         w = self.wind
         frame = bpy.context.scene.frame_current
         phase = "averaging" if w.steps > w.spin else "spin-up"
-        self.set_label(f"sim t = {w.steps * w.dt:.3f} s | frame {frame} = {frame / config.LIVE_FPS:.3f} s Blender | wall {self.wall:.2f} s per frame, "
-                       f"{time.time() - self.t0:.0f} s total | steps {w.steps} / {w.total} ({phase}) | still air {100 * w.dead():.2f} % | "
+        still = w.dead()
+        sim_t = w.steps * w.dt
+        blender_t = frame / config.LIVE_FPS
+        self.set_label(f"sim t = {sim_t:.3f} s | frame {frame} = {blender_t:.3f} s Blender | wall {self.wall:.2f} s per frame, "
+                       f"{time.time() - self.t0:.0f} s total | steps {w.steps} / {w.total} ({phase}) | still air {100 * still:.2f} % | "
                        f"{w.cells} cells of {w.dx_mm:.0f} mm, {w.solid_cells} solid | markers {len(pts)} | GPU {w.device.name}")
+        line = (f"STATUS frame={frame} steps={w.steps} total={w.total} sim_t={sim_t:.10f} "
+                f"blender_t={blender_t:.10f} gap={blender_t - sim_t:.10e} still={still:.10f} "
+                f"solid={w.solid_cells} cells={w.cells}")
+        print(line, flush=True)
+        self.log.write(line + "\n")
+        self.log.flush()
 
 
 LIVE = Live()

@@ -32,6 +32,7 @@ VIEW = [float(v) for v in ARGS[ARGS.index("--view") + 1 : ARGS.index("--view") +
 TRACERS = int(ARGS[ARGS.index("--tracers") + 1]) if "--tracers" in ARGS else config.LIVE_TRACERS
 GRAVITY = config.GRAVITY or "--gravity" in ARGS
 STOP_AT = int(ARGS[ARGS.index("--stop-at") + 1]) if "--stop-at" in ARGS else 0
+SHOT = Path(ARGS[ARGS.index("--shot") + 1]) if "--shot" in ARGS else None
 STATE = {"stop": False, "save": False, "quit": False, "status": "idle"}
 
 
@@ -329,6 +330,13 @@ class Live:
 LIVE = Live()
 
 
+def finish():
+    if SHOT:
+        SHOT.parent.mkdir(parents=True, exist_ok=True)
+        bpy.ops.screen.screenshot(filepath=str(SHOT.resolve()), check_existing=False)
+    bpy.ops.wm.quit_blender()
+
+
 class FORGECAD_OT_live(bpy.types.Operator):
     bl_idname = "forgecad.live_start"
     bl_label = "Start"
@@ -351,7 +359,8 @@ class FORGECAD_OT_live(bpy.types.Operator):
             context.window_manager.event_timer_remove(self._timer)
             LIVE.set_label("stopped | " + STATE["status"])
             if STATE["quit"]:
-                bpy.ops.wm.quit_blender()
+                context.area.tag_redraw()
+                bpy.app.timers.register(finish, first_interval=config.SHOT_DELAY_S)
             return {"CANCELLED"}
         return {"PASS_THROUGH"}
 

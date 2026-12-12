@@ -30,6 +30,7 @@ WALL_EPS = 1e-4              # m/s and rad/s; a slower solid is a still wall
 
 LIVE_FPS = 24                # one Blender frame = 1 / LIVE_FPS s of sim time; Blender waits for the GPU
 LIVE_TIMER_S = 0.02
+SHOT_DELAY_S = 0.4
 LIVE_TRACERS = 0             # air marker cap (--tracers N); 0 so the slices stay readable
 LIVE_TRACER_PER_S = 1500.0   # markers released per sim second on the inlet plane
 LIVE_TRACER_WINDOW_MM = 250  # release window around the bricks (y and up to the top)

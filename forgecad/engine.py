@@ -5,6 +5,8 @@ bricks. Mean wind is averaged after SPIN_FT flow-through times; dead() gives the
 
 from __future__ import annotations
 
+from pathlib import Path
+
 import numpy as np
 import warp as wp
 
@@ -249,3 +251,25 @@ class Wind:
         sl = np.ix_(idx[2], idx[1], idx[0])
         air = ~solid[sl]
         return float(((sp[sl] < config.DEAD) & air).sum() / air.sum())
+
+    def flow(self):
+        """Velocity field dead() uses, mean density (sum of f before averaging), and the solid mask."""
+        nx, ny, nz = self.n
+        solid = self.solid.numpy().reshape(nz, ny, nx).astype(bool)
+        if self.steps > self.spin:
+            a = self.acc.numpy().reshape(nz, ny, nx, 4)
+            u = a[..., 1:] / np.where(solid, 1, a[..., 0])[..., None]
+            rho = a[..., 0] / (self.steps - self.spin)
+        else:
+            u = self.uu.numpy().reshape(nz, ny, nx, 3)
+            rho = self.f.numpy().reshape(19, self.cells).sum(0).reshape(nz, ny, nx)
+        return u, rho, solid
+
+    def save(self, path):
+        """Mean (or instantaneous) velocity, density, solid mask, grid origin, cell size, steps, sim time."""
+        u, rho, solid = self.flow()
+        path = Path(path)
+        path.parent.mkdir(exist_ok=True)
+        np.savez_compressed(path, velocity=np.ascontiguousarray(u, dtype=np.float32), density=np.ascontiguousarray(rho, dtype=np.float32),
+                            solid=solid.astype(np.uint8), origin_mm=np.asarray(self.lo_mm, dtype=np.float64), cell_mm=np.float64(self.dx_mm),
+                            steps=np.int32(self.steps), sim_t=np.float64(self.steps * self.dt))

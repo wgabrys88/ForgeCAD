@@ -13,10 +13,13 @@ SPIN_FT = 5                  # flow-through times (domain length / U) before ave
 AVG_FT = 10                  # flow-through times averaged
 PIT_MM = {"x": (0, 578), "y": (64, 294), "z": (64, 458)}  # region where still air is measured
 DEAD = 0.2                   # still if mean speed < DEAD x free stream
+AIR_Y_MM = (PIT_MM["y"][0] + PIT_MM["y"][1]) / 2  # 179, vertical slice through the pit centre
+AIR_Z_MM = (PIT_MM["z"][0] + PIT_MM["z"][1]) / 2  # 261, horizontal slice at mid pit height
+AIR_PAD_MM = 80              # slice window around the brick box
 
 LIVE_FPS = 24                # one Blender frame = 1 / LIVE_FPS s of sim time; Blender waits for the GPU
 LIVE_TIMER_S = 0.02
-LIVE_TRACERS = 300           # air marker cap (--tracers N)
+LIVE_TRACERS = 0             # air marker cap (--tracers N); 0 so the slices stay readable
 LIVE_TRACER_PER_S = 1500.0   # markers released per sim second on the inlet plane
 LIVE_TRACER_WINDOW_MM = 250  # release window around the bricks (y and up to the top)
 LIVE_TRACER_AGE_S = 1.2      # sim seconds a marker lives

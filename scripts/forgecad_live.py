@@ -13,6 +13,7 @@ import time
 from pathlib import Path
 
 import bpy
+import numpy as np
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
@@ -29,12 +30,87 @@ START = "--start" in ARGS
 CELL = float(ARGS[ARGS.index("--cell") + 1]) if "--cell" in ARGS else config.WIND_CELL_MM
 VIEW = [float(v) for v in ARGS[ARGS.index("--view") + 1 : ARGS.index("--view") + 9]] if "--view" in ARGS else config.LIVE_VIEW
 TRACERS = int(ARGS[ARGS.index("--tracers") + 1]) if "--tracers" in ARGS else config.LIVE_TRACERS
-STATE = {"stop": False, "status": "idle"}
+STATE = {"stop": False, "save": False, "status": "idle"}
 
 
 def air(s):
     s = max(0.0, min(1.0, s / 1.5))
     return (s, 0.4 + 0.5 * (1 - abs(2 * s - 1)), 1.0 - s, 1.0)
+
+
+def _cmap(s):
+    """Dark below DEAD, green to bright above. s is speed / free stream."""
+    s = np.asarray(s, dtype=np.float64)
+    dark = s < config.DEAD
+    td = np.divide(s, config.DEAD, out=np.zeros_like(s), where=dark)
+    tb = np.minimum(1.0, np.maximum(0.0, s - config.DEAD))
+    return np.stack((np.where(dark, 0.0, 0.15 + 0.85 * tb), np.where(dark, 0.12 * td, 0.45 + 0.55 * tb),
+                     np.where(dark, 0.0, 0.05 * tb), np.ones_like(s)), 1).astype(np.float32)
+
+
+def _sheet_index(wind, axis, plane):
+    lo, n, dx = wind.lo_mm, wind.n, wind.dx_mm
+    i_plane = int(np.floor((plane - lo[axis]) / dx))
+    if i_plane < 0 or i_plane >= int(n[axis]):
+        return np.zeros((0, 3), np.int32)
+    box0, box1 = wind.blo - config.AIR_PAD_MM, wind.bhi + config.AIR_PAD_MM
+    a, b = [k for k in (0, 1, 2) if k != axis]
+    ia = np.arange(int(n[a]))
+    ib = np.arange(int(n[b]))
+    ca, cb = lo[a] + (ia + 0.5) * dx, lo[b] + (ib + 0.5) * dx
+    ia, ib = ia[(ca >= box0[a]) & (ca <= box1[a])], ib[(cb >= box0[b]) & (cb <= box1[b])]
+    aa, bb = np.meshgrid(ia, ib, indexing="ij")
+    idx = np.empty((aa.size, 3), np.int32)
+    idx[:, axis], idx[:, a], idx[:, b] = i_plane, aa.ravel(), bb.ravel()
+    return idx
+
+
+def _quad_coords(idx, lo, dx, plane, axis):
+    a, b = [k for k in (0, 1, 2) if k != axis]
+    co = np.zeros((len(idx), 4, 3), dtype=np.float64)
+    co[:, :, axis] = plane / 1000.0
+    a0, a1 = (lo[a] + idx[:, a] * dx) / 1000.0, (lo[a] + (idx[:, a] + 1) * dx) / 1000.0
+    b0, b1 = (lo[b] + idx[:, b] * dx) / 1000.0, (lo[b] + (idx[:, b] + 1) * dx) / 1000.0
+    co[:, 0, a], co[:, 0, b] = a0, b0
+    co[:, 1, a], co[:, 1, b] = a1, b0
+    co[:, 2, a], co[:, 2, b] = a1, b1
+    co[:, 3, a], co[:, 3, b] = a0, b1
+    return [(co[i, j, 0], co[i, j, 1], co[i, j, 2]) for i in range(len(idx)) for j in range(4)]
+
+
+def _arrow_coords(idx, lo, dx, plane, axis, u, solid):
+    a, b = [k for k in (0, 1, 2) if k != axis]
+    c = np.zeros((len(idx), 3), dtype=np.float64)
+    c[:, axis] = plane / 1000.0 + 0.0005
+    c[:, a] = (lo[a] + (idx[:, a] + 0.5) * dx) / 1000.0
+    c[:, b] = (lo[b] + (idx[:, b] + 0.5) * dx) / 1000.0
+    vel = np.stack((u[idx[:, 2], idx[:, 1], idx[:, 0], a], u[idx[:, 2], idx[:, 1], idx[:, 0], b]), 1)
+    nvel = np.linalg.norm(vel, axis=1)
+    length = np.where(solid[idx[:, 2], idx[:, 1], idx[:, 0]], 0.0, 0.45 * (dx / 1000.0) * np.minimum(nvel / config.U_LB, 1.0))
+    d = np.zeros_like(vel)
+    ok = nvel > 1e-12
+    d[ok] = vel[ok] / nvel[ok, None]
+    p = np.column_stack((-d[:, 1], d[:, 0]))
+    width, back = 0.22 * length, 0.2 * length
+    tri = np.repeat(c[:, None, :], 3, axis=1)
+    tri[:, 0, a] += d[:, 0] * length
+    tri[:, 0, b] += d[:, 1] * length
+    tri[:, 1, a] += -d[:, 0] * back + p[:, 0] * width
+    tri[:, 1, b] += -d[:, 1] * back + p[:, 1] * width
+    tri[:, 2, a] += -d[:, 0] * back - p[:, 0] * width
+    tri[:, 2, b] += -d[:, 1] * back - p[:, 1] * width
+    return tri.reshape(-1)
+
+
+def _mesh(name, verts, faces):
+    mesh = bpy.data.meshes.new(name)
+    mesh.from_pydata(verts, [], faces)
+    mesh.update()
+    attr = mesh.color_attributes.new("speed", type="FLOAT_COLOR", domain="CORNER")
+    mesh.color_attributes.active_color = attr
+    obj = bpy.data.objects.new(name, mesh)
+    bpy.context.scene.collection.objects.link(obj)
+    return obj, attr
 
 
 class Live:
@@ -47,14 +123,29 @@ class Live:
         scene.render.fps = config.LIVE_FPS
         scene.frame_set(1)
         self.carry = 0.0
-        bpy.ops.mesh.primitive_ico_sphere_add(subdivisions=1, radius=0.006)
-        dot = bpy.context.active_object
-        self.tracers = [dot] + [bpy.data.objects.new(f"air_{i:03d}", dot.data) for i in range(1, TRACERS)]
-        dot.name = "air_000"
-        for t in self.tracers[1:]:
-            scene.collection.objects.link(t)
-        for t in self.tracers:
-            t.hide_set(True)
+        self.tracers = []
+        if TRACERS:
+            bpy.ops.mesh.primitive_ico_sphere_add(subdivisions=1, radius=0.006)
+            dot = bpy.context.active_object
+            self.tracers = [dot] + [bpy.data.objects.new(f"air_{i:03d}", dot.data) for i in range(1, TRACERS)]
+            dot.name = "air_000"
+            dot.data.materials.append(bpy.data.materials.new("air"))
+            for t in self.tracers:
+                if t is not dot:
+                    scene.collection.objects.link(t)
+                t.hide_set(True)
+                t.material_slots[0].link = "OBJECT"
+                t.material_slots[0].material = bpy.data.materials.new(t.name)
+        self.map = []
+        for name, axis, plane in (("slice_y", 1, config.AIR_Y_MM), ("slice_z", 2, config.AIR_Z_MM)):
+            idx = _sheet_index(self.wind, axis, plane)
+            n = len(idx)
+            obj, attr = _mesh(name, _quad_coords(idx, self.wind.lo_mm, self.wind.dx_mm, plane, axis),
+                              [(i * 4, i * 4 + 1, i * 4 + 2, i * 4 + 3) for i in range(n)])
+            aobj, aattr = _mesh("arrow_" + name[-1], [(0.0, 0.0, 0.0)] * (n * 3), [(i * 3, i * 3 + 1, i * 3 + 2) for i in range(n)])
+            if n:
+                aattr.data.foreach_set("color", [0.05, 0.25, 0.95, 1.0] * (n * 3))
+            self.map.append((idx, axis, plane, obj, attr, aobj))
         self.thread, self.result, self.wall, self.t0 = None, None, 0.0, None
         log_dir = ROOT / "out"
         log_dir.mkdir(exist_ok=True)
@@ -65,7 +156,8 @@ class Live:
                 if area.type == "VIEW_3D":
                     sp = area.spaces.active
                     sp.shading.type = "SOLID"
-                    sp.shading.color_type = "OBJECT"
+                    sp.shading.color_type = "VERTEX"
+                    sp.shading.show_backface_culling = False
                     sp.region_3d.view_perspective = "PERSP"
                     sp.region_3d.view_location = VIEW[:3]
                     sp.region_3d.view_rotation = VIEW[3:7]
@@ -93,10 +185,19 @@ class Live:
             self.t0 = time.time()
         if self.thread:
             self.apply(self.result)
+            self.thread = None
+            if STATE["stop"] or STATE["save"]:
+                self.save()
+                STATE["save"] = False
+            if STATE["stop"]:
+                return
             bpy.context.scene.frame_set(bpy.context.scene.frame_current + 1)
         if self.wind.steps >= self.wind.total:
+            self.save()
             STATE["stop"] = True
             print("RESULT", STATE["status"], flush=True)
+            return
+        if STATE["stop"]:
             return
         self.carry += 1.0 / config.LIVE_FPS
         n = int(self.carry / self.wind.dt)
@@ -117,6 +218,7 @@ class Live:
                 x, y, z, s = pts[i]
                 t.location = (x / 1000, y / 1000, z / 1000)
                 t.color = air(s)
+                t.material_slots[0].material.diffuse_color = t.color
                 if t.hide_get():
                     t.hide_set(False)
             elif not t.hide_get():
@@ -133,9 +235,29 @@ class Live:
         line = (f"STATUS frame={frame} steps={w.steps} total={w.total} sim_t={sim_t:.10f} "
                 f"blender_t={blender_t:.10f} gap={blender_t - sim_t:.10e} still={still:.10f} "
                 f"solid={w.solid_cells} cells={w.cells}")
+        ms = self._paint()
         print(line, flush=True)
-        self.log.write(line + "\n")
+        map_line = f"MAP ms={ms:.3f} wall={self.wall:.4f}"
+        print(map_line, flush=True)
+        self.log.write(line + "\n" + map_line + "\n")
         self.log.flush()
+
+    def _paint(self):
+        t0 = time.perf_counter()
+        u, _, solid = self.wind.flow()
+        sp = np.where(solid, 0.0, np.linalg.norm(u, axis=-1)) / config.U_LB
+        for idx, axis, plane, obj, attr, aobj in self.map:
+            if len(idx) == 0:
+                continue
+            cols = np.repeat(_cmap(sp[idx[:, 2], idx[:, 1], idx[:, 0]]), 4, axis=0)
+            attr.data.foreach_set("color", cols.reshape(-1).tolist())
+            obj.data.update()
+            aobj.data.vertices.foreach_set("co", _arrow_coords(idx, self.wind.lo_mm, self.wind.dx_mm, plane, axis, u, solid).tolist())
+            aobj.data.update()
+        return (time.perf_counter() - t0) * 1000.0
+
+    def save(self):
+        self.wind.save(ROOT / "out" / "air.npz")
 
 
 LIVE = Live()
@@ -154,12 +276,14 @@ class FORGECAD_OT_live(bpy.types.Operator):
         return {"RUNNING_MODAL"}
 
     def modal(self, context, event):
-        if event.type == "ESC" or STATE["stop"]:
+        if event.type == "ESC":
+            STATE["stop"] = True
+        if event.type == "TIMER" or (STATE["stop"] and not (LIVE.thread and LIVE.thread.is_alive())):
+            LIVE.update()
+        if STATE["stop"] and not (LIVE.thread and LIVE.thread.is_alive()):
             context.window_manager.event_timer_remove(self._timer)
             LIVE.set_label("stopped | " + STATE["status"])
             return {"CANCELLED"}
-        if event.type == "TIMER":
-            LIVE.update()
         return {"PASS_THROUGH"}
 
 
@@ -169,6 +293,18 @@ class FORGECAD_OT_stop(bpy.types.Operator):
 
     def execute(self, context):
         STATE["stop"] = True
+        return {"FINISHED"}
+
+
+class FORGECAD_OT_save(bpy.types.Operator):
+    bl_idname = "forgecad.live_save"
+    bl_label = "Save air"
+
+    def execute(self, context):
+        if LIVE.thread and LIVE.thread.is_alive():
+            STATE["save"] = True
+        else:
+            LIVE.save()
         return {"FINISHED"}
 
 
@@ -182,11 +318,12 @@ class FORGECAD_PT_live(bpy.types.Panel):
         row = self.layout.row()
         row.operator("forgecad.live_start", icon="PLAY")
         row.operator("forgecad.live_stop", icon="PAUSE")
+        self.layout.operator("forgecad.live_save", icon="FILE")
         for line in STATE["status"].split(" | "):
             self.layout.label(text=line)
 
 
-for cls in (FORGECAD_OT_live, FORGECAD_OT_stop, FORGECAD_PT_live):
+for cls in (FORGECAD_OT_live, FORGECAD_OT_stop, FORGECAD_OT_save, FORGECAD_PT_live):
     bpy.utils.register_class(cls)
 
 

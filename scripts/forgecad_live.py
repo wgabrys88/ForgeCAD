@@ -1,7 +1,7 @@
 """ForgeCAD live wind for Blender 5.3 (UI). Run:
     blender --python scripts/forgecad_live.py -- examples/forge_v2.json --start
 One shared clock: each step Blender hands the part poses to the GPU engine (forgecad.engine, worker thread),
-which advances the wind by exactly one frame of sim time; only then Blender steps one frame. Live info is in
+which advances the wind by one frame of sim time, within one lattice step; only then Blender steps one frame. Live info is in
 the 3D View sidebar (N) > Item > ForgeCAD live. Options after the JSON path: --start, --cell MM,
 --view x y z qw qx qy qz dist, --tracers N."""
 
@@ -46,7 +46,7 @@ class Live:
         scene.frame_start, scene.frame_end = 1, 1_000_000
         scene.render.fps = config.LIVE_FPS
         scene.frame_set(1)
-        self.per_frame = max(1, round(1.0 / config.LIVE_FPS / self.wind.dt))
+        self.carry = 0.0
         bpy.ops.mesh.primitive_ico_sphere_add(subdivisions=1, radius=0.006)
         dot = bpy.context.active_object
         self.tracers = [dot] + [bpy.data.objects.new(f"air_{i:03d}", dot.data) for i in range(1, TRACERS)]
@@ -98,13 +98,16 @@ class Live:
             STATE["stop"] = True
             print("RESULT", STATE["status"], flush=True)
             return
-        self.thread = threading.Thread(target=self.work, args=(self.geometry(),), daemon=True)
+        self.carry += 1.0 / config.LIVE_FPS
+        n = int(self.carry / self.wind.dt)
+        self.carry -= n * self.wind.dt
+        self.thread = threading.Thread(target=self.work, args=(self.geometry(), n), daemon=True)
         self.thread.start()
 
-    def work(self, pos):
+    def work(self, pos, n):
         t0 = time.time()
         self.wind.set_geometry(pos)
-        self.wind.advance(min(self.per_frame, self.wind.total - self.wind.steps))
+        self.wind.advance(min(n, self.wind.total - self.wind.steps))
         self.result = self.wind.markers()
         self.wall = time.time() - t0
 

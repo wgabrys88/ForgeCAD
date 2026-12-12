@@ -113,9 +113,10 @@ def _mesh(name, verts, faces):
 
 class Live:
     def __init__(self):
-        self.wind = Engine(BUILD, CELL, TRACERS, "--wind" in ARGS)
+        self.wind = Engine(BUILD, CELL, TRACERS, "--wind" in ARGS, "--heat" in ARGS)
         clear_objects()
         build_scene(self.wind.build)
+        bpy.context.view_layer.objects.active = bpy.data.objects[self.wind.build.boxes[0].name]
         scene = bpy.context.scene
         scene.frame_start, scene.frame_end = 1, config.FRAME_END
         scene.render.fps = config.LIVE_FPS
@@ -242,10 +243,16 @@ class Live:
                   f"{pool / 2**20:.1f} MiB Warp", w.device.name]
         status += [f"{name} still {d['still']:.2%}" for name, d in self.regions.items()]
         status += [name + " outside grid" for name in self.skipped]
+        self.metrics = w.thermal.report() if w.thermal else {}
+        if w.thermal:
+            self.metrics.update(gas_C=w.temperature[~solid].max(), solid_C=w.temperature[solid].max())
+            status.append(f"Gas {self.metrics['gas_C']:.1f} C   Solid {self.metrics['solid_C']:.1f} C")
         self.set_label(" | ".join(status))
         line = (f"STATUS frame={frame} steps={w.steps} sim_t={sim_t:.10f} gap={blender_t - sim_t:.10e} "
                 f"still={still} solid={w.solid_cells} cells={w.cells} rho_min={low:.7f} nan={nan} "
                 f"pool_MiB={pool / 2**20:.2f} device_MiB={self.peak / 2**20:.2f} elapsed={time.perf_counter()-self.t0:.3f}")
+        self.metrics.update({f"{name}.{key}": val for name, stats in self.regions.items() for key, val in stats.items()})
+        line += "".join(f" {k}={v:.9g}" for k, v in self.metrics.items())
         print(line, flush=True)
         map_line = f"MAP ms={ms:.3f} wall={self.wall:.4f}"
         print(map_line, flush=True)

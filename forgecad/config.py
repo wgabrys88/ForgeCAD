@@ -45,3 +45,7 @@ LIVE_TRACER_WINDOW_MM = 250  # release window around the bricks (y and up to the
 LIVE_TRACER_AGE_S = 1.2      # sim seconds a marker lives
 # Live viewport start camera: target x y z (m), rotation quaternion w x y z, distance (m). Override with --view x y z qw qx qy qz dist.
 LIVE_VIEW = (0.3727, 0.2423, 0.2063, 0.51746, 0.32072, 0.41793, 0.67432, 0.9163)
+AMBIENT_C = 20.0
+ENTHALPY_BINS = 4096
+CALM_MARGIN_MM = dict(up=200, down=200, side=200, top=450)
+CALM_SPONGE_MM = 100

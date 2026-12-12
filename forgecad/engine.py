@@ -10,6 +10,7 @@ import warp as wp
 
 from forgecad import config
 from forgecad.model import load_build
+from forgecad.thermal import Thermal
 from forgecad.quat import rotate
 
 C = [(0, 0, 0), (1, 0, 0), (-1, 0, 0), (0, 1, 0), (0, -1, 0), (0, 0, 1), (0, 0, -1), (1, 1, 0), (-1, -1, 0), (1, -1, 0), (-1, 1, 0),
@@ -51,7 +52,7 @@ def k_voxel(n: wp.vec3i, lo: wp.vec3, dx: float, ne: int, cen: wp.array(dtype=wp
 def k_step(n: wp.vec3i, f: wp.array(dtype=float), g: wp.array(dtype=float), solid: wp.array(dtype=int), sfull: wp.array(dtype=float),
            spres: wp.array(dtype=float), tau0: float, cs: float, uin: wp.vec3, outlet: int, avg: int, acc: wp.array(dtype=wp.vec4), uu: wp.array(dtype=wp.vec3),
            cx: wp.array(dtype=int), cy: wp.array(dtype=int), cz: wp.array(dtype=int), w: wp.array(dtype=float), opp: wp.array(dtype=int),
-           uwall: wp.array(dtype=wp.vec3), live_rho: wp.array(dtype=float)):
+           uwall: wp.array(dtype=wp.vec3), live_rho: wp.array(dtype=float), T: wp.array(dtype=float), gas: wp.vec4, gravity: float):
     i = wp.tid()
     if solid[i] == 1:
         return
@@ -106,7 +107,15 @@ def k_step(n: wp.vec3i, f: wp.array(dtype=float), g: wp.array(dtype=float), soli
         pxz += ea * ec * d
         pyz += eb * ec * d
     pn = wp.sqrt(pxx * pxx + pyy * pyy + pzz * pzz + 2.0 * (pxy * pxy + pxz * pxz + pyz * pyz))
-    tau = 0.5 * (tau0 + wp.sqrt(tau0 * tau0 + 18.0 * wp.sqrt(2.0) * cs * cs * pn / rho))
+    local_tau = tau0
+    du = wp.vec3(0.0, 0.0, 0.0)
+    if T:
+        t = T[i]
+        ratio = t / gas[1]
+        local_tau = 0.5 + gas[3] * ratio * wp.sqrt(ratio) * (gas[1] + gas[2]) / (t + gas[2]) * t / gas[0]
+        du[2] = gravity * (1.0 - gas[0] / t)
+    target = u + du
+    tau = 0.5 * (local_tau + wp.sqrt(local_tau * local_tau + 18.0 * wp.sqrt(2.0) * cs * cs * pn / rho))
     om = 1.0 - 1.0 / tau
     sf = sfull[i]
     sp = spres[i]
@@ -116,8 +125,11 @@ def k_step(n: wp.vec3i, f: wp.array(dtype=float), g: wp.array(dtype=float), soli
         ec = float(cz[q])
         f1 = 4.5 * w[q] * ((ea * ea - 1.0 / 3.0) * pxx + (eb * eb - 1.0 / 3.0) * pyy + (ec * ec - 1.0 / 3.0) * pzz + 2.0 * (ea * eb * pxy + ea * ec * pxz + eb * ec * pyz))
         v2 = fe[q] + om * f1
+        if T:
+            v2 += rho * feq_in(q, target, cx, cy, cz, w) - fe[q]
         v2 += sf * (feq_in(q, uin, cx, cy, cz, w) - v2) + sp * (fe[q] / rho - fe[q])
         g[q * nn + i] = v2
+    u += 0.5 * du
     if avg == 1:
         acc[i] = acc[i] + wp.vec4(rho, rho * u[0], rho * u[1], rho * u[2])
     uu[i] = u
@@ -216,8 +228,9 @@ def _omega(q0, q1, dt):
 
 
 class Engine:
-    def __init__(self, build_path, cell_mm=config.WIND_CELL_MM, tracers=config.LIVE_TRACERS, wind=False):
+    def __init__(self, build_path, cell_mm=config.WIND_CELL_MM, tracers=config.LIVE_TRACERS, wind=False, heat=False):
         self.wind = wind
+        self.thermal = None
         wp.init()
         self.device = wp.get_device(config.WARP_DEVICE)
         wp.set_device(self.device)
@@ -228,6 +241,8 @@ class Engine:
         bhi = np.array([[e.x + e.dx, e.y + e.dy, e.z + e.dz] for e in b]).max(0)
         self.blo, self.bhi = blo, bhi
         m, s, dx = config.MARGIN_MM, config.SPONGE_MM, cell_mm
+        if not wind:
+            m, s = config.CALM_MARGIN_MM, config.CALM_SPONGE_MM
         direction = np.array(config.WIND_DIRECTION)
         left = np.where(direction < 0, m["down"], np.where(direction > 0, m["up"], m["side"]))
         right = np.where(direction > 0, m["down"], np.where(direction < 0, m["up"], m["side"]))
@@ -278,6 +293,10 @@ class Engine:
         self.steps, self.cap, self.due = 0, tracers, 0.0
         self.pos, self.age = wp.zeros(tracers, dtype=wp.vec3), wp.full(tracers, -1.0, dtype=float)
         self.rng = np.random.default_rng(config.RNG_SEED)
+        g = self.build.gas.raw
+        if heat:
+            self.thermal = Thermal(self)
+        self.gas = wp.vec4(config.AMBIENT_C + 273.15, g["T0_K"], g["S_mu"], 3 * g["mu0"] * self.dt / (g["density"] * self.dx**2))
 
     def set_geometry(self, positions: dict):
         """positions: entry name -> (min corner mm of the unrotated box, rotation w x y z); re-voxelises only when a pose changed."""
@@ -309,6 +328,8 @@ class Engine:
             self.solid_prev = new.copy()
         else:
             self._refill(new)
+            if self.thermal:
+                self.thermal.remap()
 
     def _walls(self, old, poses):
         v = np.zeros((len(poses), 3), np.float32)
@@ -335,7 +356,10 @@ class Engine:
         n = wp.vec3i(*self.n)
         for _ in range(steps):
             wp.launch(k_step, self.cells, [n, self.f, self.g, self.solid, self.sfull, self.spres, self.tau0, config.CS, wp.vec3(*self.uin), self.outlet,
-                      int(self.steps >= self.spin), self.acc, self.uu, self.cx, self.cy, self.cz, self.w, self.opp, self.uwall, self.live_rho])
+                      int(self.steps >= self.spin), self.acc, self.uu, self.cx, self.cy, self.cz, self.w, self.opp, self.uwall, self.live_rho,
+                      self.thermal.T if self.thermal else None, self.gas, config.GRAVITY_MS2 * self.dt / self.ul])
+            if self.thermal:
+                self.thermal.step()
             self.f, self.g = self.g, self.f
             self.steps += 1
         if self.cap:
@@ -391,12 +415,19 @@ class Engine:
 
     def measure(self, u, solid):
         result = {}
+        if self.thermal:
+            self.temperature = self.thermal.T.numpy().reshape(solid.shape) - np.float32(273.15)
+            if not np.isfinite(self.temperature).all():
+                raise FloatingPointError("Nonfinite temperature")
         for region in self.build.regions:
             sl = self.region(region)
             v = u[sl][~solid[sl]] * self.ul
             if len(v):
                 result[region.name] = dict(still=float((np.linalg.norm(v, axis=1) < config.DEAD * config.REFERENCE_MS).mean()),
                                            vz=float(v[:, 2].mean()))
+                if self.thermal:
+                    t = self.temperature[sl][~solid[sl]]
+                    result[region.name].update(mean_C=float(t.mean()), max_C=float(t.max()))
         return result
 
     def flow(self):
@@ -411,7 +442,8 @@ class Engine:
         u, rho, solid = self.flow()
         path = Path(path)
         path.parent.mkdir(exist_ok=True)
-        np.savez_compressed(path, velocity=np.ascontiguousarray(u, dtype=np.float32), density=np.ascontiguousarray(rho, dtype=np.float32),
+        extra = {"temperature_C": self.temperature} if self.thermal else {}
+        np.savez_compressed(path, **extra, velocity=np.ascontiguousarray(u, dtype=np.float32), density=np.ascontiguousarray(rho, dtype=np.float32),
                             owner=self.owner.numpy().reshape(solid.shape), material=self.mat.numpy().reshape(solid.shape),
                             solid=solid.astype(np.uint8), origin_mm=np.asarray(self.lo_mm, dtype=np.float64), cell_mm=np.float64(self.dx_mm),
                             steps=np.int32(self.steps), sim_t=np.float64(self.steps * self.dt))

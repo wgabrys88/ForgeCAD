@@ -3,9 +3,11 @@
 import os
 
 BLENDER = os.environ.get("FORGECAD_BLENDER", "")
-WSL_DISTRO = os.environ.get("FORGECAD_WSL_DISTRO", "Ubuntu-22.04")
-OPENFOAM_BASHRC = "/usr/lib/openfoam/openfoam2606/etc/bashrc"
-CASES = "~/forgecad_cases"
+# Native Windows OpenFOAM (openfoam.com MinGW build, installed with /S /D=<dir>); no WSL.
+OPENFOAM_DIR = os.environ.get("FORGECAD_OPENFOAM", os.path.join(os.environ.get("LOCALAPPDATA", ""), "OpenFOAM"))
+OPENFOAM_VERSION = "v2606"
+OPENFOAM_ARCH = "win64MingwDPInt32Opt"
+FOAM_MU = "thermo_mu"           # thermo viscosity field name: thermo_mu on the Windows build, thermo:mu on Linux
 
 LIVE_CELL_MM = 40.0          # coarse voxel grid for the live loop
 LIVE_STEADY_ITERS = 120      # quasi-steady air per tick (chtMultiRegionSimpleFoam)

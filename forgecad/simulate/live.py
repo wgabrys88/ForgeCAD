@@ -1,6 +1,6 @@
 ﻿"""Live co-simulation driver (stdlib, no bpy). Blender calls Session.tick(geometry) from a
 worker thread: the current entry positions are voxelised into the coarse grid, the previous
-temperatures are mapped onto it, then one WSL call runs quasi-steady air
+temperatures are mapped onto it, then one native OpenFOAM call runs quasi-steady air
 (chtMultiRegionSimpleFoam) and a transient solid heat-up with the air frozen
 (chtMultiRegionFoam frozenFlow). Results go back into state and out/<build>/live/.
 Air markers are engine particles (Air) moved through the latest gas field; snapshot() saves the
@@ -13,7 +13,6 @@ import copy
 import json
 import random
 import shutil
-import subprocess
 import time
 from pathlib import Path
 
@@ -21,7 +20,7 @@ from forgecad import config
 from forgecad.model import load_build, load_materials, repo_root, default_part_path
 from forgecad.simulate import save_result
 from forgecad.simulate.foamfiles import case_files, field_files, read_scalar_field, read_vector_field
-from forgecad.simulate.thermal import RHO_AIR, Q_PER_KG_AIR, build_geometry, domain, inlet_velocity, inside, voxels
+from forgecad.simulate.thermal import RHO_AIR, Q_PER_KG_AIR, build_geometry, domain, foam, inlet_velocity, inside, posix, voxels
 
 
 class Session:
@@ -33,7 +32,7 @@ class Session:
         self.root = repo_root() / "out" / Path(build_path).stem
         self.folder = self.root / "live"
         self.folder.mkdir(parents=True, exist_ok=True)
-        self.case = f"{config.CASES}/{Path(build_path).stem}_live"
+        self.case = posix(self.folder / "run")
         self.sim_s = 0.0
         self.previous = None  # (centres mm, T K) of the last tick, all regions
         self.ticks = 0
@@ -103,9 +102,8 @@ class Session:
         res = self.folder / "result"
         n = config.LIVE_STEADY_ITERS
         end = n + config.LIVE_TICK_SIM_S
-        win, wres = _wsl_path(stage), _wsl_path(res)
+        win, wres = posix(stage), posix(res)
         script = " && ".join([
-            f"source {config.OPENFOAM_BASHRC}", f"mkdir -p {self.case}", f"cd {self.case}",
             "rm -rf 0 0.regions constant system system.transient constant.transient [1-9]* log.*",
             f"cp -r {win}/. .",
             "blockMesh > log.blockMesh 2>&1", "topoSet > log.topoSet 2>&1",
@@ -121,8 +119,7 @@ class Session:
             *[f"cp $last/{rg}/T {wres}/T.{rg}" for rg in ["gas", *regions]],
             f"cp $last/gas/U {wres}/U.gas && cp log.* {wres}/",
         ])
-        run = subprocess.run(["wsl", "-d", config.WSL_DISTRO, "--exec", "bash", "-lc", script],
-                             capture_output=True, text=True, stdin=subprocess.DEVNULL)
+        run = foam(self.case, script)
         if run.returncode != 0:
             return {"error": (run.stdout + run.stderr)[-800:], "tick_s": time.time() - t0}
         temps = {}
@@ -292,7 +289,3 @@ def _in(p, box):
 def _slot(edges, v):
     return bisect.bisect_right(edges, v) - 1
 
-
-def _wsl_path(path: Path) -> str:
-    p = str(path.resolve()).replace("\\", "/")
-    return f"/mnt/{p[0].lower()}{p[2:]}"

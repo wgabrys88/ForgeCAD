@@ -1,4 +1,4 @@
-"""Steady coupled airflow + coke fire + heat: chtMultiRegionSimpleFoam (OpenFOAM v2606, WSL).
+"""Steady coupled airflow + coke fire + heat: chtMultiRegionSimpleFoam (OpenFOAM v2606, native Windows build).
 
 Slice simplifications (all reported): rectilinear blockMesh grid, gaps <= 3 mm merged,
 round sections as equal-area squares, rotated parts by cell centre, constant material properties, no radiation."""
@@ -6,6 +6,7 @@ round sections as equal-area squares, rotated parts by cell centre, constant mat
 from __future__ import annotations
 
 import math
+import os
 import subprocess
 import time
 from itertools import product
@@ -22,13 +23,24 @@ from forgecad.simulate.foamfiles import (
 GAP_MM = 3.0
 RHO_AIR = 1.204
 Q_PER_KG_AIR = 2.85e6
-BASHRC = config.OPENFOAM_BASHRC
 
 
-def wsl(case: str, command: str) -> subprocess.CompletedProcess:
-    line = f"source {BASHRC} && mkdir -p {case} && cd {case} && {command}"
-    return subprocess.run(["wsl", "-d", config.WSL_DISTRO, "--exec", "bash", "-lc", line],
+def foam(case: str, command: str) -> subprocess.CompletedProcess:
+    """One bash line in the native OpenFOAM (its MSYS2 shell, MinGW binaries) inside the case folder (posix path)."""
+    root = Path(config.OPENFOAM_DIR)
+    project = root / "msys64" / "home" / "ofuser" / "OpenFOAM" / f"OpenFOAM-{config.OPENFOAM_VERSION}"
+    plat = project / "platforms" / config.OPENFOAM_ARCH
+    paths = [plat / "bin", plat / "lib", plat / "lib" / "dummy", plat / "lib" / "mpi", root / "msys64" / "usr" / "bin"]
+    env = {**os.environ, "WM_PROJECT_DIR": str(project), "FOAM_SIGFPE": "1",
+           "PATH": os.pathsep.join([*map(str, paths), os.environ["PATH"]])}
+    line = f"mkdir -p '{case}' && cd '{case}' && {command}"
+    return subprocess.run([str(root / "msys64" / "usr" / "bin" / "bash.exe"), "-c", line], env=env,
                           capture_output=True, text=True, stdin=subprocess.DEVNULL)
+
+
+def posix(path) -> str:
+    p = str(Path(path).resolve()).replace("\\", "/")
+    return f"/{p[0].lower()}{p[2:]}"
 
 
 def domain(build):
@@ -185,10 +197,10 @@ def run_thermal(build, cell_mm: float, iterations: int) -> int:
     q = mdot * Q_PER_KG_AIR
     u, mesh_area = inlet_velocity(geo, vox, flow)
     ambient = build.extra.get("ambient", {"temperature_c": 20, "pressure_pa": 101325})
-    case = f"~/forgecad_cases/{build.source_path.stem}"
     files = case_files(geo, vox, materials, cell_mm, iterations, q, ambient["pressure_pa"])
     folder = out_dir(build, "thermal")
-    wsl(case, "rm -rf 0 0.regions constant system [1-9]*")
+    case = posix(folder / "run")
+    foam(case, "rm -rf 0 0.regions constant system [1-9]*")
     stage = folder / "case"
     for rel, text in files.items():
         path = stage / rel
@@ -199,8 +211,7 @@ def run_thermal(build, cell_mm: float, iterations: int) -> int:
         path = stage / rel
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(text, encoding="utf-8", newline="\n")
-    win = str(stage.resolve()).replace("\\", "/")
-    src = f"$(wslpath '{win}')"
+    src = posix(stage)
     steps = [
         f"cp -r {src}/. .",
         "blockMesh > log.blockMesh 2>&1",
@@ -212,29 +223,29 @@ def run_thermal(build, cell_mm: float, iterations: int) -> int:
     ]
     t0 = time.time()
     for step in steps:
-        r = wsl(case, step)
+        r = foam(case, step)
         if r.returncode != 0:
             print(f"FAILED: {step}\n{r.stdout[-2000:]}{r.stderr[-2000:]}")
-            print(wsl(case, "tail -30 $(ls -t log.* | head -1)").stdout)
+            print(foam(case, "tail -30 $(ls -t log.* | head -1)").stdout)
             return 1
     mesh_s = time.time() - t0
     t0 = time.time()
-    r = wsl(case, "chtMultiRegionSimpleFoam > log.solver 2>&1")
+    r = foam(case, "chtMultiRegionSimpleFoam > log.solver 2>&1")
     solve_s = time.time() - t0
-    tail = wsl(case, "tail -40 log.solver").stdout
+    tail = foam(case, "tail -40 log.solver").stdout
     if r.returncode != 0:
         print("SOLVER FAILED\n" + tail)
         return 1
-    latest = wsl(case, "ls -d [0-9]* | sort -n | tail -1").stdout.strip()
+    latest = foam(case, "ls -d [0-9]* | sort -n | tail -1").stdout.strip()
     cells = {}
     for region in ["gas", *regions]:
-        wsl(case, f"postProcess -region {region} -latestTime -func writeCellCentres > log.cc.{region} 2>&1 && postProcess -region {region} -latestTime -func writeCellVolumes > log.cv.{region} 2>&1")
-        read = lambda name: wsl(case, f"cat {latest}/{region}/{name}").stdout
+        foam(case, f"postProcess -region {region} -latestTime -func writeCellCentres > log.cc.{region} 2>&1 && postProcess -region {region} -latestTime -func writeCellVolumes > log.cv.{region} 2>&1")
+        read = lambda name: foam(case, f"cat {latest}/{region}/{name}").stdout
         cells[region] = {"C": read_vector_field(read("C")), "V": read_scalar_field(read("V")), "T": read_scalar_field(read("T"))}
         if region == "gas":
             cells[region]["U"] = read_vector_field(read("U"))
             cells[region]["p"] = read_scalar_field(read("p"))
-    wsl(case, f"mkdir -p results && cp log.* results/")
+    foam(case, f"mkdir -p results && cp log.* results/")
     lines = [
         f"thermal: chtMultiRegionSimpleFoam v2606, {iterations} iterations requested, latest time {latest}",
         f"cell size max {cell_mm} mm; cells " + ", ".join(f"{r} {len(c['T'])}" for r, c in cells.items()),

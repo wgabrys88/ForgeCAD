@@ -1,7 +1,7 @@
 """ForgeCAD live co-simulation for Blender 5.3 (UI). Run:
     blender --python scripts/forgecad_live.py -- examples/forge_v2.json
 then press Start in the 3D View sidebar (N) > Item > ForgeCAD live (or add --start to auto-start). Bullet runs live; each tick the
-current poses (location and rotation) go to forgecad.simulate.live (OpenFOAM in WSL, worker thread) and the
+current poses (location and rotation) go to forgecad.simulate.live (native OpenFOAM, worker thread) and the
 temperatures come back; the engine's air markers (Session.air) are stepped and drawn every timer
 step. Esc or Stop ends it and writes a dated snapshot. Launch options after the JSON path:
 --start, --view x y z qw qx qy qz dist, --tracers N, --resume [snapshot folder] (default newest)."""

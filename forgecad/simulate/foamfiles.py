@@ -6,6 +6,8 @@ from __future__ import annotations
 import math
 import re
 
+from forgecad import config
+
 HEAD = "FoamFile\n{{\n    version 2.0;\n    format ascii;\n    class {cls};\n    object {obj};\n}}\n"
 
 
@@ -78,7 +80,7 @@ mixture {{ specie {{ molWeight {air['molar_mass']}; }} thermodynamics {{ Cp {air
     type explicitPorositySource;
     explicitPorositySourceCoeffs
     {{
-        selectionMode cellZone; cellZone bed; type DarcyForchheimer;
+        selectionMode cellZone; cellZone bed; type DarcyForchheimer; mu {config.FOAM_MU};
         d ({d:.6g} {d:.6g} {d:.6g}); f ({f:.6g} {f:.6g} {f:.6g});
         coordinateSystem {{ origin (0 0 0); e1 (1 0 0); e3 (0 0 1); }}
     }}

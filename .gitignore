@@ -3,3 +3,10 @@ __pycache__/
 .pytest_cache/
 *.blend
 *.blend1
+
+.venv/
+.warp/
+*.log
+log.*
+installers/
+*.npz

@@ -2,6 +2,7 @@
 
 import math
 
+import bmesh
 import bpy
 
 from forgecad import config
@@ -49,6 +50,12 @@ def build_scene(build):
             d, b = entry.dx, entry.part.raw["inner_mm"]
             rings = ((d, -1), (d, 1), (b, 1), (b, -1))
         obj = _mesh(entry, rings)
+        if entry.part.shape == "porous":
+            mesh = bmesh.new()
+            mesh.from_mesh(obj.data)
+            bmesh.ops.subdivide_edges(mesh, edges=list(mesh.edges), cuts=config.BED_SURFACE_CUTS, use_grid_fill=True)
+            mesh.to_mesh(obj.data)
+            mesh.free()
         obj.location = tuple(c / 1000 for c in entry.centre)
         obj.rotation_mode = "QUATERNION"
         obj.rotation_quaternion = entry.rotation

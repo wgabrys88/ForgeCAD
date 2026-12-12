@@ -213,26 +213,93 @@ def k_refill(n: wp.vec3i, freed: wp.array(dtype=int), prev: wp.array(dtype=int),
 
 
 @wp.kernel
-def k_markers(n: wp.vec3i, lo: wp.vec3, dx: float, ul: float, solid: wp.array(dtype=int), uu: wp.array(dtype=wp.vec3), pos: wp.array(dtype=wp.vec3),
-              age: wp.array(dtype=float), dt: float, steps: int, amax: float):
+def k_markers(n: wp.vec3i, lo: wp.vec3, dx: float, ul: float, solid: wp.array(dtype=int), uu: wp.array(dtype=wp.vec3),
+              pos: wp.array(dtype=wp.vec3), vel: wp.array(dtype=wp.vec3), age: wp.array(dtype=float), seeds: wp.array(dtype=wp.vec3),
+              count: int, step: int, dt: float, lifetime: float, max_step: float):
     i = wp.tid()
-    if age[i] < 0.0:
-        return
     p = pos[i]
-    for s in range(steps):
+    left = float(0.0)
+    if i < count:
+        left = dt
+        if age[i] >= lifetime:
+            rng = wp.rand_init(step, i)
+            p = seeds[wp.randi(rng, 0, count)]
+            age[i] = 0.0
+            left = dt * wp.randf(rng)
+        age[i] += left
+    while True:
         g = (p - lo) / dx
-        if g[0] < 0.0 or g[1] < 0.0 or g[2] < 0.0 or g[0] >= float(n[0]) or g[1] >= float(n[1]) or g[2] >= float(n[2]):
-            age[i] = -1.0
+        cell = wp.vec3i(g)
+        if wp.min(g) < 0.0 or wp.min(n - cell) <= 0:
+            age[i] = lifetime
+            vel[i] = wp.vec3()
             return
-        j = int(g[0]) + n[0] * (int(g[1]) + n[1] * int(g[2]))
-        if solid[j] == 1:
-            age[i] = -1.0
+        if solid[cell[0] + n[0] * (cell[1] + n[1] * cell[2])] != 0:
+            age[i] = lifetime
+            vel[i] = wp.vec3()
             return
-        p = p + uu[j] * ul * dt
-    pos[i] = p
-    age[i] = age[i] + dt * float(steps)
-    if age[i] > amax:
-        age[i] = -1.0
+        c = g - wp.vec3(0.5)
+        base = wp.vec3(wp.floor(c[0]), wp.floor(c[1]), wp.floor(c[2]))
+        u = wp.vec3()
+        weight = float(0.0)
+        for j in range(8):
+            v = base + wp.vec3(float(j & 1), float((j >> 1) & 1), float(j >> 2))
+            a = wp.vec3i(v)
+            if wp.min(a) >= 0 and wp.min(n - a) > 0:
+                q = a[0] + n[0] * (a[1] + n[1] * a[2])
+                if solid[q] == 0:
+                    d = wp.vec3(1.0) - wp.abs(c - v)
+                    w = d[0] * d[1] * d[2]
+                    weight += w
+                    u += uu[q] * w
+        u *= ul / weight
+        if left <= 0.0:
+            pos[i] = p
+            vel[i] = u
+            return
+        h = left
+        speed = wp.length(u)
+        if h * speed > max_step:
+            h = max_step / speed
+        p += u * h
+        left -= h
+
+
+class Particles:
+    def __init__(self, e, count, arrows):
+        rng = np.random.default_rng(config.RNG_SEED)
+        pad = config.AIR_PAD_MM
+        low = np.maximum(e.lo_mm, e.blo - pad)
+        high = np.minimum(e.lo_mm + e.n * e.dx_mm, e.bhi + pad)
+        seeds = rng.uniform(low, high, (count, 3))
+        if e.wind:
+            k = np.argmax(np.abs(config.WIND_DIRECTION))
+            seeds[:, k] = low[k] if config.WIND_DIRECTION[k] > 0 else high[k] - e.dx_mm
+        flow = e.inlet.numpy()
+        if count and flow.sum() > 0:
+            m = round(count * config.MARKER_SOURCE_FRACTION)
+            src = rng.choice(len(flow), m, p=flow/flow.sum())
+            cells = np.stack(np.unravel_index(src, e.n[::-1])[::-1], 1)
+            seeds[:m] = e.lo_mm + (cells + rng.random((m, 3))) * e.dx_mm
+        pts = seeds
+        if arrows:
+            axes = [np.arange(a + e.dx_mm/2, b, config.ARROW_GRID_MM) for a, b in zip(low, high)]
+            pts = np.vstack((seeds, np.stack(np.meshgrid(*axes), -1).reshape(-1, 3)))
+        self.count, self.size = count, len(pts)
+        self.seeds = wp.array(seeds / 1000, dtype=wp.vec3)
+        self.pos = wp.array(pts / 1000, dtype=wp.vec3)
+        self.vel = wp.zeros(self.size, dtype=wp.vec3)
+        self.age = wp.array(rng.uniform(0, config.LIVE_TRACER_AGE_S, self.size), dtype=float)
+        self.start, self.end = wp.Event(enable_timing=True), wp.Event(enable_timing=True)
+
+    def advance(self, e, dt):
+        wp.record_event(self.start)
+        wp.launch(k_markers, self.size, [wp.vec3i(*e.n), wp.vec3(*(e.lo_mm / 1000)), e.dx, e.ul, e.solid, e.uu,
+                  self.pos, self.vel, self.age, self.seeds, self.count, e.steps, dt, config.LIVE_TRACER_AGE_S, e.dx*config.MARKER_STEP])
+        wp.record_event(self.end)
+
+    def read(self):
+        return self.pos.numpy(), self.vel.numpy(), wp.get_event_elapsed_time(self.start, self.end)
 
 
 def _pose_key(poses):
@@ -260,7 +327,7 @@ def _omega(q0, q1, dt):
 
 
 class Engine:
-    def __init__(self, build_path, cell_mm=config.WIND_CELL_MM, tracers=config.LIVE_TRACERS, wind=False, heat=False, blower=False, fire=False):
+    def __init__(self, build_path, cell_mm=config.WIND_CELL_MM, tracers=config.LIVE_TRACERS, wind=False, heat=False, blower=False, fire=False, arrows=False):
         self.fire = fire
         if fire and not heat:
             raise ValueError("--fire requires --heat")
@@ -341,9 +408,8 @@ class Engine:
         f = np.repeat(feq, self.cells).reshape(19, self.cells)
         f[:, self.solid.numpy() == 1] = 0
         self.f, self.g = wp.array(f.ravel(), dtype=float), wp.array(f.ravel(), dtype=float)
-        self.steps, self.cap, self.due = 0, tracers, 0.0
-        self.pos, self.age = wp.zeros(tracers, dtype=wp.vec3), wp.full(tracers, -1.0, dtype=float)
-        self.rng = np.random.default_rng(config.RNG_SEED)
+        self.steps = 0
+        self.particles = Particles(self, tracers, arrows) if tracers or arrows else None
         g = self.build.gas.raw
         if heat:
             self.thermal = Thermal(self)
@@ -496,37 +562,9 @@ class Engine:
                 self.thermal.step()
             self.f, self.g = self.g, self.f
             self.steps += 1
-        if self.cap:
-            self._markers(steps * self.dt)
+        if self.particles:
+            self.particles.advance(self, steps * self.dt)
         wp.record_event(self.done)
-
-    def _markers(self, dt):
-        age = self.age.numpy()
-        self.due = min(self.due + config.LIVE_TRACER_PER_S * dt, float((age < 0).sum()))
-        free = np.flatnonzero(age < 0)[: int(self.due)]
-        if len(free):
-            self.due -= len(free)
-            w = config.LIVE_TRACER_WINDOW_MM
-            k = len(free)
-            p = np.stack([np.full(k, self.lo_mm[0] + (self.n[0] - 1) * self.dx_mm - config.SPONGE_MM),
-                          self.rng.uniform(self.blo[1] - w, self.bhi[1] + w, k), self.rng.uniform(self.dx_mm, self.bhi[2] + w, k)], 1) / 1000
-            pos = self.pos.numpy()
-            pos[free], age[free] = p, 0.0
-            self.pos, self.age = wp.array(pos, dtype=wp.vec3), wp.array(age, dtype=float)
-        sub = max(1, round(dt * config.WIND_MS / (0.3 * self.dx)))
-        wp.launch(k_markers, self.cap, [wp.vec3i(*self.n), wp.vec3(*(self.lo_mm / 1000)), self.dx, self.ul, self.solid, self.uu, self.pos, self.age,
-                  dt / sub, sub, config.LIVE_TRACER_AGE_S])
-
-    def markers(self) -> list:
-        """(x, y, z mm, speed / free stream) per live marker."""
-        if self.cap == 0:
-            return []
-        age, pos = self.age.numpy(), self.pos.numpy()
-        live = np.flatnonzero(age >= 0)
-        u = self.uu.numpy()
-        g = np.clip(((pos[live] - self.lo_mm / 1000) / self.dx).astype(int), 0, self.n - 1)
-        sp = np.linalg.norm(u[g[:, 0] + self.n[0] * (g[:, 1] + self.n[1] * g[:, 2])], axis=1) / config.U_LB
-        return [(*(pos[i] * 1000), s) for i, s in zip(live, sp)]
 
     def _field(self):
         """Region and slice velocity. Density is included once wind averaging has started."""

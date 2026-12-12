@@ -1,7 +1,5 @@
 """ForgeCAD Blender viewer and frame-synchronized GPU runner."""
 
-from __future__ import annotations
-
 import sys
 import time
 from pathlib import Path
@@ -30,9 +28,9 @@ SHOT = Path(ARGS[ARGS.index("--shot") + 1]) if "--shot" in ARGS else None
 STATE = {"stop": False, "save": False, "quit": False, "status": "idle"}
 
 
-def air(s):
-    s = max(0.0, min(1.0, s / 1.5))
-    return (s, 0.4 + 0.5 * (1 - abs(2 * s - 1)), 1.0 - s, 1.0)
+def temperature_color(t):
+    scale, *rgb = np.array(config.TEMP_PALETTE).T
+    return np.column_stack([np.interp(t, scale, c) for c in rgb] + [np.ones(len(t))]).astype(np.float32)
 
 
 def _cmap(s):
@@ -84,12 +82,12 @@ def _arrow_coords(idx, lo, dx, plane, axis, u, solid):
     c[:, b] = (lo[b] + (idx[:, b] + 0.5) * dx) / 1000.0
     vel = np.stack((u[idx[:, 2], idx[:, 1], idx[:, 0], a], u[idx[:, 2], idx[:, 1], idx[:, 0], b]), 1)
     nvel = np.linalg.norm(vel, axis=1)
-    length = np.where(solid[idx[:, 2], idx[:, 1], idx[:, 0]], 0.0, 0.45 * (dx / 1000.0) * np.minimum(nvel / config.U_LB, 1.0))
+    length = np.where(solid[idx[:, 2], idx[:, 1], idx[:, 0]], 0.0, config.ARROW_SHAPE[0] * (dx / 1000.0) * np.minimum(nvel / config.U_LB, 1.0))
     d = np.zeros_like(vel)
     ok = nvel > 1e-12
     d[ok] = vel[ok] / nvel[ok, None]
     p = np.column_stack((-d[:, 1], d[:, 0]))
-    width, back = 0.22 * length, 0.2 * length
+    width, back = config.ARROW_SHAPE[1] * length, config.ARROW_SHAPE[2] * length
     tri = np.repeat(c[:, None, :], 3, axis=1)
     tri[:, 0, a] += d[:, 0] * length
     tri[:, 0, b] += d[:, 1] * length
@@ -111,9 +109,43 @@ def _mesh(name, verts, faces):
     return obj, attr
 
 
+class Glyphs:
+    def __init__(self, particles):
+        self.p = particles
+        # Two perpendicular profiles, each a triangular tip and a short shaft.
+        n = particles.size * 14
+        faces = [(j, j+1, j+2) for j in range(0, n, 7)]
+        faces += [(j, j+1, j+2, j+3) for j in range(3, n, 7)]
+        self.obj, self.attr = _mesh("Air motion", [(0, 0, 0)] * n, faces)
+
+    def update(self):
+        p = self.p
+        x, u, elapsed = p.read()
+        speed = np.linalg.norm(u, axis=1)
+        active = speed >= config.MARKER_MIN_MS
+        d = np.divide(u, speed[:, None], out=np.zeros_like(u), where=active[:, None])
+        r = np.cross(d, np.eye(3, dtype=np.float32)[np.argmin(abs(d), axis=1)])
+        r *= (config.MARKER_RADIUS_MM / 1000) / np.where(active, np.linalg.norm(r, axis=1), 1)[:, None]
+        tail = x - d * (config.MARKER_LENGTH_MM / 1000)
+        neck = x + (tail - x) * config.MARKER_HEAD
+        verts = []
+        for w in (r, np.cross(d, r)):
+            t = w * config.MARKER_SHAFT
+            verts.extend((x, neck+w, neck-w, neck+t, tail+t, tail-t, neck-t))
+        mesh = self.obj.data
+        mesh.vertices.foreach_set("co", np.stack(verts, 1).ravel())
+        s = np.minimum(speed[:, None] / config.REFERENCE_MS, 1)
+        rgb = (1-s) * np.float32(config.MARKER_SLOW) + s * np.float32(config.MARKER_FAST)
+        rgba = np.concatenate((np.repeat(rgb, 6, 0), np.repeat(rgb, 8, 0)))
+        self.attr.data.foreach_set("color", rgba.ravel())
+        mesh.update()
+        return int(active[:p.count].sum()), elapsed
+
+
 class Live:
     def __init__(self):
-        self.wind = Engine(BUILD, CELL, TRACERS, "--wind" in ARGS, "--heat" in ARGS, "--blower" in ARGS, "--fire" in ARGS)
+        self.physics = [arg[2:].capitalize() for arg in ARGS if arg in ("--wind", "--blower", "--heat", "--fire", "--gravity")]
+        self.wind = Engine(BUILD, CELL, TRACERS, "--wind" in ARGS, "--heat" in ARGS, "--blower" in ARGS, "--fire" in ARGS, "--arrows" in ARGS)
         clear_objects()
         build_scene(self.wind.build)
         bpy.context.view_layer.objects.active = bpy.data.objects[self.wind.build.boxes[0].name]
@@ -125,20 +157,10 @@ class Live:
         if GRAVITY:
             self._bodies()
         self.carry = 0.0
-        self.tracers = []
-        if TRACERS:
-            bpy.ops.mesh.primitive_ico_sphere_add(subdivisions=1, radius=0.006)
-            dot = bpy.context.active_object
-            self.tracers = [dot] + [bpy.data.objects.new(f"air_{i:03d}", dot.data) for i in range(1, TRACERS)]
-            dot.name = "air_000"
-            dot.data.materials.append(bpy.data.materials.new("air"))
-            for t in self.tracers:
-                if t is not dot:
-                    scene.collection.objects.link(t)
-                t.hide_set(True)
-                t.material_slots[0].link = "OBJECT"
-                t.material_slots[0].material = bpy.data.materials.new(t.name)
-        self.map = []
+        self.glyphs = Glyphs(self.wind.particles) if self.wind.particles else None
+        self.hot = bool(self.wind.thermal)
+        self.sheets = True
+        self.map, self.base = [], {}
         self.skipped = []
         centre = self.wind.build.regions[0].centre
         for name, axis, plane in (("slice_y", 1, centre[1]), ("slice_z", 2, centre[2])):
@@ -152,6 +174,7 @@ class Live:
             aobj, aattr = _mesh("arrow_" + name[-1], [(0.0, 0.0, 0.0)] * (n * 3), [(i * 3, i * 3 + 1, i * 3 + 2) for i in range(n)])
             aattr.data.foreach_set("color", list(config.ARROW_RGBA) * (n * 3))
             self.map.append((idx, axis, plane, obj, attr, aobj))
+            self.base[obj.name] = np.array([v.co[:] for v in obj.data.vertices]).reshape(-1, 4, 3)
         self.pending, self.wall, self.t0 = False, 0.0, None
         self.peak = 0
         log_dir = ROOT / "out"
@@ -162,7 +185,8 @@ class Live:
             for area in screen.areas:
                 if area.type == "VIEW_3D":
                     sp = area.spaces.active
-                    sp.overlay.show_text = False
+                    sp.overlay.show_overlays = False
+                    sp.show_gizmo = False
                     sp.shading.type = "SOLID"
                     sp.shading.color_type = "VERTEX"
                     sp.shading.show_backface_culling = False
@@ -195,7 +219,7 @@ class Live:
         if self.pending:
             self.pending = False
             self.wall = time.perf_counter() - self.tick
-            self.apply(w.markers())
+            self.apply()
             if STATE["stop"] or STATE["save"]:
                 self.save()
                 STATE["save"] = False
@@ -212,17 +236,10 @@ class Live:
         w.advance(n)
         self.pending = True
 
-    def apply(self, pts):
-        for i, t in enumerate(self.tracers):
-            if i < len(pts):
-                x, y, z, s = pts[i]
-                t.location = (x / 1000, y / 1000, z / 1000)
-                t.color = air(s)
-                t.material_slots[0].material.diffuse_color = t.color
-                if t.hide_get():
-                    t.hide_set(False)
-            elif not t.hide_get():
-                t.hide_set(True)
+    def apply(self):
+        glyph_start = time.perf_counter()
+        count, marker_ms = self.glyphs.update() if self.glyphs else (0, 0.0)
+        glyph_ms = (time.perf_counter() - glyph_start) * 1000
         w = self.wind
         frame = bpy.context.scene.frame_current
         started = time.perf_counter()
@@ -236,14 +253,21 @@ class Live:
         low = rho.min()
         self.peak = max(self.peak, w.device.total_memory - w.device.free_memory)
         pool = wp.get_mempool_used_mem_high(w.device)
+        self.last = u, solid
         self._paint(u, solid)
         ms = (time.perf_counter() - started) * 1000
         sim_t = w.steps * w.dt
         blender_t = frame / config.LIVE_FPS
-        status = [f"Frame {frame}   {sim_t:.4f} s", f"{w.steps} steps   {self.wall:.3f} s/frame",
-                  f"{w.cells:,} cells   {w.dx_mm:g} mm", f"{w.solid_cells:,} solid   {len(pts)} particles",
+        status = [", ".join(self.physics) or "Still air", f"Frame {frame}   {sim_t:.4f} s", f"{w.steps} steps   {self.wall:.3f} s/frame",
+                  f"{w.cells:,} cells   {w.dx_mm:g} mm", f"{w.solid_cells:,} solid   {count} particles",
                   f"{pool / 2**20:.1f} MiB Warp", w.device.name]
-        status += [f"{name} still {d['still']:.2%}" for name, d in self.regions.items()]
+        if w.thermal:
+            status.append("Region    Still    Mean / peak C")
+        for name, d in self.regions.items():
+            label = f"{name}  {d['still']:.1%} still"
+            if w.thermal:
+                label += f"  {d['mean_C']:.0f} / {d['max_C']:.0f} C"
+            status.append(label)
         status += [name + " outside grid" for name in self.skipped]
         self.metrics = w.thermal.report() if w.thermal else {}
         if w.thermal:
@@ -256,10 +280,13 @@ class Live:
                 raise FloatingPointError("Invalid oxygen inventory")
             m = self.metrics
             status += [f"{m['Q_W']/1000:.3f} kW   {m['coke_kg_h']:.3f} kg/h",
-                       f"O2 consumed {1000*m['O2_burn_kg']:.3f} g   energy err {m['energy_pct']:.3g}%"]
+                       f"O2 consumed {1000*m['O2_burn_kg']:.3f} g", f"Energy error {m['energy_pct']:.4f}%"]
         self.metrics.update(w.port_metrics())
         for name in getattr(w, "ports", {}):
             status.append(f"{name} {self.metrics[name+'.m3_h']:.2f} m3/h   {self.metrics[name+'.tip_ms']:.2f} m/s")
+        if GRAVITY:
+            for name in self.dyn:
+                status.append(f"{name}   z {bpy.data.objects[name].matrix_world.translation.z * 1000:.3f} mm")
         self.set_label(" | ".join(status))
         line = (f"STATUS frame={frame} steps={w.steps} sim_t={sim_t:.10f} gap={blender_t - sim_t:.10e} "
                 f"still={still} solid={w.solid_cells} cells={w.cells} rho_min={low:.7f} nan={nan} "
@@ -267,7 +294,7 @@ class Live:
         self.metrics.update({f"{name}.{key}": val for name, stats in self.regions.items() for key, val in stats.items()})
         line += "".join(f" {k}={v:.9g}" for k, v in self.metrics.items())
         print(line, flush=True)
-        map_line = f"MAP ms={ms:.3f} wall={self.wall:.4f}"
+        map_line = f"MAP ms={ms:.3f} wall={self.wall:.4f} marker_ms={marker_ms:.6f} glyph_ms={glyph_ms:.5f}"
         print(map_line, flush=True)
         self.log.write(line + "\n" + map_line + "\n")
         if GRAVITY and self.dyn:
@@ -341,8 +368,40 @@ class Live:
 
     def _paint(self, u, solid):
         sp = np.where(solid, 0.0, np.linalg.norm(u, axis=-1)) / config.U_LB
+        w = self.wind
+        if w.thermal:
+            # Associate each visible surface vertex with its nearest occupied cell.
+            if getattr(self, "surface_key", None) != w.vox_key:
+                self.surface_key, self.surfaces = w.vox_key, []
+                owner = w.owner.numpy()
+                for i, e in enumerate(w.build.boxes, 1):
+                    obj = bpy.data.objects[e.name]
+                    cells = np.flatnonzero(owner == i)
+                    if len(cells):
+                        centres = np.stack(np.unravel_index(cells, w.n[::-1])[::-1], 1)
+                        centres = (centres + 0.5) * w.dx_mm + w.lo_mm
+                        points = np.array([obj.matrix_world @ v.co for v in obj.data.vertices]) * 1000
+                        near = [cells[np.argmin(np.sum((centres - p)**2, axis=1))] for p in points]
+                        self.surfaces.append((obj.data, near))
+            for mesh, near in self.surfaces:
+                rgb = temperature_color(w.matrix_C.ravel()[near])
+                mesh.color_attributes["surface"].data.foreach_set("color", rgb.ravel())
+                mesh.update()
         for idx, axis, plane, obj, attr, aobj in self.map:
-            cols = np.repeat(_cmap(sp[idx[:, 2], idx[:, 1], idx[:, 0]]), 4, axis=0)
+            sub = tuple(idx.T[::-1])
+            colors = temperature_color(w.temperature[sub]) if self.hot else _cmap(sp[sub])
+            cols = np.repeat(colors, 4, axis=0)
+            if w.thermal:
+                # Leave empty and solid tiles open to see the model and arrows.
+                show = ~solid[sub]
+                if self.hot:
+                    show &= w.temperature[sub] > config.AMBIENT_C + config.SHEET_DELTA_C
+                else:
+                    show &= sp[sub] * config.REFERENCE_MS > config.MARKER_MIN_MS
+                vertices = self.base[obj.name]
+                mid = vertices.mean(axis=1, keepdims=True)
+                co = mid + (vertices - mid) * (show[:, None, None] * config.SHEET_FILL)
+                obj.data.vertices.foreach_set("co", co.astype(np.float32).ravel())
             attr.data.foreach_set("color", cols.reshape(-1).tolist())
             obj.data.update()
             aobj.data.vertices.foreach_set("co", _arrow_coords(idx, self.wind.lo_mm, self.wind.dx_mm, plane, axis, u, solid).tolist())
@@ -411,6 +470,24 @@ class FORGECAD_OT_save(bpy.types.Operator):
         return {"FINISHED"}
 
 
+class FORGECAD_OT_display(bpy.types.Operator):
+    bl_idname = "forgecad.display"
+    bl_label = "Switch display"
+    field: bpy.props.BoolProperty()
+
+    def execute(self, context):
+        if self.field:
+            LIVE.hot = not LIVE.hot
+            if hasattr(LIVE, "last"):
+                LIVE._paint(*LIVE.last)
+        else:
+            LIVE.sheets = not LIVE.sheets
+            for *_, sheet, _, arrows in LIVE.map:
+                sheet.hide_set(not LIVE.sheets)
+                arrows.hide_set(not LIVE.sheets)
+        return {"FINISHED"}
+
+
 class FORGECAD_PT_live(bpy.types.Panel):
     bl_space_type = "VIEW_3D"
     bl_region_type = "UI"
@@ -423,11 +500,17 @@ class FORGECAD_PT_live(bpy.types.Panel):
         row.operator("forgecad.live_start", icon="PLAY")
         row.operator("forgecad.live_stop", icon="PAUSE")
         self.layout.operator("forgecad.live_save", icon="FILE")
+        row = self.layout.row(align=True)
+        if LIVE.wind.thermal:
+            row.operator("forgecad.display", text="Show speed" if LIVE.hot else "Show temperature").field = True
+        row.operator("forgecad.display", text="Hide slices" if LIVE.sheets else "Show slices").field = False
+        col = self.layout.column(align=True)
+        col.scale_y = config.PANEL_SCALE
         for line in STATE["status"].split(" | "):
-            self.layout.label(text=line)
+            col.label(text=line)
 
 
-for cls in (FORGECAD_OT_live, FORGECAD_OT_stop, FORGECAD_OT_save, FORGECAD_PT_live):
+for cls in (FORGECAD_OT_live, FORGECAD_OT_stop, FORGECAD_OT_save, FORGECAD_OT_display, FORGECAD_PT_live):
     bpy.utils.register_class(cls)
 
 

@@ -39,8 +39,18 @@ LIVE_FPS = 24                # one Blender frame = 1 / LIVE_FPS s of sim time; B
 LIVE_TIMER_S = 0.02
 SHOT_DELAY_S = 0.4
 LIVE_TRACERS = 0             # air marker cap (--tracers N); 0 so the slices stay readable
-LIVE_TRACER_PER_S = 1500.0   # markers released per sim second on the inlet plane
-LIVE_TRACER_WINDOW_MM = 250  # release window around the bricks (y and up to the top)
+MARKER_STEP = 0.35          # maximum displacement per substep, in cells
+MARKER_SOURCE_FRACTION = 0.25
+MARKER_LENGTH_MM = 15.0
+MARKER_RADIUS_MM = 2.4
+MARKER_HEAD = 0.4
+MARKER_SHAFT = 0.25
+MARKER_MIN_MS = 0.025
+MARKER_SLOW = (0.06, 0.85, 1.5, 1.0)
+MARKER_FAST = (1.0, 0.85, 0.02, 1.0)
+ARROW_GRID_MM = 80
+
+
 LIVE_TRACER_AGE_S = 1.2      # sim seconds a marker lives
 # Live viewport start camera: target x y z (m), rotation quaternion w x y z, distance (m). Override with --view x y z qw qx qy qz dist.
 LIVE_VIEW = (0.3727, 0.2423, 0.2063, 0.51746, 0.32072, 0.41793, 0.67432, 0.9163)
@@ -52,3 +62,18 @@ MIN_BORE_CELLS = 4           # two cells across each transverse axis
 ERGUN_A, ERGUN_B = 150.0, 1.75
 BED_NU = (2.0, 1.1, 0.6)
 O2_DIFFUSIVITY = 2.e-5
+TEMP_PALETTE = (
+    (20, 0.125, 0.164, 0.23),
+    (60, 0.075, 0.31, 0.51),
+    (180, 0.04, 0.65, 0.62),
+    (350, 0.95, 0.22, 0.045),
+    (650, 1.0, 0.045, 0.005),
+    (1000, 1.6, 0.32, 0.018),
+    (1600, 2.0, 1.3, 0.35),
+    (2600, 2.5, 2.4, 1.8),
+)
+ARROW_SHAPE = (0.45, 0.22, 0.2)
+SHEET_FILL = 0.9
+PANEL_SCALE = 0.74
+SHEET_DELTA_C = 5.0
+BED_SURFACE_CUTS = 13

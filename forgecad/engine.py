@@ -103,6 +103,11 @@ def k_step(n: wp.vec3i, f: wp.array(dtype=float), g: wp.array(dtype=float), soli
         rho += v
         mom += wp.vec3(float(cx[q]), float(cy[q]), float(cz[q])) * v
     if T:
+        # Both sponge terms restore density to unity. Account for their exchanged air
+        # at ambient conditions on entry and local conditions on exit.
+        exchange = (sfull[i] + spres[i]) * (1.0 - rho)
+        transfer[2] += wp.max(0.0, exchange)
+        transfer[3] += wp.max(0.0, -exchange)
         loss = transfer[3] * (T[i] - gas[0])
         transfer[0] -= loss
         vent[i] += loss * cp
@@ -346,7 +351,9 @@ class Engine:
         self.blo, self.bhi = blo, bhi
         m, s, dx = config.MARGIN_MM, config.SPONGE_MM, cell_mm
         if not wind:
-            m, s = config.CALM_MARGIN_MM, config.CALM_SPONGE_MM
+            m, s = config.CALM_MARGIN_MM.copy(), config.CALM_SPONGE_MM
+            top = max(e.z + e.dz for e in self.build.boxes)
+            m["top"] = max(m["top"], top - bhi[2] + dx)
         direction = np.array(config.WIND_DIRECTION)
         left = np.where(direction < 0, m["down"], np.where(direction > 0, m["up"], m["side"]))
         right = np.where(direction > 0, m["down"], np.where(direction < 0, m["up"], m["side"]))
@@ -607,6 +614,19 @@ class Engine:
                     if material.size:
                         result[region.name].update(solid_mean_C=float(material.mean()), solid_max_C=float(material.max()))
         return result
+
+    def results(self, regions):
+        out = {}
+        owner = self.owner.numpy()
+        for i, e in enumerate(self.build.boxes, 1):
+            values = self.matrix_C.ravel()[owner == i] if self.thermal else np.array([config.AMBIENT_C])
+            out[e.name] = dict(mean_C=float(values.mean()) if values.size else None,
+                               max_C=float(values.max()) if values.size else None)
+        for region in self.build.regions:
+            stats = regions.get(region.name, {})
+            t = config.AMBIENT_C if stats else None
+            out[region.name] = dict(mean_C=t, max_C=t) | stats
+        return out
 
     def flow(self):
         """Velocity, density and the solid mask for the NPZ snapshot."""

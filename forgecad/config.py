@@ -4,7 +4,7 @@ WARP_DEVICE = "cuda:0"
 WIND_CELL_MM = 40.0          # voxel size (--cell MM overrides)
 REFERENCE_MS = 5.0           # numerical scale, independent of imposed wind
 WIND_MS = 5.0
-WIND_DIRECTION = (-1, 0, 0)  # cardinal direction
+WIND_DIRECTION = (-1, 0, 0)  # horizontal cardinal direction
 GROUND_Z_MM = 0.0
 SIZE_TOL_MM = 0.01
 DEFAULT_COLOR = "#e9b48a"
@@ -15,7 +15,7 @@ FRAME_END = 1_000_000
 GRAVITY_MS2 = 9.81
 RNG_SEED = 7
 NU_AIR = 1.5e-5              # m2/s at 20 C
-U_LB = 0.05                  # lattice free-stream speed (Mach ~0.09); time step dt = U_LB * dx / WIND_MS
+U_LB = 0.05                  # lattice free-stream speed (Mach ~0.09); time step dt = U_LB * dx / REFERENCE_MS
 CS = 0.14                    # Smagorinsky constant
 MARGIN_MM = {"up": 650, "down": 1600, "side": 450, "top": 550}  # clear air around the bricks before the sponge
 SPONGE_MM = 300              # sponge thickness on inlet, sides, top and outlet
@@ -29,7 +29,7 @@ CMAP_HI = (0.85, 0.55, 0.05) # added up to one free-stream above DEAD
 ARROW_RGBA = (0.05, 0.25, 0.95, 1.0)
 ARROW_OFFSET_M = 0.0005      # arrows sit just off the sheet
 GROUND_MARGIN_MM = 200.0     # ground extends past the static build
-GROUND_THICK_MM = 100.0      # slab thickness, top face on z = 0
+GROUND_THICK_MM = 100.0      # slab thickness, top face at GROUND_Z_MM
 GRID_PAD_MM = 0.0            # extra air around the static boxes, before the margins
 POSE_POS_DIGITS = 1          # pose key, 0.1 mm
 POSE_ROT_DIGITS = 4          # pose key, 1e-4 on the quaternion
@@ -38,6 +38,7 @@ WALL_EPS = 1e-4              # m/s and rad/s; a slower solid is a still wall
 LIVE_FPS = 24                # one Blender frame = 1 / LIVE_FPS s of sim time; Blender waits for the GPU
 LIVE_TIMER_S = 0.02
 SHOT_DELAY_S = 0.4
+START_DELAY_S = 3.0
 LIVE_TRACERS = 0             # air marker cap (--tracers N); 0 so the slices stay readable
 MARKER_STEP = 0.35          # maximum displacement per substep, in cells
 MARKER_SOURCE_FRACTION = 0.25
@@ -49,8 +50,6 @@ MARKER_MIN_MS = 0.025
 MARKER_SLOW = (0.06, 0.85, 1.5, 1.0)
 MARKER_FAST = (1.0, 0.85, 0.02, 1.0)
 ARROW_GRID_MM = 80
-
-
 LIVE_TRACER_AGE_S = 1.2      # sim seconds a marker lives
 # Live viewport start camera: target x y z (m), rotation quaternion w x y z, distance (m). Override with --view x y z qw qx qy qz dist.
 LIVE_VIEW = (0.3727, 0.2423, 0.2063, 0.51746, 0.32072, 0.41793, 0.67432, 0.9163)

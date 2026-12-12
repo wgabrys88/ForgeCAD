@@ -165,6 +165,62 @@ class Build:
                     if all(p is not pipe for p, _ in wall.holes) and _crosses(pipe, wall):
                         raise ValueError(f"{pipe.name} needs an opening in {wall.name}")
 
+    def _write(self, changes):
+        data = _read(self.path)
+        local = {item["name"]: item for key in ("boxes", "regions") for item in data.get(key, [])}
+        for name, patch in changes.items():
+            target = local[name] if name in local else data.setdefault("overrides", {}).setdefault(name, {})
+            target.update(patch)
+        text = json.dumps(data, indent=1, ensure_ascii=False, allow_nan=False, default=lambda v: v.tolist())
+        tmp = self.path.with_suffix(".json.tmp")
+        try:
+            tmp.write_text(text + "\n", encoding="utf-8")
+            Build(tmp)  # Reject invalid tube crossings before replacing the launched file.
+            tmp.replace(self.path)
+        finally:
+            tmp.unlink(missing_ok=True)
+        self.raw = data
+        for e in self.boxes + self.regions:
+            e.raw.update(changes.get(e.name, {}))
+
+    def save_results(self, temperatures, poses):
+        changes = {}
+        for e in self.boxes + self.regions:
+            state = temperatures[e.name].copy()
+            if e.dynamic:
+                x, y, z, *q = poses[e.name]
+                state["pose"] = dict(x=x, y=y, z=z, rotation=as_unit(q))
+            changes[e.name] = {"state": state}
+        self._write(changes)
+
+    def save_poses(self, poses):
+        """Only explicit edits change inputs. A tube's local +Z endpoint sets its tip."""
+        changes = {}
+        for e in self.boxes:
+            if e.name not in poses:
+                continue
+            x, y, z, *q = poses[e.name]
+            q = as_unit(q)
+            centre = np.array((x + e.dx/2, y + e.dy/2, z + e.dz/2))
+            raw = e.raw
+            if e.part.shape == "tube":
+                tip = centre + rotate(q, (0, 0, e.dz/2))
+                if np.linalg.norm(tip - raw["tip_mm"]) > config.SIZE_TOL_MM:
+                    changes[e.name] = {"tip_mm": tip.tolist()}
+                continue
+            patch = {k: v for k, v in zip("xyz", (x, y, z)) if abs(v - raw[k]) > config.SIZE_TOL_MM}
+            old = np.array(raw.get("rotation", IDENTITY))
+            if round(min(np.linalg.norm(old - q), np.linalg.norm(old + q)), config.POSE_ROT_DIGITS):
+                patch["rotation"] = q
+            if patch:
+                if "outlet_mm" in raw:
+                    delta = np.array(raw["outlet_mm"]) - _entry(raw, e.part).centre
+                    local = rotate((old[0], *-old[1:]), delta)
+                    patch["outlet_mm"] = (centre + rotate(q, local)).tolist()
+                changes[e.name] = patch
+        if changes:
+            self._write(changes)
+
 
 def load_build(path):
     return Build(Path(path))

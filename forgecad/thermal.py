@@ -241,7 +241,7 @@ class Thermal:
                 self.power = (burn - self.last_burn) / (t - self.last_t)
                 self.use = (fuel - self.last_fuel) * 3600 / (t - self.last_t)
                 self.last_t, self.last_burn, self.last_fuel = t, burn, fuel
-            report.update(Q_W=self.power, coke_kg_h=self.use, burn_J=burn, fuel_kg=fuel, O2_burn_kg=used,
+            report.update(Q_W=self.power, fuel_kg_h=self.use, burn_J=burn, fuel_kg=fuel, O2_burn_kg=used,
                           ambient_O2_kg=air, blower_O2_kg=blower, O2_in_kg=air + blower, O2_out_kg=vent,
                           O2_delta_kg=delta, O2_error_kg=err, O2_pct=100 * abs(err) / used if used else 0.0)
         error = gas + solid + out - self.remapped - burn

@@ -1,5 +1,6 @@
 """ForgeCAD Blender viewer and frame-synchronized GPU runner."""
 
+import argparse
 import sys
 import time
 from pathlib import Path
@@ -16,15 +17,16 @@ from forgecad import config  # noqa: E402
 from forgecad.engine import Engine, wp  # noqa: E402
 from show_build import build_scene, clear_objects  # noqa: E402
 
-ARGS = sys.argv[sys.argv.index("--") + 1 :] if "--" in sys.argv else []
-BUILD = str((Path.cwd() / ARGS[0]).resolve())
-START = "--start" in ARGS
-CELL = float(ARGS[ARGS.index("--cell") + 1]) if "--cell" in ARGS else config.WIND_CELL_MM
-VIEW = [float(v) for v in ARGS[ARGS.index("--view") + 1 : ARGS.index("--view") + 9]] if "--view" in ARGS else config.LIVE_VIEW
-TRACERS = int(ARGS[ARGS.index("--tracers") + 1]) if "--tracers" in ARGS else config.LIVE_TRACERS
-GRAVITY = "--gravity" in ARGS
-STOP_AT = int(ARGS[ARGS.index("--stop-at") + 1]) if "--stop-at" in ARGS else 0
-SHOT = Path(ARGS[ARGS.index("--shot") + 1]) if "--shot" in ARGS else None
+parser = argparse.ArgumentParser(prog="ForgeCAD")
+parser.add_argument("build", type=Path)
+for option in ("wind", "blower", "heat", "fire", "gravity", "start", "write-back", "arrows"):
+    parser.add_argument("--" + option, action="store_true")
+parser.add_argument("--cell", type=float, default=config.WIND_CELL_MM)
+parser.add_argument("--view", type=float, nargs=8, default=config.LIVE_VIEW)
+parser.add_argument("--tracers", type=int, default=config.LIVE_TRACERS)
+parser.add_argument("--stop-at", type=int)
+parser.add_argument("--shot", type=Path)
+args = parser.parse_args(sys.argv[sys.argv.index("--") + 1:])
 STATE = {"stop": False, "save": False, "quit": False, "status": "idle"}
 
 
@@ -144,8 +146,8 @@ class Glyphs:
 
 class Live:
     def __init__(self):
-        self.physics = [arg[2:].capitalize() for arg in ARGS if arg in ("--wind", "--blower", "--heat", "--fire", "--gravity")]
-        self.wind = Engine(BUILD, CELL, TRACERS, "--wind" in ARGS, "--heat" in ARGS, "--blower" in ARGS, "--fire" in ARGS, "--arrows" in ARGS)
+        self.physics = [k.capitalize() for k in ("wind", "blower", "heat", "fire", "gravity") if getattr(args, k)]
+        self.wind = Engine(args.build.resolve(), args.cell, args.tracers, args.wind, args.heat, args.blower, args.fire, args.arrows)
         clear_objects()
         build_scene(self.wind.build)
         bpy.context.view_layer.objects.active = bpy.data.objects[self.wind.build.boxes[0].name]
@@ -154,7 +156,7 @@ class Live:
         scene.render.fps = config.LIVE_FPS
         scene.frame_set(1)
         self.dyn = {e.name: e.centre[2] for e in self.wind.build.boxes if e.dynamic}
-        if GRAVITY:
+        if args.gravity:
             self._bodies()
         self.carry = 0.0
         self.glyphs = Glyphs(self.wind.particles) if self.wind.particles else None
@@ -175,6 +177,7 @@ class Live:
             aattr.data.foreach_set("color", list(config.ARROW_RGBA) * (n * 3))
             self.map.append((idx, axis, plane, obj, attr, aobj))
             self.base[obj.name] = np.array([v.co[:] for v in obj.data.vertices]).reshape(-1, 4, 3)
+        self.simulated = {}
         self.pending, self.wall, self.t0 = False, 0.0, None
         self.peak = 0
         log_dir = ROOT / "out"
@@ -191,9 +194,9 @@ class Live:
                     sp.shading.color_type = "VERTEX"
                     sp.shading.show_backface_culling = False
                     sp.region_3d.view_perspective = "PERSP"
-                    sp.region_3d.view_location = VIEW[:3]
-                    sp.region_3d.view_rotation = VIEW[3:7]
-                    sp.region_3d.view_distance = VIEW[7]
+                    sp.region_3d.view_location = args.view[:3]
+                    sp.region_3d.view_rotation = args.view[3:7]
+                    sp.region_3d.view_distance = args.view[7]
 
     def set_label(self, text):
         STATE["status"] = text
@@ -201,8 +204,9 @@ class Live:
     def geometry(self):
         """Entry poses: min corner (mm) of the unrotated box and rotation w x y z (w >= 0)."""
         pos = {}
+        graph = bpy.context.evaluated_depsgraph_get()
         for e in self.wind.build.boxes:
-            m = bpy.data.objects[e.name].matrix_world
+            m = bpy.data.objects[e.name].evaluated_get(graph).matrix_world
             t, q = m.translation, m.to_quaternion()
             if q.w < 0:
                 q.negate()
@@ -221,18 +225,21 @@ class Live:
             self.wall = time.perf_counter() - self.tick
             self.apply()
             if STATE["stop"] or STATE["save"]:
-                self.save()
+                self.save(args.write_back or STATE["save"])
                 STATE["save"] = False
             if STATE["stop"]:
                 return
-            bpy.context.scene.frame_set(bpy.context.scene.frame_current + 1)
+
         if STATE["stop"]:
             return
+        if w.steps:
+            bpy.context.scene.frame_set(bpy.context.scene.frame_current + 1)
         self.carry += 1.0 / config.LIVE_FPS
         n = int(self.carry / w.dt)
         self.carry -= n * w.dt
         self.tick = time.perf_counter()
-        w.set_geometry(self.geometry())
+        self.simulated = self.geometry()
+        w.set_geometry(self.simulated)
         w.advance(n)
         self.pending = True
 
@@ -279,12 +286,12 @@ class Live:
             if not np.isfinite(oxygen).all() or oxygen.min() < 0:
                 raise FloatingPointError("Invalid oxygen inventory")
             m = self.metrics
-            status += [f"{m['Q_W']/1000:.3f} kW   {m['coke_kg_h']:.3f} kg/h",
+            status += [f"{m['Q_W']/1000:.3f} kW   {m['fuel_kg_h']:.3f} kg/h",
                        f"O2 consumed {1000*m['O2_burn_kg']:.3f} g", f"Energy error {m['energy_pct']:.4f}%"]
         self.metrics.update(w.port_metrics())
         for name in getattr(w, "ports", {}):
             status.append(f"{name} {self.metrics[name+'.m3_h']:.2f} m3/h   {self.metrics[name+'.tip_ms']:.2f} m/s")
-        if GRAVITY:
+        if args.gravity:
             for name in self.dyn:
                 status.append(f"{name}   z {bpy.data.objects[name].matrix_world.translation.z * 1000:.3f} mm")
         self.set_label(" | ".join(status))
@@ -297,7 +304,7 @@ class Live:
         map_line = f"MAP ms={ms:.3f} wall={self.wall:.4f} marker_ms={marker_ms:.6f} glyph_ms={glyph_ms:.5f}"
         print(map_line, flush=True)
         self.log.write(line + "\n" + map_line + "\n")
-        if GRAVITY and self.dyn:
+        if args.gravity and self.dyn:
             scene = bpy.context.scene
             sub = scene.rigidbody_world.substeps_per_frame
             g = abs(scene.gravity.z) * 1000.0
@@ -313,7 +320,7 @@ class Live:
                 self.log.write(body + "\n")
         if nan or low <= 0:
             raise FloatingPointError(line)
-        if STOP_AT and frame >= STOP_AT:
+        if args.stop_at and frame >= args.stop_at:
             STATE["stop"] = True
             STATE["quit"] = True
         self.log.flush()
@@ -407,17 +414,21 @@ class Live:
             aobj.data.vertices.foreach_set("co", _arrow_coords(idx, self.wind.lo_mm, self.wind.dx_mm, plane, axis, u, solid).tolist())
             aobj.data.update()
 
-    def save(self):
-        self.wind.save(ROOT / "out" / "air.npz")
+    def save(self, write):
+        w = self.wind
+        w.save(ROOT / "out" / "air.npz")
+        if write:
+            w.build.save_results(w.results(self.regions), self.simulated)
+            self.set_label("Results saved | " + STATE["status"])
 
 
 LIVE = Live()
 
 
 def finish():
-    if SHOT:
-        SHOT.parent.mkdir(parents=True, exist_ok=True)
-        bpy.ops.screen.screenshot(filepath=str(SHOT.resolve()), check_existing=False)
+    if args.shot:
+        args.shot.parent.mkdir(parents=True, exist_ok=True)
+        bpy.ops.screen.screenshot(filepath=str(args.shot.resolve()), check_existing=False)
     bpy.ops.wm.quit_blender()
 
 
@@ -460,13 +471,36 @@ class FORGECAD_OT_stop(bpy.types.Operator):
 
 class FORGECAD_OT_save(bpy.types.Operator):
     bl_idname = "forgecad.live_save"
-    bl_label = "Save air"
+    bl_label = "Save results"
+
+    @classmethod
+    def poll(cls, context):
+        return bool(LIVE.wind.steps)
 
     def execute(self, context):
         if LIVE.pending:
             STATE["save"] = True
         else:
-            LIVE.save()
+            LIVE.save(True)
+        return {"FINISHED"}
+
+
+class FORGECAD_OT_poses(bpy.types.Operator):
+    bl_idname = "forgecad.save_poses"
+    bl_label = "Save edited poses"
+
+    @classmethod
+    def poll(cls, context):
+        return not LIVE.pending
+
+    def execute(self, context):
+        poses = LIVE.geometry()
+        if args.gravity:
+            for name in LIVE.dyn:
+                if poses[name] == LIVE.simulated.get(name):
+                    del poses[name]
+        LIVE.wind.build.save_poses(poses)
+        self.report({"INFO"}, "Saved inputs. Reopen to rebuild derived geometry.")
         return {"FINISHED"}
 
 
@@ -499,7 +533,9 @@ class FORGECAD_PT_live(bpy.types.Panel):
         row = self.layout.row()
         row.operator("forgecad.live_start", icon="PLAY")
         row.operator("forgecad.live_stop", icon="PAUSE")
-        self.layout.operator("forgecad.live_save", icon="FILE")
+        row = self.layout.row(align=True)
+        row.operator("forgecad.live_save")
+        row.operator("forgecad.save_poses")
         row = self.layout.row(align=True)
         if LIVE.wind.thermal:
             row.operator("forgecad.display", text="Show speed" if LIVE.hot else "Show temperature").field = True
@@ -510,7 +546,7 @@ class FORGECAD_PT_live(bpy.types.Panel):
             col.label(text=line)
 
 
-for cls in (FORGECAD_OT_live, FORGECAD_OT_stop, FORGECAD_OT_save, FORGECAD_OT_display, FORGECAD_PT_live):
+for cls in (FORGECAD_OT_live, FORGECAD_OT_stop, FORGECAD_OT_save, FORGECAD_OT_poses, FORGECAD_OT_display, FORGECAD_PT_live):
     bpy.utils.register_class(cls)
 
 
@@ -523,5 +559,5 @@ def _start():
         bpy.ops.forgecad.live_start("INVOKE_DEFAULT")
 
 
-if START:
-    bpy.app.timers.register(_start, first_interval=3.0)
+if args.start:
+    bpy.app.timers.register(_start, first_interval=config.START_DELAY_S)

@@ -100,8 +100,6 @@ def load_build(path: Path | str, default_part: Path | str | None = None) -> Buil
     if not path.is_file():
         raise FileNotFoundError(f"build file not found: {path}")
     data = json.loads(path.read_text(encoding="utf-8"))
-    if not isinstance(data, dict):
-        raise ValueError(f"{path} is not a build object")
     base = load_build(_resolve_against(path.parent, data["include"]), default_part) if "include" in data else None
     if "boxes" not in data and base is None:
         raise ValueError(f"{path} has no boxes array")

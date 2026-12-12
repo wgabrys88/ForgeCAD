@@ -16,6 +16,13 @@ DEAD = 0.2                   # still if mean speed < DEAD x free stream
 AIR_Y_MM = (PIT_MM["y"][0] + PIT_MM["y"][1]) / 2  # 179, vertical slice through the pit centre
 AIR_Z_MM = (PIT_MM["z"][0] + PIT_MM["z"][1]) / 2  # 261, horizontal slice at mid pit height
 AIR_PAD_MM = 80              # slice window around the brick box
+CMAP_DARK_G = 0.12           # still-air green, times speed/DEAD
+CMAP_LO = (0.15, 0.45, 0.0)  # colour at DEAD
+CMAP_HI = (0.85, 0.55, 0.05) # added up to one free-stream above DEAD
+ARROW_RGBA = (0.05, 0.25, 0.95, 1.0)
+ARROW_OFFSET_M = 0.0005      # arrows sit just off the sheet
+GROUND_MARGIN_MM = 200.0     # ground extends past the static build
+GROUND_THICK_MM = 100.0      # slab thickness, top face on z = 0
 
 LIVE_FPS = 24                # one Blender frame = 1 / LIVE_FPS s of sim time; Blender waits for the GPU
 LIVE_TIMER_S = 0.02

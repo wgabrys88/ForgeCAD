@@ -3,7 +3,7 @@
  "include": "forge_v2.json",
  "boxes": [
   {
-   "name": "coke",
+   "name": "lump",
    "x": 266,
    "y": 156,
    "z": 1100,

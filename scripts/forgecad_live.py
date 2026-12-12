@@ -31,7 +31,8 @@ CELL = float(ARGS[ARGS.index("--cell") + 1]) if "--cell" in ARGS else config.WIN
 VIEW = [float(v) for v in ARGS[ARGS.index("--view") + 1 : ARGS.index("--view") + 9]] if "--view" in ARGS else config.LIVE_VIEW
 TRACERS = int(ARGS[ARGS.index("--tracers") + 1]) if "--tracers" in ARGS else config.LIVE_TRACERS
 GRAVITY = config.GRAVITY or "--gravity" in ARGS
-STATE = {"stop": False, "save": False, "status": "idle"}
+STOP_AT = int(ARGS[ARGS.index("--stop-at") + 1]) if "--stop-at" in ARGS else 0
+STATE = {"stop": False, "save": False, "quit": False, "status": "idle"}
 
 
 def air(s):
@@ -45,15 +46,14 @@ def _cmap(s):
     dark = s < config.DEAD
     td = np.divide(s, config.DEAD, out=np.zeros_like(s), where=dark)
     tb = np.minimum(1.0, np.maximum(0.0, s - config.DEAD))
-    return np.stack((np.where(dark, 0.0, 0.15 + 0.85 * tb), np.where(dark, 0.12 * td, 0.45 + 0.55 * tb),
-                     np.where(dark, 0.0, 0.05 * tb), np.ones_like(s)), 1).astype(np.float32)
+    lo, hi, g0 = config.CMAP_LO, config.CMAP_HI, config.CMAP_DARK_G
+    return np.stack((np.where(dark, 0.0, lo[0] + hi[0] * tb), np.where(dark, g0 * td, lo[1] + hi[1] * tb),
+                     np.where(dark, 0.0, lo[2] + hi[2] * tb), np.ones_like(s)), 1).astype(np.float32)
 
 
 def _sheet_index(wind, axis, plane):
     lo, n, dx = wind.lo_mm, wind.n, wind.dx_mm
     i_plane = int(np.floor((plane - lo[axis]) / dx))
-    if i_plane < 0 or i_plane >= int(n[axis]):
-        return np.zeros((0, 3), np.int32)
     box0, box1 = wind.blo - config.AIR_PAD_MM, wind.bhi + config.AIR_PAD_MM
     a, b = [k for k in (0, 1, 2) if k != axis]
     ia = np.arange(int(n[a]))
@@ -82,7 +82,7 @@ def _quad_coords(idx, lo, dx, plane, axis):
 def _arrow_coords(idx, lo, dx, plane, axis, u, solid):
     a, b = [k for k in (0, 1, 2) if k != axis]
     c = np.zeros((len(idx), 3), dtype=np.float64)
-    c[:, axis] = plane / 1000.0 + 0.0005
+    c[:, axis] = plane / 1000.0 + config.ARROW_OFFSET_M
     c[:, a] = (lo[a] + (idx[:, a] + 0.5) * dx) / 1000.0
     c[:, b] = (lo[b] + (idx[:, b] + 0.5) * dx) / 1000.0
     vel = np.stack((u[idx[:, 2], idx[:, 1], idx[:, 0], a], u[idx[:, 2], idx[:, 1], idx[:, 0], b]), 1)
@@ -123,7 +123,7 @@ class Live:
         scene.frame_start, scene.frame_end = 1, 1_000_000
         scene.render.fps = config.LIVE_FPS
         scene.frame_set(1)
-        self.z0 = next((e.centre[2] for e in self.wind.build.boxes if e.dynamic), None)
+        self.dyn = {e.name: e.centre[2] for e in self.wind.build.boxes if e.dynamic}
         if GRAVITY:
             self._bodies()
         self.carry = 0.0
@@ -147,8 +147,7 @@ class Live:
             obj, attr = _mesh(name, _quad_coords(idx, self.wind.lo_mm, self.wind.dx_mm, plane, axis),
                               [(i * 4, i * 4 + 1, i * 4 + 2, i * 4 + 3) for i in range(n)])
             aobj, aattr = _mesh("arrow_" + name[-1], [(0.0, 0.0, 0.0)] * (n * 3), [(i * 3, i * 3 + 1, i * 3 + 2) for i in range(n)])
-            if n:
-                aattr.data.foreach_set("color", [0.05, 0.25, 0.95, 1.0] * (n * 3))
+            aattr.data.foreach_set("color", list(config.ARROW_RGBA) * (n * 3))
             self.map.append((idx, axis, plane, obj, attr, aobj))
         self.thread, self.result, self.wall, self.t0 = None, None, 0.0, None
         log_dir = ROOT / "out"
@@ -239,24 +238,31 @@ class Live:
         line = (f"STATUS frame={frame} steps={w.steps} total={w.total} sim_t={sim_t:.10f} "
                 f"blender_t={blender_t:.10f} gap={blender_t - sim_t:.10e} still={still:.10f} "
                 f"solid={w.solid_cells} cells={w.cells}")
-        ms = self._paint()
+        ms, rho, solid = self._paint()
         print(line, flush=True)
         map_line = f"MAP ms={ms:.3f} wall={self.wall:.4f}"
         print(map_line, flush=True)
         self.log.write(line + "\n" + map_line + "\n")
-        if GRAVITY and self.z0 is not None:
-            z_mm = bpy.data.objects["coke"].matrix_world.translation.z * 1000.0
-            fv = w.f.numpy()
-            rho = fv.reshape(19, -1).sum(0)
-            fluid = w.solid.numpy() == 0
-            nsub = (frame - 1) * 10
-            dtb = 1.0 / 240.0
-            euler = self.z0 - 9810.0 * dtb * dtb * nsub * (nsub + 1) / 2.0
-            half = self.z0 - 0.5 * 9810.0 * ((frame - 1) / config.LIVE_FPS) ** 2
-            coke = (f"COKE frame={frame} z_mm={z_mm:.4f} rho_min={float(np.nanmin(rho[fluid])):.6f} "
-                    f"nan={int((~np.isfinite(fv)).sum())} solid={w.solid_cells} euler_mm={euler:.4f} half_mm={half:.4f}")
-            print(coke, flush=True)
-            self.log.write(coke + "\n")
+        if GRAVITY and self.dyn:
+            scene = bpy.context.scene
+            sub = scene.rigidbody_world.substeps_per_frame
+            g = abs(scene.gravity.z) * 1000.0
+            dtb = 1.0 / (scene.render.fps * sub)
+            nsub = (frame - 1) * sub
+            fluid = ~solid
+            rho_min = float(np.nanmin(rho[fluid]))
+            nan = int((~np.isfinite(rho)).sum())
+            for name, z0 in self.dyn.items():
+                z_mm = bpy.data.objects[name].matrix_world.translation.z * 1000.0
+                euler = z0 - g * dtb * dtb * nsub * (nsub + 1) / 2.0
+                half = z0 - 0.5 * g * ((frame - 1) / scene.render.fps) ** 2
+                body = (f"BODY name={name} frame={frame} z_mm={z_mm:.4f} rho_min={rho_min:.6f} nan={nan} "
+                        f"solid={w.solid_cells} euler_mm={euler:.4f} half_mm={half:.4f}")
+                print(body, flush=True)
+                self.log.write(body + "\n")
+        if STOP_AT and frame >= STOP_AT:
+            STATE["stop"] = True
+            STATE["quit"] = True
         self.log.flush()
 
     def _bodies(self):
@@ -282,10 +288,14 @@ class Live:
                     rb.angular_damping = 0.0
                     rb.use_deactivation = False
                     rb.use_start_deactivated = False
-            bpy.ops.mesh.primitive_cube_add(size=1.0, location=(0.29, 0.18, -0.05))
+            static = [e for e in self.wind.build.boxes if not e.dynamic]
+            pad, thick = config.GROUND_MARGIN_MM, config.GROUND_THICK_MM
+            x0, x1 = min(e.x for e in static) - pad, max(e.x + e.dx for e in static) + pad
+            y0, y1 = min(e.y for e in static) - pad, max(e.y + e.dy for e in static) + pad
+            bpy.ops.mesh.primitive_cube_add(size=1.0, location=((x0 + x1) / 2000.0, (y0 + y1) / 2000.0, -thick / 2000.0))
             ground = bpy.context.active_object
             ground.name = "ground"
-            ground.dimensions = (2.0, 2.0, 0.1)
+            ground.dimensions = ((x1 - x0) / 1000.0, (y1 - y0) / 1000.0, thick / 1000.0)
             bpy.context.view_layer.update()
             mat = bpy.data.materials.new("ground")
             mat.diffuse_color = (0.22, 0.22, 0.22, 1.0)
@@ -302,17 +312,15 @@ class Live:
 
     def _paint(self):
         t0 = time.perf_counter()
-        u, _, solid = self.wind.flow()
+        u, rho, solid = self.wind.flow()
         sp = np.where(solid, 0.0, np.linalg.norm(u, axis=-1)) / config.U_LB
         for idx, axis, plane, obj, attr, aobj in self.map:
-            if len(idx) == 0:
-                continue
             cols = np.repeat(_cmap(sp[idx[:, 2], idx[:, 1], idx[:, 0]]), 4, axis=0)
             attr.data.foreach_set("color", cols.reshape(-1).tolist())
             obj.data.update()
             aobj.data.vertices.foreach_set("co", _arrow_coords(idx, self.wind.lo_mm, self.wind.dx_mm, plane, axis, u, solid).tolist())
             aobj.data.update()
-        return (time.perf_counter() - t0) * 1000.0
+        return (time.perf_counter() - t0) * 1000.0, rho, solid
 
     def save(self):
         self.wind.save(ROOT / "out" / "air.npz")
@@ -328,6 +336,7 @@ class FORGECAD_OT_live(bpy.types.Operator):
 
     def invoke(self, context, event):
         STATE["stop"] = False
+        STATE["quit"] = False
         context.window_manager.modal_handler_add(self)
         self._timer = context.window_manager.event_timer_add(config.LIVE_TIMER_S, window=context.window)
         LIVE.set_label("running: GPU compiling kernels, first frame soon")
@@ -341,6 +350,8 @@ class FORGECAD_OT_live(bpy.types.Operator):
         if STATE["stop"] and not (LIVE.thread and LIVE.thread.is_alive()):
             context.window_manager.event_timer_remove(self._timer)
             LIVE.set_label("stopped | " + STATE["status"])
+            if STATE["quit"]:
+                bpy.ops.wm.quit_blender()
             return {"CANCELLED"}
         return {"PASS_THROUGH"}
 

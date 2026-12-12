@@ -1,6 +1,6 @@
 {
  "title": "forge_v2: forge base with coke bed, front tuyere and blower",
- "note": "forge_base_v1 plus a coke bed, a level DN25 steel tuyere entering through the open front end (x = 578) 10 mm above the floor, and a 10 m3/h blower in front of it. The far end (x = 0) is closed by three standing bricks facing the blower.",
+ "note": "forge_base_v1 plus a coke bed, a level DN25 steel tuyere entering through the open front end (x = 578) 10 mm above the floor, and a 10 m3/h blower in front of it. The far end (x = 0) is closed by three standing bricks facing the blower, with two on-edge bricks on top level with the side walls.",
  "part": "../parts/firebrick.json",
  "ambient": {
   "temperature_c": 20,
@@ -233,6 +233,26 @@
    "group": "E"
   },
   {
+   "name": "E4",
+   "x": -66,
+   "y": -52,
+   "z": 230,
+   "dx": 64,
+   "dy": 230,
+   "dz": 114,
+   "group": "E"
+  },
+  {
+   "name": "E5",
+   "x": -66,
+   "y": 180,
+   "z": 230,
+   "dx": 64,
+   "dy": 230,
+   "dz": 114,
+   "group": "E"
+  },
+  {
    "name": "coke_bed",
    "x": 0,
    "y": 64,
@@ -311,7 +331,7 @@
    "edge": "#6b5e00"
   },
   "E": {
-   "label": "E end wall behind the firepot, 3 standing bricks facing the blower (x -66 to -2)",
+   "label": "E end wall behind the firepot: 3 standing bricks facing the blower, 2 on-edge bricks on top (x -66 to -2, top 344 like the side walls)",
    "color": "#c890d8",
    "edge": "#5a1f70"
   }

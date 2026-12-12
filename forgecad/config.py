@@ -2,7 +2,18 @@
 
 WARP_DEVICE = "cuda:0"
 WIND_CELL_MM = 40.0          # voxel size (--cell MM overrides)
-WIND_MS = 5.0                # free-stream speed along -x, parallel to the ground
+REFERENCE_MS = 5.0           # numerical scale, independent of imposed wind
+WIND_MS = 5.0
+WIND_DIRECTION = (-1, 0, 0)  # cardinal direction
+GROUND_Z_MM = 0.0
+SIZE_TOL_MM = 0.01
+DEFAULT_COLOR = "#e9b48a"
+GROUND_RGBA = (0.22, 0.22, 0.22, 1.0)
+BODY_SETTINGS = dict(restitution=0.0, use_margin=False)
+ACTIVE_SETTINGS = dict(linear_damping=0.0, angular_damping=0.0, use_deactivation=False, use_start_deactivated=False)
+FRAME_END = 1_000_000
+GRAVITY_MS2 = 9.81
+RNG_SEED = 7
 NU_AIR = 1.5e-5              # m2/s at 20 C
 U_LB = 0.05                  # lattice free-stream speed (Mach ~0.09); time step dt = U_LB * dx / WIND_MS
 CS = 0.14                    # Smagorinsky constant
@@ -11,10 +22,7 @@ SPONGE_MM = 300              # sponge thickness on inlet, sides, top and outlet
 SPONGE_MAX = 0.3             # sponge relaxation at the outer edge
 SPIN_FT = 5                  # flow-through times (domain length / U) before averaging
 AVG_FT = 10                  # flow-through times averaged
-PIT_MM = {"x": (0, 578), "y": (64, 294), "z": (64, 458)}  # region where still air is measured
-DEAD = 0.2                   # still if mean speed < DEAD x free stream
-AIR_Y_MM = (PIT_MM["y"][0] + PIT_MM["y"][1]) / 2  # 179, vertical slice through the pit centre
-AIR_Z_MM = (PIT_MM["z"][0] + PIT_MM["z"][1]) / 2  # 261, horizontal slice at mid pit height
+DEAD = 0.2                   # fraction of reference speed
 AIR_PAD_MM = 80              # slice window around the brick box
 CMAP_DARK_G = 0.12           # still-air green, times speed/DEAD
 CMAP_LO = (0.15, 0.45, 0.0)  # colour at DEAD
@@ -37,4 +45,3 @@ LIVE_TRACER_WINDOW_MM = 250  # release window around the bricks (y and up to the
 LIVE_TRACER_AGE_S = 1.2      # sim seconds a marker lives
 # Live viewport start camera: target x y z (m), rotation quaternion w x y z, distance (m). Override with --view x y z qw qx qy qz dist.
 LIVE_VIEW = (0.3727, 0.2423, 0.2063, 0.51746, 0.32072, 0.41793, 0.67432, 0.9163)
-GRAVITY = False              # --gravity: Blender rigid bodies, dynamic JSON entries fall

@@ -2,9 +2,5 @@
   "name": "coke",
   "shape": "box",
   "size": [46, 46, 46],
-  "material": {
-    "name": "coke",
-    "density": 9.8e-7,
-    "comment": "0.98 g/cm3, midpoint of the 0.88-1.08 g/cm3 apparent density of a dry lump of coke"
-  }
+  "material": "coke"
 }

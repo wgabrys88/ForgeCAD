@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import bpy
+from forgecad import config
 
 # Local corner order matches fixtures/techdraw3d.py, before the centre offset.
 SIGNS = (
@@ -48,7 +49,7 @@ def build_scene(build) -> None:
         key = entry.group or entry.name
         if key not in cache:
             group = build.groups.get(entry.group)
-            hexc = (entry.color or (group.color if group else "#e9b48a")).lstrip("#")
+            hexc = (entry.color or (group.color if group else config.DEFAULT_COLOR)).lstrip("#")
             rgb = tuple(int(hexc[i : i + 2], 16) / 255.0 for i in (0, 2, 4))
             cache[key] = bpy.data.materials.new(key)
             cache[key].diffuse_color = (*rgb, 1.0)

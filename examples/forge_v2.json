@@ -1,4 +1,17 @@
 {
+ "materials": "../parts/materials.json",
+ "gas": "air",
+ "regions": [
+  {
+   "name": "pit",
+   "x": 0,
+   "y": 64,
+   "z": 64,
+   "dx": 578,
+   "dy": 230,
+   "dz": 394
+  }
+ ],
  "title": "forge_v2: forge base bricks only (wind case)",
  "note": "forge_base_v1 plus a second on-edge side course D and on-edge E4, E5 over the closed far end (x = 0); front A3, A3 prime single. Blower, tuyere and coke bed removed for the wind-only case.",
  "part": "../parts/firebrick.json",

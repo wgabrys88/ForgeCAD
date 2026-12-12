@@ -14,7 +14,7 @@ LIVE_STEADY_ITERS = 120      # quasi-steady air per tick (chtMultiRegionSimpleFo
 LIVE_TICK_SIM_S = 60.0       # simulated seconds of solid heat-up per tick (frozen air)
 LIVE_TIMER_S = 0.1           # Blender UI timer
 # Live viewport start camera: target x y z (m), rotation quaternion w x y z, distance (m). Override with --view x y z qw qx qy qz dist.
-LIVE_VIEW = (0.3827, 0.1598, 0.1842, 0.60512, 0.30997, 0.33432, 0.65267, 0.9163)
+LIVE_VIEW = (0.3727, 0.2423, 0.2063, 0.51746, 0.32072, 0.41793, 0.67432, 0.9163)
 LIVE_LUMPS = 150
 LIVE_TRACERS = 300           # air marker cap (--tracers N)
 LIVE_TRACER_PER_L = 100.0    # markers released per litre of blower air (scaled by cap / LIVE_TRACERS)

@@ -3,7 +3,7 @@
  "firebrick_insulating_k26": {"phase": "solid", "rho": 657, "k": 0.26, "cp": 1070, "max_service_c": 1430},
  "steel_s235": {"phase": "solid", "rho": 7850, "k": 45.0, "cp": 600, "emissivity": 0.8, "max_service_c": 1275, "friction": 0.74},
  "cast_iron_gjl200": {"phase": "solid", "rho": 7150, "k": 48.0, "cp": 500, "emissivity": 0.7},
- "coke": {"phase": "granular", "rho": 980, "voidage": 0.45, "particle_diameter_mm": 25, "particle_density_kg_m3": 980, "lhv_j_kg": 2.82e7, "carbon_fraction": 0.88},
+ "coke": {"phase": "granular", "rho": 980, "voidage": 0.45, "particle_diameter_mm": 25, "particle_density_kg_m3": 980, "lhv_j_kg": 2.82e7, "carbon_fraction": 0.88, "k": 0.5, "cp": 850},
  "blower_housing": {"phase": "solid", "rho": 500, "k": 0.2, "cp": 1000, "friction": 0.5},
- "air": {"phase": "gas", "molar_mass": 28.96, "cp": 1093, "mu": 3.62e-5, "pr": 0.7}
+ "air": {"phase": "gas", "molar_mass": 28.96, "cp": 1093, "mu": 3.62e-5, "pr": 0.7, "k": 0.026}
 }

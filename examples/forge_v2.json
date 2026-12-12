@@ -1,6 +1,6 @@
 {
  "title": "forge_v2: forge base with coke bed, front tuyere and blower",
- "note": "forge_base_v1 plus a coke bed, a DN25 steel tuyere tilted 5 deg down through the open front end (x = 578), tip centre at x 430, z 100 over the floor, and a 10 m3/h blower 460 mm (two brick lengths) in front of it, raised so the tube runs down from its outlet. The far end (x = 0) is closed by three standing bricks facing the blower, with on-edge bricks E4 and E5 centred on top; the side walls get a second on-edge course (D) over C, the front bricks A3 and A3' stay single.",
+ "note": "forge_base_v1 plus a coke bed, a DN25 steel tuyere tilted 5 deg down through the open front end (x = 578), tip centre at the open front end x 578, z 113, stopping above the front floor brick, and a 10 m3/h blower 460 mm (two brick lengths) in front of it, raised so the tube runs down from its outlet. The far end (x = 0) is closed by three standing bricks facing the blower, with on-edge bricks E4 and E5 centred on top; the side walls get a second on-edge course (D) over C, the front bricks A3 and A3' stay single.",
  "part": "../parts/firebrick.json",
  "ambient": {
   "temperature_c": 20,
@@ -306,10 +306,10 @@
   },
   {
    "name": "tuyere",
-   "x": 427.5,
+   "x": 577.12,
    "y": 162.15,
-   "z": 109.75,
-   "dx": 610,
+   "z": 116.28,
+   "dx": 460.09,
    "dy": 33.7,
    "dz": 33.7,
    "group": "T",

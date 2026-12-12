@@ -53,7 +53,9 @@ def k_step(n: wp.vec3i, f: wp.array(dtype=float), g: wp.array(dtype=float), soli
            spres: wp.array(dtype=float), tau0: float, cs: float, uin: wp.vec3, outlet: int, avg: int, acc: wp.array(dtype=wp.vec4), uu: wp.array(dtype=wp.vec3),
            cx: wp.array(dtype=int), cy: wp.array(dtype=int), cz: wp.array(dtype=int), w: wp.array(dtype=float), opp: wp.array(dtype=int),
            uwall: wp.array(dtype=wp.vec3), live_rho: wp.array(dtype=float), T: wp.array(dtype=float), gas: wp.vec4, gravity: float,
-           inlet: wp.array(dtype=float), to_density: float, meter: wp.array(dtype=int), flux: wp.array(dtype=wp.vec3)):
+           resistance: wp.array(dtype=wp.vec2), mat: wp.array(dtype=int), porosity: wp.array(dtype=float),
+           inlet: wp.array(dtype=float), to_density: float, meter: wp.array(dtype=int), flux: wp.array(dtype=wp.vec3),
+           oxygen: wp.array(dtype=float), adv: wp.array(dtype=wp.vec4), vent: wp.array(dtype=float), cp: float):
     i = wp.tid()
     if solid[i] == 1:
         return
@@ -65,6 +67,7 @@ def k_step(n: wp.vec3i, f: wp.array(dtype=float), g: wp.array(dtype=float), soli
     fe = wp.vector(dtype=float, length=19)
     rho = float(0.0)
     mom = wp.vec3(0.0, 0.0, 0.0)
+    transfer = wp.vec4(0.0)
     for q in range(19):
         a = x - cx[q]
         b = y - cy[q]
@@ -83,9 +86,27 @@ def k_step(n: wp.vec3i, f: wp.array(dtype=float), g: wp.array(dtype=float), soli
                 v = f[opp[q] * nn + i] + 6.0 * w[q] * (float(cx[q]) * uw[0] + float(cy[q]) * uw[1] + float(cz[q]) * uw[2])
             else:
                 v = f[q * nn + j]
+        # Net populations crossing a link conserve mass even beside cutouts and moving walls.
+        if T and q != 0 and c >= 0:
+            net = v - f[opp[q] * nn + i]
+            if a < 0 or a >= n[0] or b < 0 or b >= n[1] or c >= n[2]:
+                transfer[2] += wp.max(net, 0.0)
+                transfer[3] += wp.max(-net, 0.0)
+            else:
+                neighbour = a + n[0] * (b + n[1] * c)
+                if solid[neighbour] == 0:
+                    up = wp.where(net > 0.0, neighbour, i)
+                    transfer[0] += net * (T[up] - gas[0])
+                    if oxygen:
+                        transfer[1] += net * oxygen[up]
         fl[q] = v
         rho += v
         mom += wp.vec3(float(cx[q]), float(cy[q]), float(cz[q])) * v
+    if T:
+        loss = transfer[3] * (T[i] - gas[0])
+        transfer[0] -= loss
+        vent[i] += loss * cp
+        adv[i] = transfer
     u = mom / rho
     usq = wp.dot(u, u)
     pxx = float(0.0)
@@ -115,6 +136,14 @@ def k_step(n: wp.vec3i, f: wp.array(dtype=float), g: wp.array(dtype=float), soli
         ratio = t / gas[1]
         local_tau = 0.5 + gas[3] * ratio * wp.sqrt(ratio) * (gas[1] + gas[2]) / (t + gas[2]) * t / gas[0]
         du[2] = gravity * (1.0 - gas[0] / t)
+    # Ergun drag in superficial velocity. Solve the nonlinear half-step analytically.
+    if porosity[i] < 1.0:
+        drag = resistance[mat[i]]
+        visc = (local_tau - 0.5) / (tau0 - 0.5)
+        vhalf = u + du * 0.5
+        a_drag = 1.0 + 0.5 * drag[0] * visc
+        mid = 2.0 * vhalf / (a_drag + wp.sqrt(a_drag * a_drag + 2.0 * drag[1] * wp.length(vhalf)))
+        du = 2.0 * (mid - u)
     target = u + du
     tau = 0.5 * (local_tau + wp.sqrt(local_tau * local_tau + 18.0 * wp.sqrt(2.0) * cs * cs * pn / rho))
     om = 1.0 - 1.0 / tau
@@ -126,8 +155,8 @@ def k_step(n: wp.vec3i, f: wp.array(dtype=float), g: wp.array(dtype=float), soli
         ec = float(cz[q])
         f1 = 4.5 * w[q] * ((ea * ea - 1.0 / 3.0) * pxx + (eb * eb - 1.0 / 3.0) * pyy + (ec * ec - 1.0 / 3.0) * pzz + 2.0 * (ea * eb * pxy + ea * ec * pxz + eb * ec * pyz))
         v2 = fe[q] + om * f1
-        if T:
-            v2 += rho * feq_in(q, target, cx, cy, cz, w) - fe[q]
+        if T or porosity[i] < 1.0:
+            v2 = rho * feq_in(q, target, cx, cy, cz, w) + om * f1
         v2 += sf * (feq_in(q, uin, cx, cy, cz, w) - v2) + sp * (fe[q] / rho - fe[q])
         g[q * nn + i] = v2 + w[q] * inlet[i] * to_density
     u += 0.5 * du
@@ -231,7 +260,10 @@ def _omega(q0, q1, dt):
 
 
 class Engine:
-    def __init__(self, build_path, cell_mm=config.WIND_CELL_MM, tracers=config.LIVE_TRACERS, wind=False, heat=False, blower=False):
+    def __init__(self, build_path, cell_mm=config.WIND_CELL_MM, tracers=config.LIVE_TRACERS, wind=False, heat=False, blower=False, fire=False):
+        self.fire = fire
+        if fire and not heat:
+            raise ValueError("--fire requires --heat")
         self.blower = blower
         self.wind = wind
         self.thermal = None
@@ -264,7 +296,7 @@ class Engine:
         self.outlet = int(-direction[0] - self.n[0] * direction[1]) if wind else 0
         self.done = wp.Event()
         ft = int(self.n[0] / config.U_LB)
-        self.spin, self.total = int(config.SPIN_FT * ft), int((config.SPIN_FT + config.AVG_FT) * ft)
+        self.spin = int(config.SPIN_FT * ft)
         nx, ny, nz = self.n
         Z, Y, X = np.meshgrid(*[np.arange(k, dtype=float) for k in (nz, ny, nx)], indexing="ij")
         ns = s / dx
@@ -289,6 +321,17 @@ class Engine:
         self.f = None
         self.poses = None
         self.vox_key = None
+        self.porosity = wp.zeros(self.cells, dtype=float)
+        self.void = np.array([1.0] + [e.part.material.raw["voidage"] if e.part.shape == "porous" else 0.0
+                                     for e in self.build.boxes], np.float32)
+        drag = np.zeros((len(self.build.materials), 2))
+        for m in self.build.materials.values():
+            if "voidage" in m.raw:
+                eps, d = m.raw["voidage"], m.raw["diameter"]
+                ratio = (1 - eps) / d
+                drag[m.id] = (config.ERGUN_A * config.NU_AIR * ratio**2 * self.dt / eps**3,
+                              config.ERGUN_B * ratio * self.dx / eps**3)
+        self.resistance = wp.array(drag, dtype=wp.vec2)
         self.inlet = wp.zeros(self.cells, dtype=float)
         self.meter = self.flux = None
         self.tubes = [e for e in self.build.boxes if e.part.shape == "tube"]
@@ -332,7 +375,11 @@ class Engine:
                   self.solid, v3(self.vlin), v3(self.omg), self.ul, self.uwall, self.ids, self.owner, self.mat])
         new = self.solid.numpy()
         if self.tubes:
-            self._channels(new)
+            self._channels()
+        self.eps = self.void[self.owner.numpy()]
+        self.porosity.assign(self.eps)
+        new[:] = self.eps == 0
+        self.solid.assign(new)
         self.solid_cells = int(new.sum())
         if self.f is None:
             self.solid_prev = new.copy()
@@ -341,7 +388,7 @@ class Engine:
             if self.thermal:
                 self.thermal.remap()
 
-    def _channels(self, solid):
+    def _channels(self):
         """Seal each discrete bore with a one-link sleeve. Fractional inlet weights conserve volume."""
         owner = self.owner.numpy()
         inlet = np.zeros(self.cells, np.float32)
@@ -394,8 +441,6 @@ class Engine:
         self.inlet.assign(inlet)
         self.owner.assign(owner)
         self.mat.assign(self.ids.numpy()[owner])
-        solid[:] = owner != 0
-        self.solid.assign(solid)
 
     def port_metrics(self):
         metrics = {}
@@ -442,9 +487,11 @@ class Engine:
             self.flux.zero_()
         for _ in range(steps):
             wp.launch(k_step, self.cells, [n, self.f, self.g, self.solid, self.sfull, self.spres, self.tau0, config.CS, wp.vec3(*self.uin), self.outlet,
-                      int(self.steps >= self.spin), self.acc, self.uu, self.cx, self.cy, self.cz, self.w, self.opp, self.uwall, self.live_rho,
+                      int(self.wind and self.steps >= self.spin), self.acc, self.uu, self.cx, self.cy, self.cz, self.w, self.opp, self.uwall, self.live_rho,
                       self.thermal.T if self.thermal else None, self.gas, config.GRAVITY_MS2 * self.dt / self.ul,
-                      self.inlet, self.dt / self.dx**3, self.meter, self.flux])
+                      self.resistance, self.mat, self.porosity, self.inlet, self.dt / self.dx**3, self.meter, self.flux,
+                      self.thermal.O if self.fire else None, self.thermal.adv if self.thermal else None,
+                      self.thermal.outlet if self.thermal else None, self.thermal.gas[0] if self.thermal else 0.0])
             if self.thermal:
                 self.thermal.step()
             self.f, self.g = self.g, self.f
@@ -482,7 +529,7 @@ class Engine:
         return [(*(pos[i] * 1000), s) for i, s in zip(live, sp)]
 
     def _field(self):
-        """Velocity shared by dead() and flow(). Density is included once averaging has started."""
+        """Region and slice velocity. Density is included once wind averaging has started."""
         nx, ny, nz = (int(v) for v in self.n)
         solid = self.solid.numpy().reshape(nz, ny, nx).astype(bool)
         if self.wind and self.steps > self.spin:
@@ -504,21 +551,27 @@ class Engine:
         result = {}
         if self.thermal:
             self.temperature = self.thermal.T.numpy().reshape(solid.shape) - np.float32(273.15)
-            if not np.isfinite(self.temperature).all():
+            self.matrix_C = self.thermal.Ts.numpy().reshape(solid.shape) - np.float32(273.15)
+            if not np.isfinite(self.temperature).all() or not np.isfinite(self.matrix_C).all():
                 raise FloatingPointError("Nonfinite temperature")
+        pressure = (self.live_rho.numpy().reshape(solid.shape) - 1) * (self.ul**2 * self.build.gas.density / 3)
         for region in self.build.regions:
             sl = self.region(region)
             v = u[sl][~solid[sl]] * self.ul
             if len(v):
                 result[region.name] = dict(still=float((np.linalg.norm(v, axis=1) < config.DEAD * config.REFERENCE_MS).mean()),
-                                           vz=float(v[:, 2].mean()))
+                                           vz=float(v[:, 2].mean()), pressure_Pa=float(pressure[sl][~solid[sl]].mean()))
+                result[region.name]["speed"] = float(np.linalg.norm(v, axis=1).mean())
                 if self.thermal:
                     t = self.temperature[sl][~solid[sl]]
                     result[region.name].update(mean_C=float(t.mean()), max_C=float(t.max()))
+                    material = self.matrix_C[sl][self.eps.reshape(solid.shape)[sl] < 1]
+                    if material.size:
+                        result[region.name].update(solid_mean_C=float(material.mean()), solid_max_C=float(material.max()))
         return result
 
     def flow(self):
-        """Velocity field dead() uses, mean density (sum of f before averaging), and the solid mask."""
+        """Velocity, density and the solid mask for the NPZ snapshot."""
         u, solid, rho = self._field()
         if rho is None:
             rho = self.live_rho.numpy().reshape(u.shape[:3])
@@ -530,6 +583,10 @@ class Engine:
         path = Path(path)
         path.parent.mkdir(exist_ok=True)
         extra = {"temperature_C": self.temperature} if self.thermal else {}
+        if self.thermal:
+            extra.update(solid_C=self.matrix_C, porosity=self.eps.reshape(solid.shape))
+        if self.fire:
+            extra["oxygen_kg_m3"] = self.thermal.O.numpy().reshape(solid.shape)
         np.savez_compressed(path, **extra, velocity=np.ascontiguousarray(u, dtype=np.float32), density=np.ascontiguousarray(rho, dtype=np.float32),
                             owner=self.owner.numpy().reshape(solid.shape), material=self.mat.numpy().reshape(solid.shape),
                             solid=solid.astype(np.uint8), origin_mm=np.asarray(self.lo_mm, dtype=np.float64), cell_mm=np.float64(self.dx_mm),

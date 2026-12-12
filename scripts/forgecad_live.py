@@ -113,7 +113,7 @@ def _mesh(name, verts, faces):
 
 class Live:
     def __init__(self):
-        self.wind = Engine(BUILD, CELL, TRACERS, "--wind" in ARGS, "--heat" in ARGS, "--blower" in ARGS)
+        self.wind = Engine(BUILD, CELL, TRACERS, "--wind" in ARGS, "--heat" in ARGS, "--blower" in ARGS, "--fire" in ARGS)
         clear_objects()
         build_scene(self.wind.build)
         bpy.context.view_layer.objects.active = bpy.data.objects[self.wind.build.boxes[0].name]
@@ -247,8 +247,16 @@ class Live:
         status += [name + " outside grid" for name in self.skipped]
         self.metrics = w.thermal.report() if w.thermal else {}
         if w.thermal:
-            self.metrics.update(gas_C=w.temperature[~solid].max(), solid_C=w.temperature[solid].max())
+            self.metrics.update(gas_C=w.temperature[~solid].max(), solid_C=w.matrix_C.ravel()[w.eps < 1].max(),
+                                max_ms=np.linalg.norm(u, axis=-1).max() * w.ul)
             status.append(f"Gas {self.metrics['gas_C']:.1f} C   Solid {self.metrics['solid_C']:.1f} C")
+        if w.fire:
+            oxygen = w.thermal.O.numpy()
+            if not np.isfinite(oxygen).all() or oxygen.min() < 0:
+                raise FloatingPointError("Invalid oxygen inventory")
+            m = self.metrics
+            status += [f"{m['Q_W']/1000:.3f} kW   {m['coke_kg_h']:.3f} kg/h",
+                       f"O2 consumed {1000*m['O2_burn_kg']:.3f} g   energy err {m['energy_pct']:.3g}%"]
         self.metrics.update(w.port_metrics())
         for name in getattr(w, "ports", {}):
             status.append(f"{name} {self.metrics[name+'.m3_h']:.2f} m3/h   {self.metrics[name+'.tip_ms']:.2f} m/s")
@@ -291,6 +299,8 @@ class Live:
         region = next(r for r in area.regions if r.type == "WINDOW")
         with bpy.context.temp_override(window=win, area=area, region=region):
             for e in self.wind.build.boxes:
+                if e.part.shape == "porous":
+                    continue
                 obj = bpy.data.objects[e.name]
                 for other in bpy.context.view_layer.objects:
                     other.select_set(False)

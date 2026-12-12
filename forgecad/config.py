@@ -21,7 +21,6 @@ MARGIN_MM = {"up": 650, "down": 1600, "side": 450, "top": 550}  # clear air arou
 SPONGE_MM = 300              # sponge thickness on inlet, sides, top and outlet
 SPONGE_MAX = 0.3             # sponge relaxation at the outer edge
 SPIN_FT = 5                  # flow-through times (domain length / U) before averaging
-AVG_FT = 10                  # flow-through times averaged
 DEAD = 0.2                   # fraction of reference speed
 AIR_PAD_MM = 80              # slice window around the brick box
 CMAP_DARK_G = 0.12           # still-air green, times speed/DEAD
@@ -50,3 +49,6 @@ ENTHALPY_BINS = 4096
 CALM_MARGIN_MM = dict(up=200, down=200, side=200, top=450)
 CALM_SPONGE_MM = 100
 MIN_BORE_CELLS = 4           # two cells across each transverse axis
+ERGUN_A, ERGUN_B = 150.0, 1.75
+BED_NU = (2.0, 1.1, 0.6)
+O2_DIFFUSIVITY = 2.e-5

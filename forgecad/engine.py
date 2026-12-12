@@ -34,7 +34,7 @@ def feq(q: int, rho: float, u: wp.vec3, cx: wp.array(dtype=int), cy: wp.array(dt
 def k_voxel(n: wp.vec3i, lo: wp.vec3, dx: float, ne: int, kind: wp.array(dtype=int), cen: wp.array(dtype=wp.vec3), r0: wp.array(dtype=wp.vec3),
             r1: wp.array(dtype=wp.vec3), r2: wp.array(dtype=wp.vec3), half: wp.array(dtype=wp.vec3), axis: wp.array(dtype=int), ro: wp.array(dtype=float),
             ri: wp.array(dtype=float), mat: wp.array(dtype=int), nl: int, lumps: wp.array(dtype=wp.vec3), lr: float, ic: wp.vec3, i0: wp.vec3, i1: wp.vec3,
-            i2: wp.vec3, ih: wp.vec3, mk: wp.array(dtype=float), mrc: wp.array(dtype=float), typ: wp.array(dtype=int), k: wp.array(dtype=float),
+            i2: wp.vec3, ih: wp.vec3, bmat: int, bown: int, mk: wp.array(dtype=float), mrc: wp.array(dtype=float), typ: wp.array(dtype=int), k: wp.array(dtype=float),
             rc: wp.array(dtype=float), owner: wp.array(dtype=int), count: wp.array(dtype=float), f: wp.array(dtype=float), uu: wp.array(dtype=wp.vec3),
             cx: wp.array(dtype=int), cy: wp.array(dtype=int), cz: wp.array(dtype=int), w: wp.array(dtype=float)):
     i = wp.tid()
@@ -68,12 +68,13 @@ def k_voxel(n: wp.vec3i, lo: wp.vec3, dx: float, ne: int, kind: wp.array(dtype=i
                 t = SOLID
                 m = mat[e]
                 o = e
+    d = p - ic
+    nozzle = wp.abs(wp.dot(d, i0)) <= ih[0] and wp.abs(wp.dot(d, i1)) <= ih[1] and wp.abs(wp.dot(d, i2)) <= ih[2]
     if bore == 1:
         t = AIR
         m = 0
         o = -1
-        d = p - ic
-        if wp.abs(wp.dot(d, i0)) <= ih[0] and wp.abs(wp.dot(d, i1)) <= ih[1] and wp.abs(wp.dot(d, i2)) <= ih[2]:
+        if nozzle:
             t = INLET
     if t == AIR:
         for j in range(nl):
@@ -96,8 +97,8 @@ def k_voxel(n: wp.vec3i, lo: wp.vec3, dx: float, ne: int, kind: wp.array(dtype=i
 
 
 @wp.kernel
-def k_lbm(n: wp.vec3i, f0: wp.array(dtype=float), f1: wp.array(dtype=float), typ: wp.array(dtype=int), uu: wp.array(dtype=wp.vec3), uin: wp.vec3,
-          tau0: float, smag: float, umax: float, drag_lin: float, drag_quad: float, cx: wp.array(dtype=int), cy: wp.array(dtype=int), cz: wp.array(dtype=int),
+def k_lbm(n: wp.vec3i, f0: wp.array(dtype=float), f1: wp.array(dtype=float), typ: wp.array(dtype=int), uu: wp.array(dtype=wp.vec3),
+          tau0: float, smag: float, umax: float, drag_lin: float, drag_quad: float, fan: float, fdir: wp.vec3, fsum: wp.array(dtype=float), cx: wp.array(dtype=int), cy: wp.array(dtype=int), cz: wp.array(dtype=int),
           w: wp.array(dtype=float), opp: wp.array(dtype=int)):
     i = wp.tid()
     t = typ[i]
@@ -119,7 +120,7 @@ def k_lbm(n: wp.vec3i, f0: wp.array(dtype=float), f1: wp.array(dtype=float), typ
         if sz < 0:
             v = f0[opp[q] * nn + i]
         elif sx < 0 or sy < 0 or sx >= n[0] or sy >= n[1] or sz >= n[2]:
-            v = feq(q, 1.0, up, cx, cy, cz, w)
+            v = feq(q, 1.0, wp.vec3(0.0, 0.0, 0.0), cx, cy, cz, w)
         else:
             j = sx + n[0] * (sy + n[1] * sz)
             if typ[j] == SOLID:
@@ -134,7 +135,11 @@ def k_lbm(n: wp.vec3i, f0: wp.array(dtype=float), f1: wp.array(dtype=float), typ
     if sp > umax:
         u = u * (umax / sp)
     if t == INLET:
-        u = uin
+        wp.atomic_add(fsum, 0, wp.dot(u, fdir))
+        u = u + fan * fdir
+        sp = wp.length(u)
+        if sp > umax:
+            u = u * (umax / sp)
     if t == POROUS:
         u = u / (1.0 + drag_lin + drag_quad * wp.length(u))
     pxx = float(0.0)
@@ -158,10 +163,7 @@ def k_lbm(n: wp.vec3i, f0: wp.array(dtype=float), f1: wp.array(dtype=float), typ
     tau = 0.5 * (tau0 + wp.sqrt(tau0 * tau0 + smag * pi / rho))
     for q in range(19):
         e = feq(q, rho, u, cx, cy, cz, w)
-        if t == INLET:
-            f1[q * nn + i] = feq(q, 1.0, u, cx, cy, cz, w)
-        else:
-            f1[q * nn + i] = fl[q] - (fl[q] - e) / tau
+        f1[q * nn + i] = fl[q] - (fl[q] - e) / tau
     uu[i] = u
 
 
@@ -222,11 +224,8 @@ def k_heat(n: wp.vec3i, typ: wp.array(dtype=int), uu: wp.array(dtype=wp.vec3), t
         elif zz >= 0:
             jf = True
             un = wp.dot(uu[i], dv) * ul
-        if on_adv == 1 and fluid and jf:
-            if un > 0.0:
-                s -= rca * un * ti / dx
-            else:
-                s -= rca * un * tj / dx
+        if on_adv == 1 and fluid and jf and un < 0.0:
+            s -= rca * un * (tj - ti) / dx
     if on_fire == 1 and typ[i] == POROUS and sums[1] > 0.0:
         s += sums[0] * jkg * wp.length(uu[i]) / sums[1] / (dx * dx * dx)
     t1[i] = wp.min(ti + dt * s / rc[i], tmax)
@@ -320,6 +319,8 @@ class Engine:
         self.t0, self.t1 = d(float, self.tamb), d(float, self.tamb)
         self.mk, self.mrc = wp.array(mk, dtype=float), wp.array(mrc, dtype=float)
         self.sums = wp.zeros(2, dtype=float)
+        self.fsum = wp.zeros(1, dtype=float)
+        self.fan = 0.01 * config.ON_AIR  # fan push per step (lattice velocity), tuned each frame so the bore carries the blower flow
         self.cap = tracers
         self.pos = wp.zeros(tracers, dtype=wp.vec3)
         self.age = wp.full(tracers, -1.0, dtype=float)
@@ -351,8 +352,12 @@ class Engine:
             ax = "xyz".index(e.props.get("axis", "z"))
             ro = e.part.extra.get("outer_diameter_mm", 0.0) / 2000
             ri = ro - e.part.extra.get("wall_mm", 0.0) / 1000
+            ro = max(ro, ri + 1.5 * self.dx) if kind == 1 else ro  # wall at least 1.5 cells, else air leaks between cell centres (also diagonally)
             mat = 1 if kind == 2 else self.mat_index[self._key(e)]
-            rows.append((kind, [v / 1000 for v in e.centre], *r, [e.dx / 2000, e.dy / 2000, e.dz / 2000], ax, ro, ri, mat))
+            half = [e.dx / 2000, e.dy / 2000, e.dz / 2000]
+            if kind == 1:
+                half = [half[i] if i == ax else ro for i in range(3)]
+            rows.append((kind, [v / 1000 for v in e.centre], *r, half, ax, ro, ri, mat))
         col = lambda i, dt: wp.array([row[i] for row in rows], dtype=dt)
         bl = self.blower
         face = bl.props["blower"]["outlet_face"]
@@ -364,13 +369,13 @@ class Engine:
         c = [bl.centre[i] / 1000 + out[i] * (h[a] + config.INLET_CELLS * self.dx / 2) for i in range(3)]
         ih = list(h)
         ih[a] = config.INLET_CELLS * self.dx / 2
-        self.uin = wp.vec3(*[v * config.LBM_U_LATTICE * config.ON_AIR for v in out])
+        self.fdir = wp.vec3(*out)
         self.nl = len(lumps)
         lp = wp.array([[v / 1000 for v in p] for p in lumps] or [[0.0, 0.0, 0.0]], dtype=wp.vec3)
         self.count = wp.zeros(len(self.entries) + max(self.nl, 1), dtype=float)
         wp.launch(k_voxel, self.cells, [wp.vec3i(*self.n), wp.vec3(*self.lo), self.dx, len(rows), col(0, int), col(1, wp.vec3), col(2, wp.vec3),
                   col(3, wp.vec3), col(4, wp.vec3), col(5, wp.vec3), col(6, int), col(7, float), col(8, float), col(9, int), self.nl, lp, self.lump_r,
-                  wp.vec3(*c), wp.vec3(*r[0]), wp.vec3(*r[1]), wp.vec3(*r[2]), wp.vec3(*ih), self.mk, self.mrc, self.typ, self.k, self.rc, self.owner,
+                  wp.vec3(*c), wp.vec3(*r[0]), wp.vec3(*r[1]), wp.vec3(*r[2]), wp.vec3(*ih), self.mat_index[self._key(bl)], self.entries.index(bl), self.mk, self.mrc, self.typ, self.k, self.rc, self.owner,
                   self.count, self.f0, self.uu, self.cx, self.cy, self.cz, self.w])
         typ = self.typ.numpy()
         self.counts = {"air": int((typ == AIR).sum()), "coke": int((typ == POROUS).sum()), "solid": int((typ == SOLID).sum()), "inlet": int((typ == INLET).sum())}
@@ -381,11 +386,12 @@ class Engine:
         """Air, heat, fire and markers to sim_s + dt, all on the GPU, then sync."""
         steps = max(1, round(dt / self.dt))
         n = wp.vec3i(*self.n)
+        self.fsum.zero_()
         jkg = config.FIRE_J_PER_KG_AIR
         for _ in range(steps):
             if config.ON_AIR or config.ON_DRAG:
-                wp.launch(k_lbm, self.cells, [n, self.f0, self.f1, self.typ, self.uu, self.uin, self.tau0, config.LBM_SMAGORINSKY, config.LBM_U_MAX, self.drag_lin, self.drag_quad,
-                          self.cx, self.cy, self.cz, self.w, self.opp])
+                wp.launch(k_lbm, self.cells, [n, self.f0, self.f1, self.typ, self.uu, self.tau0, config.LBM_SMAGORINSKY, config.LBM_U_MAX, self.drag_lin, self.drag_quad,
+                          self.fan, self.fdir, self.fsum, self.cx, self.cy, self.cz, self.w, self.opp])
                 self.f0, self.f1 = self.f1, self.f0
             self.sums.zero_()
             if config.ON_FIRE:
@@ -395,6 +401,11 @@ class Engine:
                           self.tamb, self.tin, jkg, config.FIRE_TMAX_C + 273.15, int(config.ON_FIRE), int(config.ON_AIR)])
                 self.t0, self.t1 = self.t1, self.t0
         self._markers(steps * self.dt)
+        mean = float(self.fsum.numpy()[0]) / max(1, self.counts["inlet"] * steps)
+        self.fan = self.fan * min(max(config.LBM_U_LATTICE / mean, 0.5), 2.0) if mean > 0 else self.fan * 2.0
+        self.fan = min(self.fan, config.FAN_MAX) * config.ON_AIR
+        self.fsum.zero_()
+        self.inlet_speed = mean * self.ul
         wp.synchronize_device(self.device)
         self.steps += steps
         self.sim_s += steps * self.dt
@@ -429,4 +440,4 @@ class Engine:
         return {"entries": {e.name: round(mean[i], 1) for i, e in enumerate(self.entries) if mean[i] is not None},
                 "lumps": [round(mean[ne + j], 1) if mean[ne + j] is not None else 20.0 for j in range(self.nl)],
                 "markers": [(*(pos[i] * 1000), mt[k]) for k, i in enumerate(live)], "t_max_c": round(float(tot[-1]) - 273.15, 1),
-                "sim_s": self.sim_s, "steps": self.steps, "q_w": self.q_w, "mdot_kg_h": self.mdot * 3600, "cells": self.counts}
+                "sim_s": self.sim_s, "steps": self.steps, "q_w": self.q_w, "pipe_kg_h": self.inlet_speed * self.rho_air * self.counts["inlet"] / config.INLET_CELLS * self.dx * self.dx * 3600, "mdot_kg_h": self.mdot * 3600, "cells": self.counts}

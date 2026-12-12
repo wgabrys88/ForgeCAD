@@ -172,7 +172,7 @@ class Live:
         c = res["cells"]
         frame = bpy.context.scene.frame_current
         self.set_label(f"sim t = {res['sim_s']:.3f} s | frame {frame} = {frame / config.LIVE_FPS:.3f} s Bullet | wall {self.wall:.2f} s per frame "
-                       f"({self.wall * config.LIVE_FPS:.0f}x slower than real time) | air into coke {res['mdot_kg_h']:.2f} kg/h | fire {res['q_w'] / 1000:.2f} kW | "
+                       f"({self.wall * config.LIVE_FPS:.0f}x slower than real time) | pipe air {abs(res['pipe_kg_h']):.1f} kg/h | air into coke {res['mdot_kg_h']:.2f} kg/h | fire {res['q_w'] / 1000:.2f} kW | "
                        f"max T {res['t_max_c']:.0f} C | markers {len(pts)} | cells air {c['air']} coke {c['coke']} solid {c['solid']} inlet {c['inlet']} | "
                        f"GPU {self.engine.device.name}, {res['steps']} LBM steps")
         if frame % 12 == 0:

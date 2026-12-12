@@ -1,5 +1,21 @@
-out/
-__pycache__/
-.pytest_cache/
-*.blend
-*.blend1
+*
+# core files only: every directory holding tracked files is re-included; runtime output (out/, snapshots, .blend, zips, caches) stays ignored
+!.gitignore
+!README.md
+!pyproject.toml
+!examples/
+!examples/*.json
+!examples/*.png
+!fixtures/
+!fixtures/*.json
+!fixtures/*.png
+!fixtures/*.py
+!forgecad/
+!forgecad/**/
+!forgecad/**/*.py
+!parts/
+!parts/*.json
+!scripts/
+!scripts/*.py
+!tests/
+!tests/*.py

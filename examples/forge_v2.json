@@ -1,6 +1,6 @@
 {
  "title": "forge_v2: forge base with coke bed, front tuyere and blower",
- "note": "forge_base_v1 plus a coke bed, a DN25 steel tuyere tilted 5 deg down through the open front end (x = 578), 458.61 mm long with its tip centre just outside the open front end at x 579.5, z 113.2, so no part of the angled tip reaches past x 578 into the furnace, ending above the front floor brick, and a 10 m3/h blower 460 mm (two brick lengths) in front of it, raised so the tube runs down from its outlet. The far end (x = 0) is closed by three standing bricks facing the blower, with on-edge bricks E4 and E5 centred on top; the side walls get a second on-edge course (D) over C, the front bricks A3 and A3' stay single.",
+ "note": "forge_base_v1 plus a coke bed, a DN25 steel tuyere tilted 10 deg down through the open front end (x = 578), 458.61 mm long with its tip centre just outside the open front end at x 580.9, z 113.2, so no part of the angled tip reaches past x 578 into the furnace, ending above the front floor brick, and a 10 m3/h blower in front of it, raised to the tube outer end so the tube runs down from its outlet. The far end (x = 0) is closed by three standing bricks facing the blower, with on-edge bricks E4 and E5 centred on top; the side walls get a second on-edge course (D) over C, the front bricks A3 and A3' stay single.",
  "part": "../parts/firebrick.json",
  "ambient": {
   "temperature_c": 20,
@@ -306,9 +306,9 @@
   },
   {
    "name": "tuyere",
-   "x": 578.6,
+   "x": 577.45,
    "y": 162.15,
-   "z": 116.34,
+   "z": 136.17,
    "dx": 458.61,
    "dy": 33.7,
    "dz": 33.7,
@@ -319,17 +319,17 @@
     "anchored": true
    },
    "rotation": [
-    0.9990482,
+    0.9961947,
     0,
-    -0.0436194,
+    -0.0871557,
     0
    ]
   },
   {
    "name": "blower",
-   "x": 1038,
+   "x": 1035.7,
    "y": 79,
-   "z": 103,
+   "z": 142.84,
    "dx": 100,
    "dy": 200,
    "dz": 100,
@@ -367,12 +367,12 @@
    "edge": "#111111"
   },
   "T": {
-   "label": "T steel tuyere DN25, 5 deg down through the open front",
+   "label": "T steel tuyere DN25, 10 deg down through the open front",
    "color": "#b0b8c0",
    "edge": "#30363d"
   },
   "B": {
-   "label": "B blower 10 m3/h, 460 mm in front of the open end",
+   "label": "B blower 10 m3/h, in front of the open end, outlet on the tuyere outer end",
    "color": "#e0d060",
    "edge": "#6b5e00"
   },

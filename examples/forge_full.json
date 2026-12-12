@@ -1,0 +1,30 @@
+{
+  "title": "Forge with a side blast",
+  "include": "forge_v2.json",
+  "note": "The outlet points through the centre line of the E2 course at y 179 mm, 56 mm above the floor. The tip extends 40 mm beyond the start of the fuel at x 20 mm.",
+  "boxes": [
+    {
+      "name": "fan",
+      "part": "../parts/blower.json",
+      "x": -240, "y": 119, "z": 60,
+      "dx": 80, "dy": 120, "dz": 120,
+      "color": "#2467a1",
+      "outlet_mm": [-160, 179, 120],
+      "flow_m3_h": 10
+    },
+    {
+      "name": "tuyere",
+      "part": "../parts/tube.json",
+      "blower": "fan",
+      "tip_mm": [60, 179, 120],
+      "color": "#7a8a99"
+    }
+  ],
+  "holes": [
+    {"host": "E2", "pipe": "tuyere", "diameter_mm": 36}
+  ],
+  "regions": [
+    {"name": "inlet", "x": -160, "y": 159, "z": 100, "dx": 20, "dy": 40, "dz": 40},
+    {"name": "tip", "x": 60, "y": 159, "z": 100, "dx": 20, "dy": 40, "dz": 40}
+  ]
+}

@@ -113,7 +113,7 @@ def _mesh(name, verts, faces):
 
 class Live:
     def __init__(self):
-        self.wind = Engine(BUILD, CELL, TRACERS, "--wind" in ARGS, "--heat" in ARGS)
+        self.wind = Engine(BUILD, CELL, TRACERS, "--wind" in ARGS, "--heat" in ARGS, "--blower" in ARGS)
         clear_objects()
         build_scene(self.wind.build)
         bpy.context.view_layer.objects.active = bpy.data.objects[self.wind.build.boxes[0].name]
@@ -227,6 +227,8 @@ class Live:
         frame = bpy.context.scene.frame_current
         started = time.perf_counter()
         u, solid, _ = w._field()
+        if frame == 1:
+            bpy.context.view_layer.objects.active = None
         self.regions = w.measure(u, solid)
         still = next(iter(self.regions.values()))["still"] if self.regions else None
         rho = w.live_rho.numpy()[~solid.ravel()]
@@ -247,6 +249,9 @@ class Live:
         if w.thermal:
             self.metrics.update(gas_C=w.temperature[~solid].max(), solid_C=w.temperature[solid].max())
             status.append(f"Gas {self.metrics['gas_C']:.1f} C   Solid {self.metrics['solid_C']:.1f} C")
+        self.metrics.update(w.port_metrics())
+        for name in getattr(w, "ports", {}):
+            status.append(f"{name} {self.metrics[name+'.m3_h']:.2f} m3/h   {self.metrics[name+'.tip_ms']:.2f} m/s")
         self.set_label(" | ".join(status))
         line = (f"STATUS frame={frame} steps={w.steps} sim_t={sim_t:.10f} gap={blender_t - sim_t:.10e} "
                 f"still={still} solid={w.solid_cells} cells={w.cells} rho_min={low:.7f} nan={nan} "
@@ -293,7 +298,9 @@ class Live:
                 bpy.context.view_layer.objects.active = obj
                 bpy.ops.rigidbody.object_add(type="ACTIVE" if e.dynamic else "PASSIVE")
                 rb = obj.rigid_body
-                rb.collision_shape = "BOX"
+                rb.collision_shape = "MESH" if e.holes or e.part.shape == "tube" else "BOX"
+                if rb.collision_shape == "MESH":
+                    rb.mesh_source = "FINAL"
                 for key, value in config.BODY_SETTINGS.items():
                     setattr(rb, key, value)
                 if e.dynamic:

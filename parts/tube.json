@@ -1,0 +1,9 @@
+{
+  "name": "DN25 medium tube",
+  "shape": "tube",
+  "material": "steel",
+  "outer_mm": 33.7,
+  "inner_mm": 27.3,
+  "segments": 48,
+  "comment": "EN 10255 medium DN25, 33.7 mm OD and 3.2 mm wall. https://habasdemir.com/en/products/tubes-and-hollow-sections/industrial-steel-tube"
+}

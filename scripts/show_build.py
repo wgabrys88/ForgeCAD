@@ -1,58 +1,68 @@
-"""Blender 5.3 scene from a build: one mesh object per entry, coloured by group. No bpy writes to JSON."""
+"""Blender meshes from the same shapes and hole axes used by the grid."""
 
-from __future__ import annotations
+import math
 
 import bpy
+
 from forgecad import config
 
-# Local corner order matches fixtures/techdraw3d.py, before the centre offset.
-SIGNS = (
-    (-1.0, -1.0, -1.0),
-    (1.0, -1.0, -1.0),
-    (1.0, 1.0, -1.0),
-    (-1.0, 1.0, -1.0),
-    (-1.0, -1.0, 1.0),
-    (1.0, -1.0, 1.0),
-    (1.0, 1.0, 1.0),
-    (-1.0, 1.0, 1.0),
-)
 
-FACES = (
-    (0, 1, 2, 3),
-    (4, 5, 6, 7),
-    (0, 1, 5, 4),
-    (2, 3, 7, 6),
-    (1, 2, 6, 5),
-    (0, 3, 7, 4),
-)
-
-
-def clear_objects() -> None:
+def clear_objects():
     for obj in list(bpy.data.objects):
         bpy.data.objects.remove(obj, do_unlink=True)
 
 
-def build_scene(build) -> None:
+def _mesh(entry, rings):
+    """Revolve diameter and axial-position pairs, capping single-wall cylinders."""
+    n = entry.part.raw["segments"] if entry.part.shape == "tube" else 4
+    z = entry.dz / 2000
+    if rings:
+        xy = [(math.cos(math.tau * i / n), math.sin(math.tau * i / n)) for i in range(n)]
+        verts = [(x*d/2000, y*d/2000, k*z) for d, k in rings for x, y in xy]
+    else:
+        verts = [(x*entry.dx/2000, y*entry.dy/2000, k*z) for k in (-1, 1)
+                 for x, y in ((-1, -1), (1, -1), (1, 1), (-1, 1))]
+    faces = []
+    capped = len(verts) == 2*n
+    for a in range(0, n if capped else len(verts), n):
+        b = (a + n) % len(verts)
+        for i in range(n):
+            j = (i + 1) % n
+            faces.append((a+i, a+j, b+j, b+i))
+    if capped:
+        faces.extend([list(reversed(range(n))), list(range(n, 2*n))])
+    mesh = bpy.data.meshes.new(entry.name)
+    mesh.from_pydata(verts, [], faces)
+    mesh.update()
+    obj = bpy.data.objects.new(entry.name, mesh)
+    bpy.context.scene.collection.objects.link(obj)
+    return obj
+
+
+def build_scene(build):
     scene = bpy.context.scene
     scene.unit_settings.system = "METRIC"
     scene.unit_settings.length_unit = "MILLIMETERS"
-    cache = {}
     for entry in build.boxes:
-        mesh = bpy.data.meshes.new(entry.name)
-        h = (entry.dx / 2000.0, entry.dy / 2000.0, entry.dz / 2000.0)
-        mesh.from_pydata([(sx * h[0], sy * h[1], sz * h[2]) for sx, sy, sz in SIGNS], [], [list(face) for face in FACES])
-        mesh.update()
-        obj = bpy.data.objects.new(entry.name, mesh)
-        obj.location = tuple(c / 1000.0 for c in entry.centre)
+        rings = ()
+        if entry.part.shape == "tube":
+            d, b = entry.dx, entry.part.raw["inner_mm"]
+            rings = ((d, -1), (d, 1), (b, 1), (b, -1))
+        obj = _mesh(entry, rings)
+        obj.location = tuple(c / 1000 for c in entry.centre)
         obj.rotation_mode = "QUATERNION"
         obj.rotation_quaternion = entry.rotation
-        key = entry.group or entry.name
-        if key not in cache:
-            group = build.groups.get(entry.group)
-            hexc = (entry.color or (group.color if group else config.DEFAULT_COLOR)).lstrip("#")
-            rgb = tuple(int(hexc[i : i + 2], 16) / 255.0 for i in (0, 2, 4))
-            cache[key] = bpy.data.materials.new(key)
-            cache[key].diffuse_color = (*rgb, 1.0)
-        obj.data.materials.append(cache[key])
-        obj.color = cache[key].diffuse_color
-        scene.collection.objects.link(obj)
+        group = build.groups.get(entry.group)
+        color = (entry.color or (group.color if group else config.DEFAULT_COLOR)).lstrip("#")
+        obj.color = (*(int(color[i:i+2], 16) / 255 for i in (0, 2, 4)), 1.0)
+        attr = obj.data.color_attributes.new("surface", type="FLOAT_COLOR", domain="POINT")
+        obj.data.color_attributes.active_color = attr
+        attr.data.foreach_set("color", list(obj.color) * len(attr.data))
+    for entry in build.boxes:
+        for pipe, diameter in entry.holes:
+            cutter = _mesh(pipe, ((diameter, -1), (diameter, 1)))
+            cutter.parent = bpy.data.objects[pipe.name]
+            cutter.hide_render = True
+            cutter.hide_set(True)
+            mod = bpy.data.objects[entry.name].modifiers.new("Opening", "BOOLEAN")
+            mod.operation, mod.solver, mod.object = "DIFFERENCE", "EXACT", cutter

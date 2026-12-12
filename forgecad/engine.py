@@ -52,7 +52,8 @@ def k_voxel(n: wp.vec3i, lo: wp.vec3, dx: float, ne: int, cen: wp.array(dtype=wp
 def k_step(n: wp.vec3i, f: wp.array(dtype=float), g: wp.array(dtype=float), solid: wp.array(dtype=int), sfull: wp.array(dtype=float),
            spres: wp.array(dtype=float), tau0: float, cs: float, uin: wp.vec3, outlet: int, avg: int, acc: wp.array(dtype=wp.vec4), uu: wp.array(dtype=wp.vec3),
            cx: wp.array(dtype=int), cy: wp.array(dtype=int), cz: wp.array(dtype=int), w: wp.array(dtype=float), opp: wp.array(dtype=int),
-           uwall: wp.array(dtype=wp.vec3), live_rho: wp.array(dtype=float), T: wp.array(dtype=float), gas: wp.vec4, gravity: float):
+           uwall: wp.array(dtype=wp.vec3), live_rho: wp.array(dtype=float), T: wp.array(dtype=float), gas: wp.vec4, gravity: float,
+           inlet: wp.array(dtype=float), to_density: float, meter: wp.array(dtype=int), flux: wp.array(dtype=wp.vec3)):
     i = wp.tid()
     if solid[i] == 1:
         return
@@ -128,12 +129,14 @@ def k_step(n: wp.vec3i, f: wp.array(dtype=float), g: wp.array(dtype=float), soli
         if T:
             v2 += rho * feq_in(q, target, cx, cy, cz, w) - fe[q]
         v2 += sf * (feq_in(q, uin, cx, cy, cz, w) - v2) + sp * (fe[q] / rho - fe[q])
-        g[q * nn + i] = v2
+        g[q * nn + i] = v2 + w[q] * inlet[i] * to_density
     u += 0.5 * du
     if avg == 1:
         acc[i] = acc[i] + wp.vec4(rho, rho * u[0], rho * u[1], rho * u[2])
     uu[i] = u
     live_rho[i] = rho
+    if meter and meter[i] >= 0:
+        flux[meter[i]] += u
 
 
 @wp.kernel
@@ -228,7 +231,8 @@ def _omega(q0, q1, dt):
 
 
 class Engine:
-    def __init__(self, build_path, cell_mm=config.WIND_CELL_MM, tracers=config.LIVE_TRACERS, wind=False, heat=False):
+    def __init__(self, build_path, cell_mm=config.WIND_CELL_MM, tracers=config.LIVE_TRACERS, wind=False, heat=False, blower=False):
+        self.blower = blower
         self.wind = wind
         self.thermal = None
         wp.init()
@@ -237,8 +241,9 @@ class Engine:
         self.build = load_build(build_path)
         b = [e for e in self.build.boxes if not e.dynamic]
         pad = config.GRID_PAD_MM
-        blo = np.array([[e.x, e.y, e.z] for e in b]).min(0)
-        bhi = np.array([[e.x + e.dx, e.y + e.dy, e.z + e.dz] for e in b]).max(0)
+        centres = np.array([e.centre for e in b])
+        radii = [np.abs([rotate(e.rotation, row) for row in np.eye(3)]).T @ [e.dx/2, e.dy/2, e.dz/2] for e in b]
+        blo, bhi = (centres - radii).min(0), (centres + radii).max(0)
         self.blo, self.bhi = blo, bhi
         m, s, dx = config.MARGIN_MM, config.SPONGE_MM, cell_mm
         if not wind:
@@ -284,6 +289,9 @@ class Engine:
         self.f = None
         self.poses = None
         self.vox_key = None
+        self.inlet = wp.zeros(self.cells, dtype=float)
+        self.meter = self.flux = None
+        self.tubes = [e for e in self.build.boxes if e.part.shape == "tube"]
         self.set_geometry({})
         cu = np.asarray(C) @ self.uin
         feq = (np.array(W) * (1 + 3 * cu + 4.5 * cu**2 - 1.5 * self.uin.dot(self.uin))).astype(np.float32)
@@ -320,9 +328,11 @@ class Engine:
         axes = [[rotate(e.rotation, (float(k == 0), float(k == 1), float(k == 2))) for k in range(3)] for e in b]
         v3 = lambda rows: wp.array(rows, dtype=wp.vec3)
         wp.launch(k_voxel, self.cells, [wp.vec3i(*self.n), wp.vec3(*(self.lo_mm / 1000)), self.dx, len(b), v3([[c / 1000 for c in e.centre] for e in b]),
-                  v3([a[0] for a in axes]), v3([a[1] for a in axes]), v3([a[2] for a in axes]), v3([[e.dx / 2000, e.dy / 2000, e.dz / 2000] for e in b]),
+                  v3([a[0] for a in axes]), v3([a[1] for a in axes]), v3([a[2] for a in axes]), v3([[e.dx / 2000, e.dy / 2000, e.dz / 2000] if e.part.shape != "tube" else [0]*3 for e in b]),
                   self.solid, v3(self.vlin), v3(self.omg), self.ul, self.uwall, self.ids, self.owner, self.mat])
         new = self.solid.numpy()
+        if self.tubes:
+            self._channels(new)
         self.solid_cells = int(new.sum())
         if self.f is None:
             self.solid_prev = new.copy()
@@ -330,6 +340,79 @@ class Engine:
             self._refill(new)
             if self.thermal:
                 self.thermal.remap()
+
+    def _channels(self, solid):
+        """Seal each discrete bore with a one-link sleeve. Fractional inlet weights conserve volume."""
+        owner = self.owner.numpy()
+        inlet = np.zeros(self.cells, np.float32)
+        self.ports = {}
+        by_name = {e.name: e for e in self.build.boxes}
+        dx = self.dx_mm
+        for pipe in self.tubes:
+            fan = by_name[pipe.raw["blower"]]
+            axis = np.array(rotate(pipe.rotation, (0, 0, 1)))
+            start = np.array(pipe.centre) - axis * pipe.dz / 2
+            end = start + axis * pipe.dz
+            area = math.pi * (pipe.part.raw["inner_mm"] / 2)**2
+            # Work only in a local bounding box, even on a large wind grid.
+            pad = pipe.dx / 2 + 2 * dx
+            lower = np.floor((np.minimum(start, end) - pad - self.lo_mm) / dx).astype(int).clip(0, self.n)
+            upper = np.ceil((np.maximum(start, end) + pad - self.lo_mm) / dx).astype(int).clip(0, self.n)
+            grid = np.indices(upper - lower).reshape(3, -1).T + lower
+            offset = self.lo_mm + (grid + 0.5) * dx - start
+            along = offset @ axis
+            radius = np.linalg.norm(offset - np.outer(along, axis), axis=1)
+            inside = (along >= 0) & (along < pipe.dz)
+            ids = np.ravel_multi_index(grid.T[::-1], self.n[::-1])
+            for h, obj in enumerate(self.build.boxes, 1):
+                for tube, diameter in obj.holes:
+                    if tube is pipe:
+                        owner[ids[inside & (radius < diameter / 2) & (owner[ids] == h)]] = 0
+
+            # Collect a connected cross-section in every dominant-axis layer.
+            a = abs(axis).argmax()
+            layers = np.unique(grid[inside & (radius <= dx), a])[::int(np.sign(axis[a]))]
+            count = max(config.MIN_BORE_CELLS, math.ceil(area * abs(axis[a]) / dx**2))
+            rings = []
+            for layer in layers:
+                cells = np.flatnonzero(inside & (grid[:, a] == layer))
+                rings.append(cells[np.argsort(radius[cells])[:count]])
+            bore = np.concatenate(rings)
+            neighbours = grid[bore, None, :] + np.asarray(C)
+            sleeve = np.unique(np.ravel_multi_index(neighbours.reshape(-1, 3).T[::-1], self.n[::-1]))
+            wall = inside & ((radius < pipe.dx / 2) | np.isin(ids, sleeve))
+            owner[ids[wall]] = self.build.boxes.index(pipe) + 1
+            owner[ids[bore]] = 0
+            flow = fan.raw["flow_m3_h"] / 3600 if self.blower else 0.0
+            inlet[ids[rings[0]]] = flow / len(rings[0])
+            self.ports[pipe.name] = (ids[rings[-1]], axis, area, flow)
+        tips = np.concatenate([port[0] for port in self.ports.values()])
+        lookup = np.full(self.cells, -1, np.int32)
+        lookup[tips] = np.arange(len(tips))
+        self.meter = wp.array(lookup, dtype=int)
+        self.flux = wp.zeros(len(tips), dtype=wp.vec3)
+        self.inlet.assign(inlet)
+        self.owner.assign(owner)
+        self.mat.assign(self.ids.numpy()[owner])
+        solid[:] = owner != 0
+        self.solid.assign(solid)
+
+    def port_metrics(self):
+        metrics = {}
+        if self.tubes:
+            u = self.uu.numpy() * self.ul
+            frame = self.flux.numpy() * (self.ul / self.frame_steps)
+            offset = 0
+            for name, (idx, axis, area, flow) in self.ports.items():
+                a = abs(axis).argmax()
+                meshed = len(idx) * self.dx_mm**2
+                instant = np.sign(axis[a]) * u[idx, a].sum() * self.dx**2
+                volume = np.sign(axis[a]) * frame[offset:offset+len(idx), a].sum() * self.dx**2
+                offset += len(idx)
+                metrics.update({f"{name}.{k}": v for k, v in dict(area_mm2=area, grid_mm2=meshed,
+                                inlet_ms=flow * 1e6 / area, grid_ms=volume * 1e6 / meshed,
+                                tip_ms=volume * 1e6 / area, m3_h=volume * 3600, instant_m3_h=instant * 3600).items()})
+        return metrics
 
     def _walls(self, old, poses):
         v = np.zeros((len(poses), 3), np.float32)
@@ -354,10 +437,14 @@ class Engine:
         if float(np.max(np.abs(self.vlin))) <= config.WALL_EPS and float(np.max(np.abs(self.omg))) <= config.WALL_EPS:
             self.uwall.zero_()
         n = wp.vec3i(*self.n)
+        if self.tubes:
+            self.frame_steps = steps
+            self.flux.zero_()
         for _ in range(steps):
             wp.launch(k_step, self.cells, [n, self.f, self.g, self.solid, self.sfull, self.spres, self.tau0, config.CS, wp.vec3(*self.uin), self.outlet,
                       int(self.steps >= self.spin), self.acc, self.uu, self.cx, self.cy, self.cz, self.w, self.opp, self.uwall, self.live_rho,
-                      self.thermal.T if self.thermal else None, self.gas, config.GRAVITY_MS2 * self.dt / self.ul])
+                      self.thermal.T if self.thermal else None, self.gas, config.GRAVITY_MS2 * self.dt / self.ul,
+                      self.inlet, self.dt / self.dx**3, self.meter, self.flux])
             if self.thermal:
                 self.thermal.step()
             self.f, self.g = self.g, self.f

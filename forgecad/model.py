@@ -1,11 +1,14 @@
 """Build geometry in mm, named materials in SI. Includes are read-only input layers."""
 
 import json
+import math
 from dataclasses import dataclass
 from pathlib import Path
 
+import numpy as np
+
 from forgecad import config
-from forgecad.quat import IDENTITY, as_unit
+from forgecad.quat import IDENTITY, as_unit, rotate
 
 
 @dataclass
@@ -44,6 +47,7 @@ class Entry:
     color: str | None = None
     dynamic: bool = False
     initial_C: float | None = None
+    holes: tuple = ()
 
     @property
     def centre(self):
@@ -58,6 +62,38 @@ class GroupStyle:
 
 def _read(path):
     return json.loads(path.read_text(encoding="utf-8"))
+
+
+def _tube(raw, part, outlet):
+    tip = raw["tip_mm"]
+    x, y, z = (b - a for a, b in zip(outlet, tip))
+    yaw, tilt = math.atan2(y, x) / 2, math.atan2(math.hypot(x, y), z) / 2
+    c, s, u, v = math.cos(yaw), math.sin(yaw), math.cos(tilt), math.sin(tilt)
+    d = part.raw["outer_mm"]
+    size = d, d, math.hypot(x, y, z)
+    corner = [(a + b - h) / 2 for a, b, h in zip(outlet, tip, size)]
+    return Entry(raw["name"], *corner, *size, raw, part, raw.get("group", ""), (c*u, -s*v, c*v, s*u),
+                 raw.get("color"), initial_C=raw.get("initial_C"))
+
+
+def _crosses(pipe, box):
+    """Closest point of the centre segment to a box, in the box frame."""
+    axes = np.array([rotate(box.rotation, axis) for axis in np.eye(3)])
+    p = axes @ (np.array(pipe.centre) - box.centre)
+    v = axes @ rotate(pipe.rotation, (0, 0, 1))
+    h = np.array([box.dx, box.dy, box.dz]) / 2
+    r = pipe.dz / 2
+    if abs(p @ v) >= h @ abs(v) + r:
+        return False
+    # Distance squared is quadratic between crossings of box face planes.
+    cuts = sorted([-r, r] + [t for a, b, d in zip(p, v, h) if b for t in ((d-a)/b, (-d-a)/b) if -r < t < r])
+    for lo, hi in zip(cuts, cuts[1:]):
+        mid = p + v * ((lo + hi) / 2)
+        w = v * (abs(mid) > h)
+        t = np.clip((np.clip(mid, -h, h) - p) @ w / (w @ w), lo, hi) if w.any() else lo
+        if np.linalg.norm(np.maximum(abs(p + v*t) - h, 0)) < pipe.dx / 2:
+            return True
+    return False
 
 
 def _entry(raw, part):
@@ -111,7 +147,23 @@ class Build:
             if source not in parts:
                 p = _read(source)
                 parts[source] = Part(source, p["name"], p["shape"], self.materials[p["material"]], p)
-            self.boxes.append(_entry(raw, parts[source]))
+            part = parts[source]
+            if part.shape == "tube":
+                self.boxes.append(_tube(raw, part, entries[raw["blower"]][0]["outlet_mm"]))
+            else:
+                self.boxes.append(_entry(raw, part))
+        by_name = {e.name: e for e in self.boxes}
+        for _, layer in layers:
+            for h in layer.get("holes", []):
+                host, pipe = by_name[h["host"]], by_name[h["pipe"]]
+                if h["diameter_mm"] < pipe.dx:
+                    raise ValueError(f"{host.name} opening is smaller than {pipe.name}")
+                host.holes += ((pipe, h["diameter_mm"]),)
+        for pipe in (e for e in self.boxes if e.part.shape == "tube"):
+            for wall in self.boxes:
+                if wall.part.shape == "box" and not wall.dynamic and wall.name != pipe.raw["blower"]:
+                    if all(p is not pipe for p, _ in wall.holes) and _crosses(pipe, wall):
+                        raise ValueError(f"{pipe.name} needs an opening in {wall.name}")
 
 
 def load_build(path):

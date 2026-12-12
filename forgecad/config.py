@@ -49,3 +49,4 @@ AMBIENT_C = 20.0
 ENTHALPY_BINS = 4096
 CALM_MARGIN_MM = dict(up=200, down=200, side=200, top=450)
 CALM_SPONGE_MM = 100
+MIN_BORE_CELLS = 4           # two cells across each transverse axis

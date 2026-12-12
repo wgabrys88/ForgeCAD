@@ -39,6 +39,7 @@ class Entry:
     part: Part
     rotation: tuple[float, float, float, float] = IDENTITY
     color: str | None = None
+    dynamic: bool = False
 
     @property
     def centre(self) -> tuple[float, float, float]:
@@ -99,7 +100,10 @@ def load_build(path: Path | str, default_part: Path | str | None = None) -> Buil
     if not path.is_file():
         raise FileNotFoundError(f"build file not found: {path}")
     data = json.loads(path.read_text(encoding="utf-8"))
-    if not isinstance(data, dict) or "boxes" not in data:
+    if not isinstance(data, dict):
+        raise ValueError(f"{path} is not a build object")
+    base = load_build(_resolve_against(path.parent, data["include"]), default_part) if "include" in data else None
+    if "boxes" not in data and base is None:
         raise ValueError(f"{path} has no boxes array")
     build_dir = path.parent
     top_part = data.get("part")
@@ -114,24 +118,24 @@ def load_build(path: Path | str, default_part: Path | str | None = None) -> Buil
             return _cached_part(Path(default_part), cache)
         raise ValueError(f"{path} entry has no part and no default part was given")
 
-    boxes = []
-    seen = set()
-    for raw in data["boxes"]:
+    boxes = list(base.boxes) if base else []
+    seen = {e.name for e in boxes}
+    for raw in data.get("boxes", []):
         entry = _load_entry(raw, resolve)
         if entry.name in seen:
             raise ValueError(f"duplicate name {entry.name}")
         seen.add(entry.name)
         boxes.append(entry)
-    groups = {}
+    groups = dict(base.groups) if base else {}
     for key, raw in data.get("groups", {}).items():
         raw = raw or {}
         groups[key] = GroupStyle(label=raw.get("label"), color=raw.get("color", "#e9b48a"))
     return Build(
         boxes=boxes,
         groups=groups,
-        title=str(data.get("title", "")),
-        note=str(data.get("note", "")),
-        part=top_part if isinstance(top_part, str) else None,
+        title=str(data["title"]) if "title" in data else (base.title if base else ""),
+        note=str(data["note"]) if "note" in data else (base.note if base else ""),
+        part=top_part if isinstance(top_part, str) else (base.part if base else None),
     )
 
 
@@ -163,6 +167,7 @@ def _load_entry(raw: dict, resolve) -> Entry:
         part=part,
         rotation=rotation,
         color=raw.get("color"),
+        dynamic=bool(raw.get("dynamic", False)),
     )
 
 

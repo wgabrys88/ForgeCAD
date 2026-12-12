@@ -30,6 +30,7 @@ START = "--start" in ARGS
 CELL = float(ARGS[ARGS.index("--cell") + 1]) if "--cell" in ARGS else config.WIND_CELL_MM
 VIEW = [float(v) for v in ARGS[ARGS.index("--view") + 1 : ARGS.index("--view") + 9]] if "--view" in ARGS else config.LIVE_VIEW
 TRACERS = int(ARGS[ARGS.index("--tracers") + 1]) if "--tracers" in ARGS else config.LIVE_TRACERS
+GRAVITY = config.GRAVITY or "--gravity" in ARGS
 STATE = {"stop": False, "save": False, "status": "idle"}
 
 
@@ -122,6 +123,9 @@ class Live:
         scene.frame_start, scene.frame_end = 1, 1_000_000
         scene.render.fps = config.LIVE_FPS
         scene.frame_set(1)
+        self.z0 = next((e.centre[2] for e in self.wind.build.boxes if e.dynamic), None)
+        if GRAVITY:
+            self._bodies()
         self.carry = 0.0
         self.tracers = []
         if TRACERS:
@@ -240,7 +244,61 @@ class Live:
         map_line = f"MAP ms={ms:.3f} wall={self.wall:.4f}"
         print(map_line, flush=True)
         self.log.write(line + "\n" + map_line + "\n")
+        if GRAVITY and self.z0 is not None:
+            z_mm = bpy.data.objects["coke"].matrix_world.translation.z * 1000.0
+            fv = w.f.numpy()
+            rho = fv.reshape(19, -1).sum(0)
+            fluid = w.solid.numpy() == 0
+            nsub = (frame - 1) * 10
+            dtb = 1.0 / 240.0
+            euler = self.z0 - 9810.0 * dtb * dtb * nsub * (nsub + 1) / 2.0
+            half = self.z0 - 0.5 * 9810.0 * ((frame - 1) / config.LIVE_FPS) ** 2
+            coke = (f"COKE frame={frame} z_mm={z_mm:.4f} rho_min={float(np.nanmin(rho[fluid])):.6f} "
+                    f"nan={int((~np.isfinite(fv)).sum())} solid={w.solid_cells} euler_mm={euler:.4f} half_mm={half:.4f}")
+            print(coke, flush=True)
+            self.log.write(coke + "\n")
         self.log.flush()
+
+    def _bodies(self):
+        scene = bpy.context.scene
+        win = bpy.context.window_manager.windows[0]
+        area = next(a for a in win.screen.areas if a.type == "VIEW_3D")
+        region = next(r for r in area.regions if r.type == "WINDOW")
+        with bpy.context.temp_override(window=win, area=area, region=region):
+            for e in self.wind.build.boxes:
+                obj = bpy.data.objects[e.name]
+                for other in bpy.context.view_layer.objects:
+                    other.select_set(False)
+                obj.select_set(True)
+                bpy.context.view_layer.objects.active = obj
+                bpy.ops.rigidbody.object_add(type="ACTIVE" if e.dynamic else "PASSIVE")
+                rb = obj.rigid_body
+                rb.collision_shape = "BOX"
+                rb.restitution = 0.0
+                rb.use_margin = False
+                if e.dynamic:
+                    rb.mass = e.part.material.density * e.dx * e.dy * e.dz
+                    rb.linear_damping = 0.0
+                    rb.angular_damping = 0.0
+                    rb.use_deactivation = False
+                    rb.use_start_deactivated = False
+            bpy.ops.mesh.primitive_cube_add(size=1.0, location=(0.29, 0.18, -0.05))
+            ground = bpy.context.active_object
+            ground.name = "ground"
+            ground.dimensions = (2.0, 2.0, 0.1)
+            bpy.context.view_layer.update()
+            mat = bpy.data.materials.new("ground")
+            mat.diffuse_color = (0.22, 0.22, 0.22, 1.0)
+            ground.data.materials.append(mat)
+            ground.color = mat.diffuse_color
+            bpy.ops.rigidbody.object_add(type="PASSIVE")
+            ground.rigid_body.collision_shape = "BOX"
+            ground.rigid_body.restitution = 0.0
+            ground.rigid_body.use_margin = False
+            pc = scene.rigidbody_world.point_cache
+            pc.frame_start = scene.frame_start
+            pc.frame_end = scene.frame_end
+            print(f"CACHE {pc.frame_start} {pc.frame_end}", flush=True)
 
     def _paint(self):
         t0 = time.perf_counter()

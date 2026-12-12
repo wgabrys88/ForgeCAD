@@ -25,3 +25,4 @@ LIVE_TRACER_WINDOW_MM = 250  # release window around the bricks (y and up to the
 LIVE_TRACER_AGE_S = 1.2      # sim seconds a marker lives
 # Live viewport start camera: target x y z (m), rotation quaternion w x y z, distance (m). Override with --view x y z qw qx qy qz dist.
 LIVE_VIEW = (0.3727, 0.2423, 0.2063, 0.51746, 0.32072, 0.41793, 0.67432, 0.9163)
+GRAVITY = False              # --gravity: Blender rigid bodies, dynamic JSON entries fall

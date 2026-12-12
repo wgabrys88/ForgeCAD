@@ -5,6 +5,7 @@ bricks. Mean wind is averaged after SPIN_FT flow-through times; dead() gives the
 
 from __future__ import annotations
 
+import math
 from pathlib import Path
 
 import numpy as np
@@ -28,16 +29,20 @@ def feq_in(q: int, uin: float, cx: wp.array(dtype=int), w: wp.array(dtype=float)
 
 @wp.kernel
 def k_voxel(n: wp.vec3i, lo: wp.vec3, dx: float, ne: int, cen: wp.array(dtype=wp.vec3), r0: wp.array(dtype=wp.vec3), r1: wp.array(dtype=wp.vec3),
-            r2: wp.array(dtype=wp.vec3), half: wp.array(dtype=wp.vec3), solid: wp.array(dtype=int)):
+            r2: wp.array(dtype=wp.vec3), half: wp.array(dtype=wp.vec3), solid: wp.array(dtype=int), vlin: wp.array(dtype=wp.vec3),
+            omg: wp.array(dtype=wp.vec3), ul: float, uwall: wp.array(dtype=wp.vec3)):
     i = wp.tid()
     p = lo + wp.vec3((float(i % n[0]) + 0.5) * dx, (float((i // n[0]) % n[1]) + 0.5) * dx, (float(i // (n[0] * n[1])) + 0.5) * dx)
     s = int(0)
+    uw = wp.vec3(0.0, 0.0, 0.0)
     for e in range(ne):
         d = p - cen[e]
         h = half[e]
         if wp.abs(wp.dot(d, r0[e])) < h[0] and wp.abs(wp.dot(d, r1[e])) < h[1] and wp.abs(wp.dot(d, r2[e])) < h[2]:
             s = 1
+            uw = (vlin[e] + wp.cross(omg[e], d)) / ul
     solid[i] = s
+    uwall[i] = uw
 
 
 @wp.kernel
@@ -115,6 +120,127 @@ def k_step(n: wp.vec3i, f: wp.array(dtype=float), g: wp.array(dtype=float), soli
 
 
 @wp.kernel
+def k_move(n: wp.vec3i, f: wp.array(dtype=float), g: wp.array(dtype=float), solid: wp.array(dtype=int), sfull: wp.array(dtype=float),
+           spres: wp.array(dtype=float), tau0: float, cs: float, uin: float, avg: int, acc: wp.array(dtype=wp.vec4), uu: wp.array(dtype=wp.vec3),
+           cx: wp.array(dtype=int), cy: wp.array(dtype=int), cz: wp.array(dtype=int), w: wp.array(dtype=float), opp: wp.array(dtype=int),
+           uwall: wp.array(dtype=wp.vec3)):
+    """k_step plus the Ladd term on a moving solid neighbour. Static runs keep launching k_step."""
+    i = wp.tid()
+    if solid[i] == 1:
+        return
+    nn = n[0] * n[1] * n[2]
+    x = i % n[0]
+    y = (i // n[0]) % n[1]
+    z = i // (n[0] * n[1])
+    fl = wp.vector(dtype=float, length=19)
+    fe = wp.vector(dtype=float, length=19)
+    rho = float(0.0)
+    mom = wp.vec3(0.0, 0.0, 0.0)
+    for q in range(19):
+        a = x - cx[q]
+        b = y - cy[q]
+        c = z - cz[q]
+        v = float(0.0)
+        if c < 0:
+            v = f[opp[q] * nn + i]
+        elif a < 0:
+            v = f[q * nn + i + 1]
+        elif a >= n[0] or b < 0 or b >= n[1] or c >= n[2]:
+            v = feq_in(q, uin, cx, w)
+        else:
+            j = a + n[0] * (b + n[1] * c)
+            if solid[j] == 1:
+                uw = uwall[j]
+                v = f[opp[q] * nn + i] + 6.0 * w[q] * (float(cx[q]) * uw[0] + float(cy[q]) * uw[1] + float(cz[q]) * uw[2])
+            else:
+                v = f[q * nn + j]
+        fl[q] = v
+        rho += v
+        mom += wp.vec3(float(cx[q]), float(cy[q]), float(cz[q])) * v
+    u = mom / rho
+    usq = wp.dot(u, u)
+    pxx = float(0.0)
+    pyy = float(0.0)
+    pzz = float(0.0)
+    pxy = float(0.0)
+    pxz = float(0.0)
+    pyz = float(0.0)
+    for q in range(19):
+        ea = float(cx[q])
+        eb = float(cy[q])
+        ec = float(cz[q])
+        cu = ea * u[0] + eb * u[1] + ec * u[2]
+        fe[q] = w[q] * rho * (1.0 + 3.0 * cu + 4.5 * cu * cu - 1.5 * usq)
+        d = fl[q] - fe[q]
+        pxx += ea * ea * d
+        pyy += eb * eb * d
+        pzz += ec * ec * d
+        pxy += ea * eb * d
+        pxz += ea * ec * d
+        pyz += eb * ec * d
+    pn = wp.sqrt(pxx * pxx + pyy * pyy + pzz * pzz + 2.0 * (pxy * pxy + pxz * pxz + pyz * pyz))
+    tau = 0.5 * (tau0 + wp.sqrt(tau0 * tau0 + 18.0 * wp.sqrt(2.0) * cs * cs * pn / rho))
+    om = 1.0 - 1.0 / tau
+    sf = sfull[i]
+    sp = spres[i]
+    for q in range(19):
+        ea = float(cx[q])
+        eb = float(cy[q])
+        ec = float(cz[q])
+        f1 = 4.5 * w[q] * ((ea * ea - 1.0 / 3.0) * pxx + (eb * eb - 1.0 / 3.0) * pyy + (ec * ec - 1.0 / 3.0) * pzz + 2.0 * (ea * eb * pxy + ea * ec * pxz + eb * ec * pyz))
+        v2 = fe[q] + om * f1
+        v2 += sf * (feq_in(q, uin, cx, w) - v2) + sp * (fe[q] / rho - fe[q])
+        g[q * nn + i] = v2
+    if avg == 1:
+        acc[i] = acc[i] + wp.vec4(rho, rho * u[0], rho * u[1], rho * u[2])
+    uu[i] = u
+
+
+@wp.kernel
+def k_refill(n: wp.vec3i, freed: wp.array(dtype=int), prev: wp.array(dtype=int), uu: wp.array(dtype=wp.vec3), f: wp.array(dtype=float),
+             g: wp.array(dtype=float), cx: wp.array(dtype=int), cy: wp.array(dtype=int), cz: wp.array(dtype=int), wgt: wp.array(dtype=float)):
+    """Equilibrium at rho = 1 and the mean velocity of neighbours that were already fluid."""
+    t = wp.tid()
+    i = freed[t]
+    nx = n[0]
+    ny = n[1]
+    x = i % nx
+    y = (i // nx) % ny
+    z = i // (nx * ny)
+    acc = wp.vec3(0.0, 0.0, 0.0)
+    m = int(0)
+    if x > 0 and prev[i - 1] == 0:
+        acc = acc + uu[i - 1]
+        m = m + 1
+    if x + 1 < nx and prev[i + 1] == 0:
+        acc = acc + uu[i + 1]
+        m = m + 1
+    if y > 0 and prev[i - nx] == 0:
+        acc = acc + uu[i - nx]
+        m = m + 1
+    if y + 1 < ny and prev[i + nx] == 0:
+        acc = acc + uu[i + nx]
+        m = m + 1
+    stride = nx * ny
+    if z > 0 and prev[i - stride] == 0:
+        acc = acc + uu[i - stride]
+        m = m + 1
+    if z + 1 < n[2] and prev[i + stride] == 0:
+        acc = acc + uu[i + stride]
+        m = m + 1
+    u = wp.vec3(0.0, 0.0, 0.0)
+    if m > 0:
+        u = acc / float(m)
+    usq = wp.dot(u, u)
+    nn = nx * ny * n[2]
+    for q in range(19):
+        cu = float(cx[q]) * u[0] + float(cy[q]) * u[1] + float(cz[q]) * u[2]
+        fe = wgt[q] * (1.0 + 3.0 * cu + 4.5 * cu * cu - 1.5 * usq)
+        f[q * nn + i] = fe
+        g[q * nn + i] = fe
+
+
+@wp.kernel
 def k_markers(n: wp.vec3i, lo: wp.vec3, dx: float, ul: float, solid: wp.array(dtype=int), uu: wp.array(dtype=wp.vec3), pos: wp.array(dtype=wp.vec3),
               age: wp.array(dtype=float), dt: float, steps: int, amax: float):
     i = wp.tid()
@@ -135,6 +261,29 @@ def k_markers(n: wp.vec3i, lo: wp.vec3, dx: float, ul: float, solid: wp.array(dt
     age[i] = age[i] + dt * float(steps)
     if age[i] > amax:
         age[i] = -1.0
+
+
+def _pose_key(poses):
+    """Millimetre positions to 0.1 mm and quaternion components to 1e-4, so a resting body does not revoxelise."""
+    return tuple(tuple(round(float(v), 1) for v in p[:3]) + tuple(round(float(v), 4) for v in p[3:]) for p in poses)
+
+
+def _omega(q0, q1, dt):
+    """Angular velocity (rad/s) from two quaternions w x y z over dt seconds."""
+    w0, x0, y0, z0 = q0
+    w1, x1, y1, z1 = q1
+    cw, cx, cy, cz = w0, -x0, -y0, -z0
+    dw = w1 * cw - x1 * cx - y1 * cy - z1 * cz
+    dx = w1 * cx + x1 * cw + y1 * cz - z1 * cy
+    dy = w1 * cy - x1 * cz + y1 * cw + z1 * cx
+    dz = w1 * cz + x1 * cy - y1 * cx + z1 * cw
+    if dw < 0.0:
+        dw, dx, dy, dz = -dw, -dx, -dy, -dz
+    s = math.sqrt(dx * dx + dy * dy + dz * dz)
+    if s < 1e-8:
+        return (0.0, 0.0, 0.0)
+    ang = 2.0 * math.atan2(s, dw) / dt
+    return (dx / s * ang, dy / s * ang, dz / s * ang)
 
 
 class Wind:
@@ -170,8 +319,12 @@ class Wind:
         self.cx, self.cy, self.cz = (wp.array([c[k] for c in C], dtype=int) for k in range(3))
         self.w, self.opp = wp.array(W, dtype=float), wp.array(OPP, dtype=int)
         self.solid = wp.zeros(self.cells, dtype=int)
+        self.uwall = wp.zeros(self.cells, dtype=wp.vec3)
+        self.vlin = np.zeros((len(self.build.boxes), 3), np.float32)
+        self.omg = np.zeros((len(self.build.boxes), 3), np.float32)
         self.acc = wp.zeros(self.cells, dtype=wp.vec4)
         self.uu = wp.zeros(self.cells, dtype=wp.vec3)
+        self.f = None
         self.poses = None
         self.set_geometry({})
         feq = np.array([w * (1 + 3 * c[0] * self.uin + 4.5 * (c[0] * self.uin) ** 2 - 1.5 * self.uin ** 2) for c, w in zip(C, W)], dtype=np.float32)
@@ -190,21 +343,51 @@ class Wind:
                 e.x, e.y, e.z = p[:3]
                 e.rotation = tuple(p[3:])
         poses = [(e.x, e.y, e.z, *e.rotation) for e in self.build.boxes]
-        if poses == self.poses:
+        if self.poses is not None and _pose_key(poses) == _pose_key(self.poses):
+            self.vlin.fill(0.0)
+            self.omg.fill(0.0)
             return
+        self._walls(self.poses, poses)
         self.poses = poses
         b = self.build.boxes
         axes = [[rotate(e.rotation, (float(k == 0), float(k == 1), float(k == 2))) for k in range(3)] for e in b]
         v3 = lambda rows: wp.array(rows, dtype=wp.vec3)
         wp.launch(k_voxel, self.cells, [wp.vec3i(*self.n), wp.vec3(*(self.lo_mm / 1000)), self.dx, len(b), v3([[c / 1000 for c in e.centre] for e in b]),
-                  v3([a[0] for a in axes]), v3([a[1] for a in axes]), v3([a[2] for a in axes]), v3([[e.dx / 2000, e.dy / 2000, e.dz / 2000] for e in b]), self.solid])
-        self.solid_cells = int(self.solid.numpy().sum())
+                  v3([a[0] for a in axes]), v3([a[1] for a in axes]), v3([a[2] for a in axes]), v3([[e.dx / 2000, e.dy / 2000, e.dz / 2000] for e in b]),
+                  self.solid, v3(self.vlin), v3(self.omg), self.ul, self.uwall])
+        new = self.solid.numpy()
+        self.solid_cells = int(new.sum())
+        if self.f is None:
+            self.solid_prev = new.copy()
+        else:
+            self._refill(new)
+
+    def _walls(self, old, poses):
+        v = np.zeros((len(poses), 3), np.float32)
+        w = np.zeros((len(poses), 3), np.float32)
+        if old is not None:
+            dt = 1.0 / config.LIVE_FPS
+            for i, (a, b) in enumerate(zip(old, poses)):
+                v[i] = (np.asarray(b[:3]) - np.asarray(a[:3])) / dt / 1000.0
+                w[i] = _omega(a[3:], b[3:], dt)
+        self.vlin, self.omg = v, w
+
+    def _refill(self, new):
+        prev = self.solid_prev
+        freed = np.flatnonzero((prev == 1) & (new == 0))
+        self.solid_prev = new.copy()
+        if len(freed) == 0:
+            return
+        wp.launch(k_refill, len(freed), [wp.vec3i(*self.n), wp.array(freed, dtype=int), wp.array(prev, dtype=int), self.uu, self.f, self.g,
+                  self.cx, self.cy, self.cz, self.w])
 
     def advance(self, steps: int):
         n = wp.vec3i(*self.n)
+        moving = float(np.max(np.abs(self.vlin))) > 1e-4 or float(np.max(np.abs(self.omg))) > 1e-4
         for _ in range(steps):
-            wp.launch(k_step, self.cells, [n, self.f, self.g, self.solid, self.sfull, self.spres, self.tau0, config.CS, self.uin, int(self.steps >= self.spin),
-                      self.acc, self.uu, self.cx, self.cy, self.cz, self.w, self.opp])
+            args = [n, self.f, self.g, self.solid, self.sfull, self.spres, self.tau0, config.CS, self.uin, int(self.steps >= self.spin),
+                    self.acc, self.uu, self.cx, self.cy, self.cz, self.w, self.opp]
+            wp.launch(k_move if moving else k_step, self.cells, args + ([self.uwall] if moving else []))
             self.f, self.g = self.g, self.f
             self.steps += 1
         self._markers(steps * self.dt)

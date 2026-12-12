@@ -5,4 +5,6 @@ JSON is the only source of truth (examples/forge_v2.json, parts/). Wind over the
 
     blender.exe --window-geometry 553 0 1371 1031 --python scripts/forgecad_live.py -- examples/forge_v2.json --start
 
+One coke lump: the same line with examples/coke_drop.json --start --cell 20 --gravity
+
 Settings: forgecad/config.py.

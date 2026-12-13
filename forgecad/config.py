@@ -22,12 +22,9 @@ SPONGE_MM = 300              # sponge thickness on inlet, sides, top and outlet
 SPONGE_MAX = 0.3             # sponge relaxation at the outer edge
 SPIN_FT = 5                  # flow-through times (domain length / U) before averaging
 DEAD = 0.2                   # fraction of reference speed
-AIR_PAD_MM = 80              # slice window around the brick box
 CMAP_DARK_G = 0.12           # still-air green, times speed/DEAD
 CMAP_LO = (0.15, 0.45, 0.0)  # colour at DEAD
 CMAP_HI = (0.85, 0.55, 0.05) # added up to one free-stream above DEAD
-ARROW_RGBA = (0.05, 0.25, 0.95, 1.0)
-ARROW_OFFSET_M = 0.0005      # arrows sit just off the sheet
 GROUND_MARGIN_MM = 200.0     # ground extends past the static build
 GROUND_THICK_MM = 100.0      # slab thickness, top face at GROUND_Z_MM
 GRID_PAD_MM = 0.0            # extra air around the static boxes, before the margins
@@ -40,17 +37,7 @@ LIVE_TIMER_S = 0.02
 SHOT_DELAY_S = 0.4
 START_DELAY_S = 3.0
 FIELD_CAP = 4000            # cubes in the live 3D field
-MARKER_STEP = 0.35          # maximum displacement per substep, in cells
-MARKER_SOURCE_FRACTION = 0.25
-MARKER_LENGTH_MM = 15.0
-MARKER_RADIUS_MM = 2.4
-MARKER_HEAD = 0.4
-MARKER_SHAFT = 0.25
 MARKER_MIN_MS = 0.025
-MARKER_SLOW = (0.06, 0.85, 1.5, 1.0)
-MARKER_FAST = (1.0, 0.85, 0.02, 1.0)
-ARROW_GRID_MM = 80
-LIVE_TRACER_AGE_S = 1.2      # sim seconds a marker lives
 # Live viewport: target x y z (m), quaternion w x y z, distance (m). Override with --view.
 # pit looks into the fire from the tuyere side; tuyere looks along the blower.
 LIVE_VIEW = (0.256, 0.179, 0.22, 0.87789, 0.43240, 0.09092, 0.18460, 1.72264)
@@ -66,8 +53,9 @@ AMBIENT_C = 20.0
 ENTHALPY_BINS = 4096
 CALM_MARGIN_MM = dict(up=200, down=200, side=200, top=450)
 CALM_SPONGE_MM = 100
-MIN_BORE_CELLS = 4           # two cells across each transverse axis
 ERGUN_A, ERGUN_B = 150.0, 1.75
+# McCaffrey centreline speed, NBSIR 79-1910. Breaks in z/Q^0.4, then k for flame, intermittent, plume. Q in kW, z in m.
+MCCAFFREY = (0.08, 0.20, 6.84, 1.93, 1.12)
 BED_NU = (2.0, 1.1, 0.6)
 TEMP_PALETTE = (
     (20, 0.125, 0.164, 0.23),
@@ -79,8 +67,6 @@ TEMP_PALETTE = (
     (1600, 2.0, 1.3, 0.35),
     (2600, 2.5, 2.4, 1.8),
 )
-ARROW_SHAPE = (0.45, 0.22, 0.2)
-SHEET_FILL = 0.9
 PANEL_SCALE = 0.74
 SHEET_DELTA_C = 5.0
 BED_SURFACE_CUTS = 13

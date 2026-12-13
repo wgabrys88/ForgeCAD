@@ -9,13 +9,17 @@ from forgecad import config
 def properties(eps: wp.array(dtype=float), mat: wp.array(dtype=int), bins: wp.array(dtype=float), table: wp.array2d(dtype=wp.vec2),
                gas: wp.vec4, ambient: float, E: wp.array(dtype=wp.float64), H: wp.array(dtype=wp.float64),
                T: wp.array(dtype=float), K: wp.array(dtype=float), Ts: wp.array(dtype=float), Ks: wp.array(dtype=float),
-               fire: int, oxygen: wp.array(dtype=wp.float64), O: wp.array(dtype=float)):
+               fire: int, oxygen: wp.array(dtype=wp.float64), O: wp.array(dtype=float),
+               gas_bin: float, gas_temps: wp.array(dtype=float), enthalpy: wp.array(dtype=float)):
     i = wp.tid()
     p = eps[i]
     t = float(0.0)
     k = float(0.0)
     if p > 0.0:
-        t = ambient + float(E[i]) / (gas[0] * p)
+        x = float(E[i]) / (gas_bin * p)
+        j = wp.clamp(int(x), 0, gas_temps.shape[0] - 2)
+        t = wp.lerp(gas_temps[j], gas_temps[j + 1], x - float(j))
+        enthalpy[i] = float(E[i]) / p
         r = t / gas[2]
         k = gas[1] * r * wp.sqrt(r) * (gas[2] + gas[3]) / (t + gas[3])
         if fire:
@@ -42,7 +46,7 @@ def face(k: float, l: float):
 
 
 @wp.kernel
-def transport(n: wp.vec3i, dx: float, dt: float, capacity: float, ul: float,
+def transport(n: wp.vec3i, dx: float, dt: float, capacity: float, ambient: float, ul: float,
               u: wp.array(dtype=wp.vec3), mat: wp.array(dtype=int), eps: wp.array(dtype=float),
               T: wp.array(dtype=float), K: wp.array(dtype=float), Ts: wp.array(dtype=float), Ks: wp.array(dtype=float),
               E: wp.array(dtype=wp.float64), H: wp.array(dtype=wp.float64), adv: wp.array(dtype=wp.vec4),
@@ -77,14 +81,14 @@ def transport(n: wp.vec3i, dx: float, dt: float, capacity: float, ul: float,
                 else:
                     q += exchange
 
-    gas_delta = q * dt / dx + capacity * adv[i][0]
+        gas_delta = q * dt / dx + adv[i][0]
     solid_delta = qs * dt / dx
     if p > 0.0 and p < 1.0:
         # Wakao packed-bed heat transfer, particle area per bulk volume = 6(1-epsilon)/diameter.
         diameter = bed[mat[i]][0]
         ratio = T[i] / fluid[2]
         mu = fluid[1] * ratio * wp.sqrt(ratio) * (fluid[2] + fluid[3]) / (T[i] + fluid[3])
-        re = fluid[0] * wp.length(u[i]) * ul * diameter / mu
+        re = fluid[0] * ambient / T[i] * wp.length(u[i]) * ul * diameter / mu
         pr = mu * capacity / (K[i] * fluid[0])
         h = (nu[0] + nu[1] * wp.pow(re, nu[2]) * wp.pow(pr, 1.0 / 3.0)) * K[i] / diameter
         transfer = dt * h * (Ts[i] - T[i]) * 6.0 * (1.0 - p) / diameter
@@ -100,7 +104,7 @@ def transport(n: wp.vec3i, dx: float, dt: float, capacity: float, ul: float,
             rate = params[2] * wp.clamp((Ts[i] - params[0]) / (params[1] - params[0]), 0.0, 1.0)
             available = bed[mat[i]][1] * (1.0 - p) - totals[i][2]
             balance[2] = wp.min(wp.max(available, 0.0), float(left) * (1.0 - wp.exp(-rate * dt)))
-            gas_delta += balance[2] * chem[1]
+            solid_delta += balance[2] * chem[1]
         oxygen[i] = left - wp.float64(balance[2])
         if wp.dot(balance, balance) > 0.0:
             totals[i] = totals[i] + balance
@@ -137,10 +141,19 @@ class Thermal:
         self.t0 = config.AMBIENT_C + 273.15
         self.rho = g["pressure"] / (g["R"] * self.t0)
         self.gas = wp.vec4(self.rho * g["cp"], g["k0"], g["T0_K"], g["S_k"])
+        curve = g.get("cp_curve", [[config.AMBIENT_C, g["cp"]]])
+        temps_c = np.linspace(config.AMBIENT_C, max(curve[-1][0], config.AMBIENT_C + 1), config.ENTHALPY_BINS)
+        cpv = np.interp(temps_c, *zip(*curve)) * self.rho
+        vol = np.r_[0, np.cumsum((cpv[1:] + cpv[:-1]) * np.diff(temps_c) * 0.5)]
+        self.gas_bin = float(vol[-1] / (config.ENTHALPY_BINS - 1))
+        self.gas_kelvin = np.interp(np.linspace(0, vol[-1], config.ENTHALPY_BINS), vol, temps_c) + 273.15
+        self.gas_temps = wp.array(self.gas_kelvin.astype(np.float32), dtype=float)
         bins, table = enthalpy_table(e.build, config.AMBIENT_C)
         self.bins, self.table = wp.array(bins, dtype=float), wp.array(table, dtype=wp.vec2)
         self.owner = e.owner.numpy()
         energy = np.zeros(e.cells)
+        gas_energy = np.zeros(e.cells)
+        porosity = e.porosity.numpy()
         for idx, obj in enumerate(e.build.boxes, 1):
             m = obj.part.material.id
             def initialize(cells, celsius):
@@ -154,8 +167,10 @@ class Thermal:
             for zone in obj.raw.get("zones", []):
                 pos = (np.array(np.unravel_index(cells, e.n[::-1])).T[:, ::-1] + 0.5) * e.dx_mm + e.lo_mm
                 low, span = (np.array([zone[p + a] for a in "xyz"]) for p in ("", "d"))
-                initialize(cells[np.all((pos >= low) & (pos < low + span), axis=1)], zone["initial_C"])
-        self.E = wp.zeros(e.cells, dtype=wp.float64)
+                mask = cells[np.all((pos >= low) & (pos < low + span), axis=1)]
+                initialize(mask, zone["initial_C"])
+                gas_energy[mask] = porosity[mask] * self._gas_joules(zone["initial_C"])
+        self.E = wp.array(gas_energy, dtype=wp.float64)
         self.H = wp.array(energy * (1.0 - e.porosity.numpy()), dtype=wp.float64)
         self.T, self.K, self.Ts, self.Ks, self.outlet = (wp.zeros(e.cells, dtype=float) for _ in range(5))
         self.adv = wp.zeros(e.cells, dtype=wp.vec4)
@@ -179,18 +194,28 @@ class Thermal:
         self.totals = wp.zeros(len(oxygen), dtype=wp.vec4)
         self.initial_O = oxygen.sum(dtype=float) * e.dx**3
         self.initial = self.H.numpy().sum() * e.dx**3
+        self.initial_E = float(gas_energy.sum()) * e.dx**3
         self.remapped = self.remapped_O = self.last_burn = self.last_fuel = self.last_t = 0.0
         self.power = self.use = 0.0
         self.properties()
 
+    def _gas_joules(self, celsius):
+        value = celsius + 273.15
+        temps = self.gas_kelvin
+        j = int(np.clip(np.searchsorted(temps, value) - 1, 0, len(temps) - 2))
+        span = temps[j + 1] - temps[j]
+        frac = 0.0 if span == 0 else (value - temps[j]) / span
+        return self.gas_bin * (j + frac)
+
     def properties(self):
         e = self.e
         wp.launch(properties, e.cells, [e.porosity, e.mat, self.bins, self.table, self.gas, self.t0, self.E,
-                                       self.H, self.T, self.K, self.Ts, self.Ks, int(e.fire), self.oxygen, self.O])
+                                       self.H, self.T, self.K, self.Ts, self.Ks, int(e.fire), self.oxygen, self.O,
+                                       self.gas_bin, self.gas_temps, e.enthalpy])
 
     def step(self):
         e = self.e
-        wp.launch(transport, e.cells, [wp.vec3i(*e.n), e.dx, e.dt, self.gas[0], e.ul,
+        wp.launch(transport, e.cells, [wp.vec3i(*e.n), e.dx, e.dt, self.gas[0], self.t0, e.ul,
                                       e.uu, e.mat, e.porosity, self.T, self.K, self.Ts, self.Ks,
                                       self.E, self.H, self.adv, self.fluid, self.nu, self.bed, self.reaction,
                                       int(e.fire), self.chem, e.inlet, self.oxygen, self.O, self.totals])
@@ -224,7 +249,7 @@ class Thermal:
     def report(self):
         e = self.e
         vol = e.dx**3
-        gas = self.E.numpy().sum() * vol
+        gas = self.E.numpy().sum() * vol - self.initial_E
         solid = self.H.numpy().sum() * vol - self.initial
         out = self.outlet.numpy().sum(dtype=float) * vol
         report = dict(gas_J=gas, solid_J=solid, out_J=out, remap_J=self.remapped, initial_J=self.initial)

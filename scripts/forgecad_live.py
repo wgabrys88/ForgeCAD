@@ -321,6 +321,17 @@ class Live:
                                 max_ms=np.linalg.norm(u, axis=-1).max() * w.ul)
             status.append(f"Gas {self.metrics['gas_C']:.1f} C   Solid {self.metrics['solid_C']:.1f} C")
         if w.fire:
+            power = self.metrics.get("Q_W", 0.0) / 1000.0
+            low, high, flame, intermittent, plume = config.MCCAFFREY
+            for region in w.build.regions:
+                height = (region.z + region.dz / 2) / 1000.0
+                if power <= 0.0 or height <= 0.0 or region.name not in self.regions:
+                    continue
+                place = height / power**0.4
+                speed = flame * height**0.5 if place < low else intermittent * power**0.2 if place < high else plume * (power / height)**(1.0 / 3.0)
+                peak = self.regions[region.name]["vz_max"]
+                self.metrics[f"{region.name}.mccaffrey_ms"] = speed
+                self.metrics[f"{region.name}.plume_ratio"] = peak / speed if speed else 0.0
             oxygen = w.thermal.O.numpy()
             if not np.isfinite(oxygen).all() or oxygen.min() < 0:
                 raise FloatingPointError("Invalid oxygen inventory")

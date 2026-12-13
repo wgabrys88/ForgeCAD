@@ -55,7 +55,8 @@ def k_step(n: wp.vec3i, f: wp.array(dtype=float), g: wp.array(dtype=float), soli
            uwall: wp.array(dtype=wp.vec3), live_rho: wp.array(dtype=float), T: wp.array(dtype=float), gas: wp.vec4, gravity: float,
            resistance: wp.array(dtype=wp.vec2), mat: wp.array(dtype=int), porosity: wp.array(dtype=float),
            inlet: wp.array(dtype=float), to_density: float, meter: wp.array(dtype=int), flux: wp.array(dtype=wp.vec3),
-           oxygen: wp.array(dtype=float), adv: wp.array(dtype=wp.vec4), vent: wp.array(dtype=float), cp: float):
+           oxygen: wp.array(dtype=float), adv: wp.array(dtype=wp.vec4), vent: wp.array(dtype=float), cp: float,
+           jet: wp.array(dtype=wp.vec3), enthalpy: wp.array(dtype=float)):
     i = wp.tid()
     if solid[i] == 1:
         return
@@ -96,7 +97,7 @@ def k_step(n: wp.vec3i, f: wp.array(dtype=float), g: wp.array(dtype=float), soli
                 neighbour = a + n[0] * (b + n[1] * c)
                 if solid[neighbour] == 0:
                     up = wp.where(net > 0.0, neighbour, i)
-                    transfer[0] += net * (T[up] - gas[0])
+                    transfer[0] += net * enthalpy[up]
                     if oxygen:
                         transfer[1] += net * oxygen[up]
         fl[q] = v
@@ -108,9 +109,9 @@ def k_step(n: wp.vec3i, f: wp.array(dtype=float), g: wp.array(dtype=float), soli
         exchange = (sfull[i] + spres[i]) * (1.0 - rho)
         transfer[2] += wp.max(0.0, exchange)
         transfer[3] += wp.max(0.0, -exchange)
-        loss = transfer[3] * (T[i] - gas[0])
+        loss = transfer[3] * enthalpy[i]
         transfer[0] -= loss
-        vent[i] += loss * cp
+        vent[i] += loss
         adv[i] = transfer
     u = mom / rho
     usq = wp.dot(u, u)
@@ -163,7 +164,8 @@ def k_step(n: wp.vec3i, f: wp.array(dtype=float), g: wp.array(dtype=float), soli
         if T or porosity[i] < 1.0:
             v2 = rho * feq_in(q, target, cx, cy, cz, w) + om * f1
         v2 += sf * (feq_in(q, uin, cx, cy, cz, w) - v2) + sp * (fe[q] / rho - fe[q])
-        g[q * nn + i] = v2 + w[q] * inlet[i] * to_density
+        cu_jet = ea * jet[i][0] + eb * jet[i][1] + ec * jet[i][2]
+        g[q * nn + i] = v2 + w[q] * inlet[i] * to_density * (1.0 + 3.0 * cu_jet)
     u += 0.5 * du
     if avg == 1:
         acc[i] = acc[i] + wp.vec4(rho, rho * u[0], rho * u[1], rho * u[2])
@@ -321,6 +323,8 @@ class Engine:
         self.meter = self.flux = None
         self.tubes = [e for e in self.build.boxes if e.part.shape == "tube"]
         self.ports = {}
+        self.jet = wp.zeros(self.cells, dtype=wp.vec3)
+        self.enthalpy = wp.zeros(self.cells, dtype=float)
         self.set_geometry({})
         cu = np.asarray(C) @ self.uin
         feq = (np.array(W) * (1 + 3 * cu + 4.5 * cu**2 - 1.5 * self.uin.dot(self.uin))).astype(np.float32)
@@ -376,6 +380,7 @@ class Engine:
         """Seal each discrete bore with a one-link sleeve. Fractional inlet weights conserve volume."""
         owner = self.owner.numpy()
         inlet = np.zeros(self.cells, np.float32)
+        jet = np.zeros((self.cells, 3), np.float32)
         self.ports = {}
         by_name = {e.name: e for e in self.build.boxes}
         dx = self.dx_mm
@@ -403,11 +408,13 @@ class Engine:
             # Collect a connected cross-section in every dominant-axis layer.
             a = abs(axis).argmax()
             layers = np.unique(grid[inside & (radius <= dx), a])[::int(np.sign(axis[a]))]
-            count = max(config.MIN_BORE_CELLS, math.ceil(area * abs(axis[a]) / dx**2))
+            inner = pipe.part.raw["inner_mm"] / 2
             rings = []
             for layer in layers:
                 cells = np.flatnonzero(inside & (grid[:, a] == layer))
-                rings.append(cells[np.argsort(radius[cells])[:count]])
+                order = np.argsort(radius[cells])
+                chosen = order[radius[cells[order]] <= inner]
+                rings.append(cells[chosen] if len(chosen) else cells[order[:1]])
             bore = np.concatenate(rings)
             neighbours = grid[bore, None, :] + np.asarray(C)
             sleeve = np.unique(np.ravel_multi_index(neighbours.reshape(-1, 3).T[::-1], self.n[::-1]))
@@ -416,6 +423,8 @@ class Engine:
             owner[ids[bore]] = 0
             flow = fan.raw["flow_m3_h"] / 3600 if self.blower else 0.0
             inlet[ids[rings[0]]] = flow / len(rings[0])
+            if area > 0.0:
+                jet[ids[rings[0]]] = axis * ((flow * 1e6 / area) / self.ul)
             self.ports[pipe.name] = (ids[rings[-1]], axis, area, flow)
         tips = np.concatenate([port[0] for port in self.ports.values()])
         lookup = np.full(self.cells, -1, np.int32)
@@ -423,6 +432,7 @@ class Engine:
         self.meter = wp.array(lookup, dtype=int)
         self.flux = wp.zeros(len(tips), dtype=wp.vec3)
         self.inlet.assign(inlet)
+        self.jet.assign(jet)
         self.owner.assign(owner)
         self.mat.assign(self.ids.numpy()[owner])
 
@@ -440,7 +450,8 @@ class Engine:
                 offset += len(idx)
                 metrics.update({f"{name}.{k}": v for k, v in dict(area_mm2=area, grid_mm2=meshed,
                                 inlet_ms=flow * 1e6 / area, grid_ms=volume * 1e6 / meshed,
-                                tip_ms=volume * 1e6 / area, m3_h=volume * 3600, instant_m3_h=instant * 3600).items()})
+                                tip_ms=volume * 1e6 / area, m3_h=volume * 3600, instant_m3_h=instant * 3600,
+                                momentum_ratio=(volume * 1e6 / meshed) ** 2 * meshed / ((flow * 1e6 / area) ** 2 * area) if flow else 0.0).items()})
         return metrics
 
     def _walls(self, old, poses):
@@ -475,7 +486,8 @@ class Engine:
                       self.thermal.T if self.thermal else None, self.gas, (config.GRAVITY_MS2 if self.gravity else 0.0) * self.dt / self.ul,
                       self.resistance, self.mat, self.porosity, self.inlet, self.dt / self.dx**3, self.meter, self.flux,
                       self.thermal.O if self.fire else None, self.thermal.adv if self.thermal else None,
-                      self.thermal.outlet if self.thermal else None, self.thermal.gas[0] if self.thermal else 0.0])
+                      self.thermal.outlet if self.thermal else None, self.thermal.gas[0] if self.thermal else 0.0,
+                      self.jet, self.enthalpy])
             if self.thermal:
                 self.thermal.step()
             self.f, self.g = self.g, self.f
@@ -514,7 +526,8 @@ class Engine:
             v = u[sl][~solid[sl]] * self.ul
             if len(v):
                 result[region.name] = dict(still=float((np.linalg.norm(v, axis=1) < config.DEAD * config.REFERENCE_MS).mean()),
-                                           vz=float(v[:, 2].mean()), pressure_Pa=float(pressure[sl][~solid[sl]].mean()))
+                                           vz=float(v[:, 2].mean()), vz_max=float(v[:, 2].max()),
+                                           pressure_Pa=float(pressure[sl][~solid[sl]].mean()))
                 result[region.name]["speed"] = float(np.linalg.norm(v, axis=1).mean())
                 if self.thermal:
                     t = self.temperature[sl][~solid[sl]]

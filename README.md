@@ -24,9 +24,12 @@ ForgeCAD is a generic, shape-agnostic physics engine for physical builds made of
 | Flow engine | GPU lattice Boltzmann solver for air (D3Q19, regularized collision, Smagorinsky turbulence, sponge boundaries, moving walls, porous drag, sources). |
 | Thermal engine | Gas and solid temperature, conduction, gas-solid exchange, oxygen transport and combustion on the same grid and time step as the flow. |
 | Config | The one place for swappable numbers and defaults. |
-| Blender runner | Command-line options, rigid bodies, field display, the Live sidebar panel, saving and exit codes. |
+| Measured scan | Optional `scan` object on a build: mesh and camera paths, the part whose sizes set the scale, and a stored transform. The mesh is a reference skin. It is not voxelised. |
+| Blender runner | Command-line options, rigid bodies, the 3D field, the Live sidebar panel, saving and exit codes. |
 
-Coupling: flow carries heat and oxygen; temperature changes gas properties, buoyancy and drag; burning depends on solid temperature and oxygen and releases heat; moving solids change the occupied cells and push the air. Every energy and mass balance is reported in the run log.
+Coupling: flow carries heat and oxygen; temperature changes gas properties and drag; burning depends on solid temperature and oxygen and releases heat into the solid, which the gas then receives by exchange. Buoyancy is the gravity switch. Moving solids change the occupied cells and push the air. Every energy and mass balance is reported in the run log.
+
+The viewer draws the scan with its own textures, the JSON parts with materials from the JSON, and the warm or fast gas as cubes. Live shading is EEVEE. A Cycles still, when requested, uses the GPU; on Pascal, CUDA is the faster of CUDA and OptiX, and denoising stays on the CPU. Paths in the scan entry may use `%USERPROFILE%`. A decimated copy is cached under `%LOCALAPPDATA%/ForgeCAD/scan-cache`. `--align` fits the transform again; otherwise a stored scale is applied.
 
 ## GPU route
 
@@ -45,14 +48,16 @@ Close Blender before each launch, run one simulation at a time, and start from t
 | `--wind` | Ambient wind from the configuration. |
 | `--gravity` | Gravity: rigid bodies for `dynamic` entries and every other gravity effect. |
 | `--blower` | Inject the flow specified by each connected source. |
-| `--heat` | Temperatures, conduction, advection and buoyancy. |
-| `--fire` | Combustion in hot reactive porous cells. Requires `--heat`. |
+| `--heat` | Temperatures, conduction and advection. |
+| `--fire` | Combustion in hot reactive porous cells. Heat goes into the solid. Requires `--heat`. |
 | `--cell MM` | Grid spacing; smaller cells are finer and slower. |
-| `--tracers N`, `--arrows` | Moving tracer arrows, optional sparse vector lattice. |
 | `--start` | Start immediately. |
 | `--stop-at N` | Save results and exit at frame N. Any runtime error ends Blender with a non-zero exit code. |
 | `--shot PATH` | Save a screenshot of the window before exit. |
-| `--view x y z qw qx qy qz distance` | Override the initial camera (metres). |
+| `--still PATH` | Also save a Cycles GPU still. |
+| `--gpu CUDA\|OPTIX` | Device for that still. Default `CUDA`. |
+| `--view x y z qw qx qy qz distance` | Override the initial camera (metres, quaternion w x y z). |
+| `--align` | Fit the scan transform again instead of applying the stored one. |
 | `--write-back` | Also save results into the launched build on stop. |
 
 With no physics switch the build starts in still air and only the clock runs. Results of a run go to `out/` (git-ignored): the saved fields, the per-frame log and screenshots. In the sidebar panel, **Save results** stores measured state, and **Save edited poses** writes moved positions back to the build while stopped.

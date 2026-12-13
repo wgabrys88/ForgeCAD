@@ -21,11 +21,10 @@ from show_build import build_scene, clear_objects  # noqa: E402
 
 parser = argparse.ArgumentParser(prog="ForgeCAD")
 parser.add_argument("build", type=Path)
-for option in ("wind", "blower", "heat", "fire", "gravity", "start", "write-back", "arrows"):
+for option in ("wind", "blower", "heat", "fire", "gravity", "start", "write-back"):
     parser.add_argument("--" + option, action="store_true")
 parser.add_argument("--cell", type=float, default=config.WIND_CELL_MM)
 parser.add_argument("--view", type=float, nargs=8, default=config.LIVE_VIEW)
-parser.add_argument("--tracers", type=int, default=config.LIVE_TRACERS)
 parser.add_argument("--stop-at", type=int)
 parser.add_argument("--shot", type=Path)
 parser.add_argument("--align", action="store_true")
@@ -134,108 +133,10 @@ def _cmap(s):
                      np.where(dark, 0.0, lo[2] + hi[2] * tb), np.ones_like(s)), 1).astype(np.float32)
 
 
-def _sheet_index(wind, axis, plane):
-    lo, n, dx = wind.lo_mm, wind.n, wind.dx_mm
-    i_plane = int(np.floor((plane - lo[axis]) / dx))
-    if not 0 <= i_plane < n[axis]:
-        return None
-    box0, box1 = wind.blo - config.AIR_PAD_MM, wind.bhi + config.AIR_PAD_MM
-    a, b = [k for k in (0, 1, 2) if k != axis]
-    ia = np.arange(int(n[a]))
-    ib = np.arange(int(n[b]))
-    ca, cb = lo[a] + (ia + 0.5) * dx, lo[b] + (ib + 0.5) * dx
-    ia, ib = ia[(ca >= box0[a]) & (ca <= box1[a])], ib[(cb >= box0[b]) & (cb <= box1[b])]
-    aa, bb = np.meshgrid(ia, ib, indexing="ij")
-    idx = np.empty((aa.size, 3), np.int32)
-    idx[:, axis], idx[:, a], idx[:, b] = i_plane, aa.ravel(), bb.ravel()
-    return idx
-
-
-def _quad_coords(idx, lo, dx, plane, axis):
-    a, b = [k for k in (0, 1, 2) if k != axis]
-    co = np.zeros((len(idx), 4, 3), dtype=np.float64)
-    co[:, :, axis] = plane / 1000.0
-    a0, a1 = (lo[a] + idx[:, a] * dx) / 1000.0, (lo[a] + (idx[:, a] + 1) * dx) / 1000.0
-    b0, b1 = (lo[b] + idx[:, b] * dx) / 1000.0, (lo[b] + (idx[:, b] + 1) * dx) / 1000.0
-    co[:, 0, a], co[:, 0, b] = a0, b0
-    co[:, 1, a], co[:, 1, b] = a1, b0
-    co[:, 2, a], co[:, 2, b] = a1, b1
-    co[:, 3, a], co[:, 3, b] = a0, b1
-    return [(co[i, j, 0], co[i, j, 1], co[i, j, 2]) for i in range(len(idx)) for j in range(4)]
-
-
-def _arrow_coords(idx, lo, dx, plane, axis, u, solid):
-    a, b = [k for k in (0, 1, 2) if k != axis]
-    c = np.zeros((len(idx), 3), dtype=np.float64)
-    c[:, axis] = plane / 1000.0 + config.ARROW_OFFSET_M
-    c[:, a] = (lo[a] + (idx[:, a] + 0.5) * dx) / 1000.0
-    c[:, b] = (lo[b] + (idx[:, b] + 0.5) * dx) / 1000.0
-    vel = np.stack((u[idx[:, 2], idx[:, 1], idx[:, 0], a], u[idx[:, 2], idx[:, 1], idx[:, 0], b]), 1)
-    nvel = np.linalg.norm(vel, axis=1)
-    length = np.where(solid[idx[:, 2], idx[:, 1], idx[:, 0]], 0.0, config.ARROW_SHAPE[0] * (dx / 1000.0) * np.minimum(nvel / config.U_LB, 1.0))
-    d = np.zeros_like(vel)
-    ok = nvel > 1e-12
-    d[ok] = vel[ok] / nvel[ok, None]
-    p = np.column_stack((-d[:, 1], d[:, 0]))
-    width, back = config.ARROW_SHAPE[1] * length, config.ARROW_SHAPE[2] * length
-    tri = np.repeat(c[:, None, :], 3, axis=1)
-    tri[:, 0, a] += d[:, 0] * length
-    tri[:, 0, b] += d[:, 1] * length
-    tri[:, 1, a] += -d[:, 0] * back + p[:, 0] * width
-    tri[:, 1, b] += -d[:, 1] * back + p[:, 1] * width
-    tri[:, 2, a] += -d[:, 0] * back - p[:, 0] * width
-    tri[:, 2, b] += -d[:, 1] * back - p[:, 1] * width
-    return tri.reshape(-1)
-
-
-def _mesh(name, verts, faces):
-    mesh = bpy.data.meshes.new(name)
-    mesh.from_pydata(verts, [], faces)
-    mesh.update()
-    attr = mesh.color_attributes.new("speed", type="FLOAT_COLOR", domain="CORNER")
-    mesh.color_attributes.active_color = attr
-    obj = bpy.data.objects.new(name, mesh)
-    bpy.context.scene.collection.objects.link(obj)
-    return obj, attr
-
-
-class Glyphs:
-    def __init__(self, particles):
-        self.p = particles
-        # Two perpendicular profiles, each a triangular tip and a short shaft.
-        n = particles.size * 14
-        faces = [(j, j+1, j+2) for j in range(0, n, 7)]
-        faces += [(j, j+1, j+2, j+3) for j in range(3, n, 7)]
-        self.obj, self.attr = _mesh("Air motion", [(0, 0, 0)] * n, faces)
-
-    def update(self):
-        p = self.p
-        x, u, elapsed = p.read()
-        speed = np.linalg.norm(u, axis=1)
-        active = speed >= config.MARKER_MIN_MS
-        d = np.divide(u, speed[:, None], out=np.zeros_like(u), where=active[:, None])
-        r = np.cross(d, np.eye(3, dtype=np.float32)[np.argmin(abs(d), axis=1)])
-        r *= (config.MARKER_RADIUS_MM / 1000) / np.where(active, np.linalg.norm(r, axis=1), 1)[:, None]
-        tail = x - d * (config.MARKER_LENGTH_MM / 1000)
-        neck = x + (tail - x) * config.MARKER_HEAD
-        verts = []
-        for w in (r, np.cross(d, r)):
-            t = w * config.MARKER_SHAFT
-            verts.extend((x, neck+w, neck-w, neck+t, tail+t, tail-t, neck-t))
-        mesh = self.obj.data
-        mesh.vertices.foreach_set("co", np.stack(verts, 1).ravel())
-        s = np.minimum(speed[:, None] / config.REFERENCE_MS, 1)
-        rgb = (1-s) * np.float32(config.MARKER_SLOW) + s * np.float32(config.MARKER_FAST)
-        rgba = np.concatenate((np.repeat(rgb, 6, 0), np.repeat(rgb, 8, 0)))
-        self.attr.data.foreach_set("color", rgba.ravel())
-        mesh.update()
-        return int(active[:p.count].sum()), elapsed
-
-
 class Live:
     def __init__(self):
         self.physics = [k.capitalize() for k in ("wind", "blower", "heat", "fire", "gravity") if getattr(args, k)]
-        self.engine = Engine(args.build.resolve(), args.cell, args.tracers, args.wind, args.heat, args.blower, args.fire, args.arrows, args.gravity)
+        self.engine = Engine(args.build.resolve(), args.cell, args.wind, args.heat, args.blower, args.fire, args.gravity)
         clear_objects()
         build_scene(self.engine.build)
         attach(self.engine.build, args.align)
@@ -248,24 +149,10 @@ class Live:
         if args.gravity:
             self._bodies()
         self.carry = 0.0
-        self.glyphs = Glyphs(self.engine.particles) if self.engine.particles else None
         self.hot = bool(self.engine.thermal)
-        self.sheets = True
-        self.map, self.base = [], {}
-        self.skipped = []
-        centre = self.engine.build.regions[0].centre
-        for name, axis, plane in (("slice_y", 1, centre[1]), ("slice_z", 2, centre[2])):
-            idx = _sheet_index(self.engine, axis, plane)
-            if idx is None:
-                self.skipped.append(name)
-                continue
-            n = len(idx)
-            obj, attr = _mesh(name, _quad_coords(idx, self.engine.lo_mm, self.engine.dx_mm, plane, axis),
-                              [(i * 4, i * 4 + 1, i * 4 + 2, i * 4 + 3) for i in range(n)])
-            aobj, aattr = _mesh("arrow_" + name[-1], [(0.0, 0.0, 0.0)] * (n * 3), [(i * 3, i * 3 + 1, i * 3 + 2) for i in range(n)])
-            aattr.data.foreach_set("color", list(config.ARROW_RGBA) * (n * 3))
-            self.map.append((idx, axis, plane, obj, attr, aobj))
-            self.base[obj.name] = np.array([v.co[:] for v in obj.data.vertices]).reshape(-1, 4, 3)
+        self.field_count = 0
+        self.field_ms = 0.0
+        self._make_field()
         self.simulated = {}
         self.pending, self.wall, self.t0 = False, 0.0, None
         self.peak = 0
@@ -291,10 +178,6 @@ class Live:
         scene.view_settings.look = "None"
         _world(scene)
         _cycles_devices("CUDA")
-        if bpy.data.objects.get("scan"):
-            for *_, sheet, _, arrows in self.map:
-                sheet.hide_set(True)
-                arrows.hide_set(True)
 
     def set_label(self, text):
         STATE["status"] = text
@@ -347,10 +230,63 @@ class Live:
         w.advance(n)
         self.pending = True
 
+    def _make_field(self):
+        cap = config.FIELD_CAP
+        corners = np.array([[x, y, z] for x in (-1.0, 1.0) for y in (-1.0, 1.0) for z in (-1.0, 1.0)], np.float32)
+        quads = ((0, 1, 3, 2), (4, 6, 7, 5), (0, 4, 5, 1), (2, 3, 7, 6), (0, 2, 6, 4), (1, 5, 7, 3))
+        faces = [tuple(i * 8 + v for v in quad) for i in range(cap) for quad in quads]
+        mesh = bpy.data.meshes.new("field")
+        mesh.from_pydata([(0.0, 0.0, 0.0)] * (cap * 8), [], faces)
+        mesh.color_attributes.new("surface", "FLOAT_COLOR", "POINT")
+        obj = bpy.data.objects.new("field", mesh)
+        bpy.context.scene.collection.objects.link(obj)
+        material = bpy.data.materials.new("field")
+        material.use_nodes = True
+        nodes, links = material.node_tree.nodes, material.node_tree.links
+        color = nodes.new("ShaderNodeVertexColor")
+        color.layer_name = "surface"
+        bsdf = nodes["Principled BSDF"]
+        links.new(color.outputs["Color"], bsdf.inputs["Base Color"])
+        links.new(color.outputs["Color"], bsdf.inputs["Emission Color"])
+        links.new(color.outputs["Alpha"], bsdf.inputs["Emission Strength"])
+        obj.data.materials.append(material)
+        self.field = obj
+        self.field_corners = corners
+
+    def _draw_field(self, u, solid):
+        started = time.perf_counter()
+        w = self.engine
+        speed = np.linalg.norm(u, axis=-1)
+        if w.thermal:
+            show = (~solid) & (w.temperature > config.AMBIENT_C + config.SHEET_DELTA_C)
+            score = np.where(show, w.temperature, -1.0)
+        else:
+            show = (~solid) & (speed * w.ul > config.MARKER_MIN_MS)
+            score = np.where(show, speed, -1.0)
+        flat = np.asarray(score).ravel()
+        idx = np.flatnonzero(flat >= 0)
+        if len(idx) > config.FIELD_CAP:
+            idx = idx[np.argpartition(flat[idx], -config.FIELD_CAP)[-config.FIELD_CAP:]]
+        self.field_count = int(len(idx))
+        centres = np.zeros((config.FIELD_CAP, 3), np.float32)
+        colors = np.zeros((config.FIELD_CAP, 4), np.float32)
+        if len(idx):
+            zz, yy, xx = np.unravel_index(idx, solid.shape)
+            centres[:len(idx), 0] = (xx + 0.5) * w.dx_mm + w.lo_mm[0]
+            centres[:len(idx), 1] = (yy + 0.5) * w.dx_mm + w.lo_mm[1]
+            centres[:len(idx), 2] = (zz + 0.5) * w.dx_mm + w.lo_mm[2]
+            centres /= 1000.0
+            values = w.temperature.ravel()[idx] if w.thermal else speed.ravel()[idx] / config.U_LB
+            colors[:len(idx)] = temperature_color(values) if w.thermal else _cmap(values)
+        half = 0.22 * w.dx
+        corners = centres[:, None, :] + self.field_corners[None, :, :] * half
+        mesh = self.field.data
+        mesh.vertices.foreach_set("co", np.ascontiguousarray(corners, np.float32).ravel())
+        mesh.color_attributes["surface"].data.foreach_set("color", np.repeat(colors, 8, axis=0).ravel())
+        mesh.update()
+        self.field_ms = (time.perf_counter() - started) * 1000
+
     def apply(self):
-        glyph_start = time.perf_counter()
-        count, marker_ms = self.glyphs.update() if self.glyphs else (0, 0.0)
-        glyph_ms = (time.perf_counter() - glyph_start) * 1000
         w = self.engine
         frame = bpy.context.scene.frame_current
         started = time.perf_counter()
@@ -370,7 +306,7 @@ class Live:
         sim_t = w.steps * w.dt
         blender_t = frame / config.LIVE_FPS
         status = [", ".join(self.physics) or "Still air", f"Frame {frame}   {sim_t:.4f} s", f"{w.steps} steps   {self.wall:.3f} s/frame",
-                  f"{w.cells:,} cells   {w.dx_mm:g} mm", f"{w.solid_cells:,} solid   {count} particles",
+                  f"{w.cells:,} cells   {w.dx_mm:g} mm", f"{w.solid_cells:,} solid   {self.field_count} field",
                   f"{pool / 2**20:.1f} MiB Warp", w.device.name]
         if w.thermal:
             status.append("Region    Still    Mean / peak C")
@@ -379,7 +315,6 @@ class Live:
             if w.thermal:
                 label += f"  {d['mean_C']:.0f} / {d['max_C']:.0f} C"
             status.append(label)
-        status += [name + " outside grid" for name in self.skipped]
         self.metrics = w.thermal.report() if w.thermal else {}
         if w.thermal:
             self.metrics.update(gas_C=w.temperature[~solid].max(), solid_C=w.matrix_C.ravel()[w.eps < 1].max(),
@@ -405,7 +340,7 @@ class Live:
         self.metrics.update({f"{name}.{key}": val for name, stats in self.regions.items() for key, val in stats.items()})
         line += "".join(f" {k}={v:.9g}" for k, v in self.metrics.items())
         print(line, flush=True)
-        map_line = f"MAP ms={ms:.3f} wall={self.wall:.4f} marker_ms={marker_ms:.6f} glyph_ms={glyph_ms:.5f}"
+        map_line = f"MAP ms={ms:.3f} wall={self.wall:.4f} field_ms={self.field_ms:.3f}"
         print(map_line, flush=True)
         self.log.write(line + "\n" + map_line + "\n")
         if args.gravity and self.dyn:
@@ -478,7 +413,6 @@ class Live:
             print(f"CACHE {pc.frame_start} {pc.frame_end}", flush=True)
 
     def _paint(self, u, solid):
-        sp = np.where(solid, 0.0, np.linalg.norm(u, axis=-1)) / config.U_LB
         w = self.engine
         if w.thermal:
             # Associate each visible surface vertex with its nearest occupied cell.
@@ -500,25 +434,7 @@ class Live:
                 mesh.color_attributes["surface"].data.foreach_set("color", rgb.ravel())
                 mesh.attributes["celsius"].data.foreach_set("value", celsius.astype(np.float32))
                 mesh.update()
-        for idx, axis, plane, obj, attr, aobj in self.map:
-            sub = tuple(idx.T[::-1])
-            colors = temperature_color(w.temperature[sub]) if self.hot else _cmap(sp[sub])
-            cols = np.repeat(colors, 4, axis=0)
-            if w.thermal:
-                # Leave empty and solid tiles open to see the model and arrows.
-                show = ~solid[sub]
-                if self.hot:
-                    show &= w.temperature[sub] > config.AMBIENT_C + config.SHEET_DELTA_C
-                else:
-                    show &= sp[sub] * config.REFERENCE_MS > config.MARKER_MIN_MS
-                vertices = self.base[obj.name]
-                mid = vertices.mean(axis=1, keepdims=True)
-                co = mid + (vertices - mid) * (show[:, None, None] * config.SHEET_FILL)
-                obj.data.vertices.foreach_set("co", co.astype(np.float32).ravel())
-            attr.data.foreach_set("color", cols.reshape(-1).tolist())
-            obj.data.update()
-            aobj.data.vertices.foreach_set("co", _arrow_coords(idx, self.engine.lo_mm, self.engine.dx_mm, plane, axis, u, solid).tolist())
-            aobj.data.update()
+        self._draw_field(u, solid)
 
     def save(self, write):
         w = self.engine
@@ -620,24 +536,6 @@ class FORGECAD_OT_poses(bpy.types.Operator):
         return {"FINISHED"}
 
 
-class FORGECAD_OT_display(bpy.types.Operator):
-    bl_idname = "forgecad.display"
-    bl_label = "Switch display"
-    field: bpy.props.BoolProperty()
-
-    def execute(self, context):
-        if self.field:
-            LIVE.hot = not LIVE.hot
-            if hasattr(LIVE, "last"):
-                LIVE._paint(*LIVE.last)
-        else:
-            LIVE.sheets = not LIVE.sheets
-            for *_, sheet, _, arrows in LIVE.map:
-                sheet.hide_set(not LIVE.sheets)
-                arrows.hide_set(not LIVE.sheets)
-        return {"FINISHED"}
-
-
 class FORGECAD_PT_live(bpy.types.Panel):
     bl_space_type = "VIEW_3D"
     bl_region_type = "UI"
@@ -652,17 +550,13 @@ class FORGECAD_PT_live(bpy.types.Panel):
         row = self.layout.row(align=True)
         row.operator("forgecad.live_save")
         row.operator("forgecad.save_poses")
-        row = self.layout.row(align=True)
-        if LIVE.engine.thermal:
-            row.operator("forgecad.display", text="Show speed" if LIVE.hot else "Show temperature").field = True
-        row.operator("forgecad.display", text="Hide slices" if LIVE.sheets else "Show slices").field = False
         col = self.layout.column(align=True)
         col.scale_y = config.PANEL_SCALE
         for line in STATE["status"].split(" | "):
             col.label(text=line)
 
 
-for cls in (FORGECAD_OT_live, FORGECAD_OT_stop, FORGECAD_OT_save, FORGECAD_OT_poses, FORGECAD_OT_display, FORGECAD_PT_live):
+for cls in (FORGECAD_OT_live, FORGECAD_OT_stop, FORGECAD_OT_save, FORGECAD_OT_poses, FORGECAD_PT_live):
     bpy.utils.register_class(cls)
 
 

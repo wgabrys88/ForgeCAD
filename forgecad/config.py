@@ -39,7 +39,7 @@ LIVE_FPS = 24                # one Blender frame = 1 / LIVE_FPS s of sim time; B
 LIVE_TIMER_S = 0.02
 SHOT_DELAY_S = 0.4
 START_DELAY_S = 3.0
-LIVE_TRACERS = 0             # air marker cap (--tracers N); 0 so the slices stay readable
+FIELD_CAP = 4000            # cubes in the live 3D field
 MARKER_STEP = 0.35          # maximum displacement per substep, in cells
 MARKER_SOURCE_FRACTION = 0.25
 MARKER_LENGTH_MM = 15.0

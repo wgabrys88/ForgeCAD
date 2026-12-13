@@ -9,7 +9,7 @@ import bpy
 import numpy as np
 
 from forgecad import config
-from forgecad.quat import as_unit, rotate
+from forgecad.quat import as_unit, from_to, mul, rotate, turn, yaw
 
 
 def attach(build, align):
@@ -106,17 +106,17 @@ def _fit(build, raw, cameras, part_name):
     rng = np.random.default_rng(config.RNG_SEED)
     sample = raw[rng.choice(len(raw), min(config.SCAN_SAMPLES, len(raw)), replace=False)]
     normal, point = _plane(sample, cameras.mean(0), rng)
-    up = _from_to(normal, np.array([0.0, 0.0, 1.0]))
+    up = from_to(normal, np.array([0.0, 0.0, 1.0]))
     centre = _project(cameras.mean(0), normal, point)
     flat = cameras - centre - np.outer((cameras - centre) @ normal, normal)
     radius = float(np.linalg.norm(flat, axis=1).max()) * config.SCAN_COARSE_RING
     offset = raw - centre
     coarse = raw[np.linalg.norm(offset - np.outer(offset @ normal, normal), axis=1) <= radius]
-    upright = _turn(up, coarse - centre)
+    upright = turn(up, coarse - centre)
     low_z, high_z = np.percentile(upright[:, 2], [2, 98])
     if abs(float(low_z)) > abs(float(high_z)):
-        up = _mul((0.0, 1.0, 0.0, 0.0), up)
-        upright = _turn(up, coarse - centre)
+        up = mul((0.0, 1.0, 0.0, 0.0), up)
+        upright = turn(up, coarse - centre)
     bounds = _bounds(build)
     seed, spread = _scale_guess(upright[:, 2], _part_sizes(build, part_name), bounds[1][2] - bounds[0][2])
     entries = [e for e in build.boxes if not e.dynamic and e.part]
@@ -129,8 +129,8 @@ def _fit(build, raw, cameras, part_name):
         lifted = coarse
     picked = lifted[:: max(1, len(lifted) // config.SCAN_SAMPLES)]
     candidates = []
-    for turn in (yaw0, yaw0 + math.pi / 2, yaw0 + math.pi, yaw0 + 3 * math.pi / 2):
-        candidates.append(_yaw_fit(picked, entries, up, turn, seed, centre, box_centre, bounds, spread))
+    for angle in (yaw0, yaw0 + math.pi / 2, yaw0 + math.pi, yaw0 + 3 * math.pi / 2):
+        candidates.append(_yaw_fit(picked, entries, up, angle, seed, centre, box_centre, bounds, spread))
     best = min(candidates, key=lambda item: item["rms_mm"])
     best["accepted"] = _passes(best)
     for item in candidates:
@@ -163,32 +163,8 @@ def _plane(sample, cameras, rng):
     return normal, centre
 
 
-def _from_to(a, b):
-    a, b = a / np.linalg.norm(a), b / np.linalg.norm(b)
-    axis = np.cross(a, b)
-    w = 1.0 + float(np.dot(a, b))
-    if w < 1e-8:
-        axis = np.array([1.0, 0.0, 0.0]) if abs(a[0]) < 0.9 else np.array([0.0, 1.0, 0.0])
-        axis = np.cross(a, axis)
-        return (0.0, *(axis / np.linalg.norm(axis)))
-    quat = np.array([w, *axis])
-    return tuple(quat / np.linalg.norm(quat))
-
-
 def _project(point, normal, origin):
     return point - normal * np.dot(point - origin, normal)
-
-
-def _turn(quat, points):
-    points = np.asarray(points, dtype=np.float64)
-    single = points.ndim == 1
-    if single:
-        points = points.reshape(1, 3)
-    w, x, y, z = quat
-    axis = np.array([x, y, z])
-    tangent = 2.0 * np.cross(axis, points)
-    out = points + w * tangent + np.cross(axis, tangent)
-    return out[0] if single else out
 
 
 def _part_sizes(build, name):
@@ -235,20 +211,8 @@ def _yaw_hint(xy, bounds):
     return math.atan2(target[1], target[0]) - math.atan2(cloud[1], cloud[0])
 
 
-def _yaw(angle):
-    half = angle / 2
-    return (math.cos(half), 0.0, 0.0, math.sin(half))
-
-
-def _mul(q1, q0):
-    w0, x0, y0, z0 = q0
-    w1, x1, y1, z1 = q1
-    return (w1 * w0 - x1 * x0 - y1 * y0 - z1 * z0, w1 * x0 + x1 * w0 + y1 * z0 - z1 * y0,
-            w1 * y0 - x1 * z0 + y1 * w0 + z1 * x0, w1 * z0 + x1 * y0 - y1 * x0 + z1 * w0)
-
-
 def _focus(points, quat, ground_z, seed):
-    turned = _turn(quat, points)
+    turned = turn(quat, points)
     height = turned[:, 2] - ground_z
     tall = height > config.SCAN_TALL_MM / max(seed, 1.0)
     xy = turned[tall, :2]
@@ -263,9 +227,9 @@ def _focus(points, quat, ground_z, seed):
     return np.array([centre[0], centre[1], 0.0])
 
 
-def _yaw_fit(points, entries, up, yaw, seed, centre, box_centre, bounds, spread):
-    quat = _mul(_yaw(yaw), up)
-    ground = _turn(quat, centre)
+def _yaw_fit(points, entries, up, angle, seed, centre, box_centre, bounds, spread):
+    quat = mul(yaw(angle), up)
+    ground = turn(quat, centre)
     scale = seed
     shift = box_centre[:2] - scale * _focus(points, quat, ground[2], seed)[:2]
     band = config.SCAN_INLIER_MM
@@ -286,11 +250,11 @@ def _yaw_fit(points, entries, up, yaw, seed, centre, box_centre, bounds, spread)
     translation = [float(shift[0]), float(shift[1]), float(-scale * ground[2])]
     return dict(scale_mm=float(scale), scale_hist_mm=seed, scale_icp_mm=float(scale), scale_kept="yaw",
                 rotation=list(as_unit(quat)), translation_mm=translation, edge_spread_mm=spread,
-                yaw=float(yaw), up=list(_turn(up, np.array([0.0, 0.0, 1.0]))), **gate)
+                yaw=float(angle), up=list(turn(up, np.array([0.0, 0.0, 1.0]))), **gate)
 
 
 def _placed(points, quat, scale, shift, ground_z):
-    moved = scale * _turn(quat, points)
+    moved = scale * turn(quat, points)
     moved = np.array(moved, copy=True)
     moved[:, 0] += shift[0]
     moved[:, 1] += shift[1]
@@ -299,7 +263,7 @@ def _placed(points, quat, scale, shift, ground_z):
 
 
 def _scale_xy(raw, target, quat, ground_z):
-    turned = _turn(quat, raw)
+    turned = turn(quat, raw)
     count = len(raw)
     design = np.zeros((3 * count, 3))
     design[0::3, 0] = turned[:, 0]
@@ -340,37 +304,6 @@ def _passes(item):
     return item["rms_mm"] <= config.SCAN_RMS_MAX_MM and item["inlier_frac"] >= config.SCAN_INLIER_FRAC and item["coverage_x"] >= config.SCAN_COVERAGE and item["coverage_y"] >= config.SCAN_COVERAGE
 
 
-def _umeyama(src, dst):
-    n = len(src)
-    mu_s, mu_d = src.mean(0), dst.mean(0)
-    src_c, dst_c = src - mu_s, dst - mu_d
-    cov = dst_c.T @ src_c / n
-    u, d, vt = np.linalg.svd(cov)
-    sign = np.eye(3)
-    if np.linalg.det(u) * np.linalg.det(vt) < 0:
-        sign[2, 2] = -1
-    rot = u @ sign @ vt
-    scale = float(np.trace(np.diag(d) @ sign) / (np.sum(src_c ** 2) / n))
-    return scale, rot, mu_d - scale * rot @ mu_s
-
-
-def _mat_quat(rot):
-    t = float(np.trace(rot))
-    if t > 0:
-        s = math.sqrt(t + 1.0) * 2
-        quat = (0.25 * s, (rot[2, 1] - rot[1, 2]) / s, (rot[0, 2] - rot[2, 0]) / s, (rot[1, 0] - rot[0, 1]) / s)
-    elif rot[0, 0] > rot[1, 1] and rot[0, 0] > rot[2, 2]:
-        s = math.sqrt(1.0 + rot[0, 0] - rot[1, 1] - rot[2, 2]) * 2
-        quat = ((rot[2, 1] - rot[1, 2]) / s, 0.25 * s, (rot[0, 1] + rot[1, 0]) / s, (rot[0, 2] + rot[2, 0]) / s)
-    elif rot[1, 1] > rot[2, 2]:
-        s = math.sqrt(1.0 + rot[1, 1] - rot[0, 0] - rot[2, 2]) * 2
-        quat = ((rot[0, 2] - rot[2, 0]) / s, (rot[0, 1] + rot[1, 0]) / s, 0.25 * s, (rot[1, 2] + rot[2, 1]) / s)
-    else:
-        s = math.sqrt(1.0 + rot[2, 2] - rot[0, 0] - rot[1, 1]) * 2
-        quat = ((rot[1, 0] - rot[0, 1]) / s, (rot[0, 2] + rot[2, 0]) / s, (rot[1, 2] + rot[2, 1]) / s, 0.25 * s)
-    return quat
-
-
 def _nearest(points, entries):
     best = np.zeros_like(points)
     dist = np.full(len(points), np.inf)
@@ -378,7 +311,7 @@ def _nearest(points, entries):
         half = np.array([entry.dx, entry.dy, entry.dz]) / 2
         quat = entry.rotation
         inverse = (quat[0], -quat[1], -quat[2], -quat[3])
-        local = _turn(inverse, points - np.array(entry.centre))
+        local = turn(inverse, points - np.array(entry.centre))
         clamped = np.clip(local, -half, half)
         inside = np.all(np.abs(local) <= half, axis=1)
         if inside.any():
@@ -387,7 +320,7 @@ def _nearest(points, entries):
             sign = np.sign(local[inside, axis])
             sign[sign == 0] = 1
             clamped[inside, axis] = sign * half[axis]
-        world = _turn(quat, clamped) + np.array(entry.centre)
+        world = turn(quat, clamped) + np.array(entry.centre)
         gap = np.linalg.norm(world - points, axis=1)
         take = gap < dist
         dist[take] = gap[take]
@@ -397,7 +330,7 @@ def _nearest(points, entries):
 
 def _inside_box(raw, transform, bounds):
     quat = tuple(transform["rotation"])
-    moved = transform["scale_mm"] * _turn(quat, raw) + np.array(transform["translation_mm"])
+    moved = transform["scale_mm"] * turn(quat, raw) + np.array(transform["translation_mm"])
     low, high = bounds
     pad = config.SCAN_MARGIN_MM
     return np.all((moved >= low - pad) & (moved <= high + pad), axis=1)
@@ -516,7 +449,7 @@ def _views(build, fitted):
 
 
 def _entries(build, raw, transform):
-    moved = transform["scale_mm"] * _turn(tuple(transform["rotation"]), raw) + np.array(transform["translation_mm"])
+    moved = transform["scale_mm"] * turn(tuple(transform["rotation"]), raw) + np.array(transform["translation_mm"])
     for entry in build.boxes:
         if entry.dynamic or entry.part is None:
             continue

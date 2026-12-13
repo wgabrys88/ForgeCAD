@@ -1,67 +1,72 @@
 # ForgeCAD
 
-Edit the build and part JSON, then run Blender from the repository root. Geometry uses millimetres. Materials use SI units and include sources and assumptions in `parts/materials.json`.
+ForgeCAD is a generic, shape-agnostic physics engine for physical builds made of real materials. You describe a build in JSON (what each part is made of, where it sits and how it moves), choose which physics to switch on, and watch the result live in Blender. The same engine runs a wall of bricks in the wind, a lump falling through air, or a furnace with a blower, a pipe, a porous fuel bed and a fire. Nothing in the engine knows what a brick, a blower or a forge is; behaviour comes only from data.
 
-## Run in PowerShell
+## Principles
 
-Use Blender 5.3.1 with Warp 1.20.1 in the ignored `.warp` target directory. The GTX 1060 needs the [CUDA 12 wheel](https://nvidia.github.io/warp/v1.20/user_guide/compatibility.html). If needed, install it with the local virtual environment.
+- **Generic and shape-agnostic.** The engine never contains names or numbers of a particular build. A new part or a new build is added by editing JSON only, never engine code.
+- **JSON is the single source of truth.** Builds, parts and materials all live in JSON. Materials use SI units, and every value carries a cited source and its assumptions.
+- **Everything is cells with material properties.** The world is one grid. Each cell takes the material of the entry that owns it: solid, porous (with voidage and particle size) or gas. Flow, heat and chemistry read those properties from the cell.
+- **Physics is switchable per run.** Wind, blower, heat, fire and gravity are independent switches. Switches that depend on one another say so and refuse to start without their prerequisite. Whatever is switched on is coupled both ways where nature couples it.
+- **One shared clock.** All physics advance on the same simulated time. One Blender frame is a fixed slice of simulated time, and Blender waits for the solver. Running slower than real time is fine; running short tests (a few simulated seconds) is the normal way to work.
+- **Blender is only the viewer and runner.** It builds meshes from JSON, steps rigid bodies for moving entries, shows the fields, and drives the GPU solver frame by frame. It holds no model data of its own.
+- **No text in the 3D viewport.** Live numbers appear only in the ForgeCAD Live sidebar panel (3D View, Item tab).
+- **Small, direct code.** Compact object-oriented Python in very few files, no defensive code for cases that never happen, no test suites, a single README. Swappable numbers live in the config module or in JSON.
+
+## Architecture
+
+| Part | Role |
+|---|---|
+| JSON builds | Entries with a part reference, position, rotation (unit quaternion, wxyz), optional `dynamic` flag, measurement `regions`, and optional `include` of another build with overrides by entry name. Millimetres for geometry. |
+| JSON parts | Reusable shapes and their material references: boxes, tubes, holes, granular beds, sources such as blowers. |
+| Materials | Thermal, flow and chemical properties in SI units with sources. |
+| Model | Loads and merges JSON, resolves poses, voxelises entries into cells. |
+| Flow engine | GPU lattice Boltzmann solver for air (D3Q19, regularized collision, Smagorinsky turbulence, sponge boundaries, moving walls, porous drag, sources). |
+| Thermal engine | Gas and solid temperature, conduction, gas-solid exchange, oxygen transport and combustion on the same grid and time step as the flow. |
+| Config | The one place for swappable numbers and defaults. |
+| Blender runner | Command-line options, rigid bodies, field display, the Live sidebar panel, saving and exit codes. |
+
+Coupling: flow carries heat and oxygen; temperature changes gas properties, buoyancy and drag; burning depends on solid temperature and oxygen and releases heat; moving solids change the occupied cells and push the air. Every energy and mass balance is reported in the run log.
+
+## GPU route
+
+The solver runs on the GPU through NVIDIA Warp (CUDA). Use the Warp wheel whose CUDA version your GPU supports; older cards such as Pascal (compute capability 6.x) need a CUDA 12 build, not the newest default. Blender's bundled Python imports Warp from a `pip install --target .warp` folder, and a local `.venv` can hold the same wheel for scripts outside Blender. Both folders are git-ignored.
+
+## Run
+
+Close Blender before each launch, run one simulation at a time, and start from the repository root:
 
 ```powershell
-.venv\Scripts\python.exe -m pip install --no-deps --target .warp https://github.com/NVIDIA/warp/releases/download/v1.20.1/warp_lang-1.20.1+cu12-py3-none-win_amd64.whl
-```
-
-Close Blender before each launch. Run one of the following commands at a time. Omit `--stop-at` for interactive use.
-
-```powershell
-$blender = "$env:LOCALAPPDATA\Programs\blender-5.3.1-windows-x64\blender.exe"
-$launch = @("--window-geometry", "553", "0", "1371", "1031", "--python-exit-code", "1", "--python", "scripts/forgecad_live.py", "--")
-
-# A. Wind over the masonry
-& $blender @launch examples/forge_v2.json --start --wind --cell 40 --stop-at 121
-
-# B. A falling solid in wind
-& $blender @launch examples/coke_drop.json --start --wind --gravity --cell 20 --stop-at 30
-
-# Preheated bed with combustion
-& $blender @launch examples/forge_full.json --start --blower --heat --fire --cell 20 --tracers 2000 --stop-at 121
-
-# Finer flow check with porous resistance and no heat
-& $blender @launch examples/forge_full.json --start --blower --cell 10 --stop-at 30
+& "<path-to>\blender.exe" --window-geometry 553 0 1371 1031 --python-exit-code 1 --python scripts/forgecad_live.py -- <build.json> [options]
 ```
 
 | Option | Effect |
 |---|---|
-| No physics switches | Start in still air. The grid clock always runs. |
-| `--wind` | Apply ambient wind. The default configuration gives 5 m/s along −x. |
-| `--gravity` | Advance Blender rigid bodies and couple moving walls to the air. |
-| `--blower` | Inject the volume flow specified by each connected source. |
-| `--heat` | Initialize temperatures, conduct and advect heat, and apply buoyancy. |
-| `--fire` | Consume oxygen in hot reactive porous cells. Requires `--heat`. |
-| `--cell MM` | Set grid spacing. Smaller cells also shorten each time step. |
-| `--tracers N`, `--arrows` | Show moving arrows with tails and an optional sparse vector lattice. |
-| `--start`, `--stop-at N` | Start immediately and finish at the requested frame. |
-| `--shot out/shots/view.png` | Capture the final displayed window before automatic exit. |
-| `--view x y z qw qx qy qz distance` | Override the initial view in metres. |
-| `--write-back` | Also save results to the launched build on stop. |
+| `--wind` | Ambient wind from the configuration. |
+| `--gravity` | Gravity: rigid bodies for `dynamic` entries and every other gravity effect. |
+| `--blower` | Inject the flow specified by each connected source. |
+| `--heat` | Temperatures, conduction, advection and buoyancy. |
+| `--fire` | Combustion in hot reactive porous cells. Requires `--heat`. |
+| `--cell MM` | Grid spacing; smaller cells are finer and slower. |
+| `--tracers N`, `--arrows` | Moving tracer arrows, optional sparse vector lattice. |
+| `--start` | Start immediately. |
+| `--stop-at N` | Save results and exit at frame N. Any runtime error ends Blender with a non-zero exit code. |
+| `--shot PATH` | Save a screenshot of the window before exit. |
+| `--view x y z qw qx qy qz distance` | Override the initial camera (metres). |
+| `--write-back` | Also save results into the launched build on stop. |
 
-Open **Item → ForgeCAD Live** in the 3D View sidebar. Switch the sheets between speed and temperature or hide both. Each region shows the fraction of fluid cells below 1 m/s and, when heated, gas mean and peak °C. The sheets intersect at the first region's centre. Wind uses density-weighted mean velocity after spin-up. Before spin-up and without wind the displayed field is instantaneous.
+With no physics switch the build starts in still air and only the clock runs. Results of a run go to `out/` (git-ignored): the saved fields, the per-frame log and screenshots. In the sidebar panel, **Save results** stores measured state, and **Save edited poses** writes moved positions back to the build while stopped.
 
-Each completed frame advances 1/24 s within one lattice step. The runner waits for the GPU. Stops save `out/air.npz` and the frame log is `out/live.log`. Arrays are ordered z, y, x. Velocity uses lattice units. Multiply by `REFERENCE_MS / U_LB` for m/s. Density is relative to ambient. Positions use the saved origin and cell size. Temperatures are in °C. For pore cells, `temperature_C` is gas temperature and `solid_C` is the fuel matrix.
+## Repository layout
 
-## Edit and save
+```
+examples/   build JSON files
+parts/      part JSON files and materials.json
+forgecad/   engine package
+scripts/    Blender entry point
+README.md   this file
+.gitignore  whitelist: everything is untracked unless listed here
+out/        run output (not tracked)
+```
 
-Use a relative `part` path or a build-level default. A box starts at the minimum unrotated corner and rotates about its centre with a unit quaternion in wxyz order. `dynamic` enables an active rigid body with gravity. `regions` measure the field without changing occupancy. A build may include another build and override inherited entries by name.
-
-**Save results** writes the measured state of each entry and evaluated final poses of dynamic objects. The next run initializes from inputs, ignoring `state`. **Save edited poses** updates input positions and rotations while stopped. Reopen after editing to rebuild dependent geometry. Changes to inherited entries stay in the launched file's `overrides`. Ordinary runs leave the build untouched.
-
-## Full example and approximations
-
-The pit floor ends at z = 64 mm and its sides span y = 64–294 mm. A 280 × 230 × 120 mm bed begins at x = 20 mm. A 10 m³/h source at (−160,179,120) feeds a 33.7 mm OD, 27.3 mm ID tube through a 36 mm opening in E2. The tip at (60,179,120) extends 40 mm into the bed. The outlet and tip determine the tube axis and opening. A missing opening in a crossed wall is an error.
-
-A discrete bore uses at least four cells per section and a one-link sleeve. Its numerical wall can be substantially thicker than the physical wall. At 20 mm the numerical section is 1,600 mm². The effective open area is 585.35 mm². The inlet distributes the specified flow over the numerical faces. The meter integrates axial velocity at the last bore layer. The log gives mesh area and speed, physical area and equivalent speed, and both instantaneous and frame-averaged discharge. A coarse run preserves flow at the expense of the local jet profile and displaced material volume.
-
-The air solver uses regularized D3Q19 with Smagorinsky viscosity. Thermal runs use temperature-dependent transport properties and buoyancy proportional to 1 − T₀/T. This low-Mach approximation omits full thermal expansion. Sensible energy and oxygen follow the net lattice mass crossing each link. Conduction uses harmonic face conductance. Packed cells apply Ergun drag and exchange heat between distinct gas and solid temperatures.
-
-The initial zone around the outlet starts at 1,000 °C. All other cells start at 20 °C. Remove `zones` for the cold control, or omit `--fire` for cooling alone. The hot-state oxygen consumption rate ramps from zero at 650 °C to 100/s at 1,000 °C. Burning is limited by available oxygen and remaining fuel. The model assumes complete oxidation, 12.298 MJ/kg of oxygen and 28.2 MJ/kg of fuel. Initial pore oxygen can cause a short power spike. Air entering elsewhere can also burn.
-
-Energy balance compares integrated chemical heat with changes in solid and gas energy plus net heat export, accounting for geometry changes. Boundary totals include air added and removed by the pressure sponge. Initial stored heat is excluded from chemical power. Radiation, detailed chemistry, carbon monoxide and bed shrinkage are outside this model. These results support visualization and comparison only.
+The `.gitignore` is a whitelist. A new file is tracked only if it matches a line starting with `!`; to track a new kind of file, add its pattern there.

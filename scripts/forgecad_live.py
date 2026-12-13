@@ -1,6 +1,7 @@
 """ForgeCAD Blender viewer and frame-synchronized GPU runner."""
 
 import argparse
+import math
 import sys
 import time
 from pathlib import Path
@@ -28,6 +29,8 @@ parser.add_argument("--tracers", type=int, default=config.LIVE_TRACERS)
 parser.add_argument("--stop-at", type=int)
 parser.add_argument("--shot", type=Path)
 parser.add_argument("--align", action="store_true")
+parser.add_argument("--still", type=Path)
+parser.add_argument("--gpu", choices=("CUDA", "OPTIX"), default="CUDA")
 args = parser.parse_args(sys.argv[sys.argv.index("--") + 1:])
 STATE = {"stop": False, "save": False, "quit": False, "status": "idle"}
 
@@ -56,6 +59,60 @@ def _die():
     sys.stdout.flush()
     sys.stderr.flush()
     os._exit(1)
+
+
+def _world(scene):
+    scene.render.engine = "BLENDER_EEVEE"
+    world = scene.world or bpy.data.worlds.new("World")
+    scene.world = world
+    world.use_nodes = True
+    nodes, links = world.node_tree.nodes, world.node_tree.links
+    nodes.clear()
+    sky = nodes.new("ShaderNodeTexSky")
+    sky.sky_type = "MULTIPLE_SCATTERING"
+    sky.sun_elevation = math.radians(config.SUN_ELEVATION_DEG)
+    sky.sun_rotation = math.radians(config.SUN_ROTATION_DEG)
+    back = nodes.new("ShaderNodeBackground")
+    back.inputs["Strength"].default_value = config.SUN_STRENGTH
+    out = nodes.new("ShaderNodeOutputWorld")
+    links.new(sky.outputs["Color"], back.inputs["Color"])
+    links.new(back.outputs["Background"], out.inputs["Surface"])
+
+
+def _cycles_devices(kind):
+    prefs = bpy.context.preferences.addons["cycles"].preferences
+    prefs.compute_device_type = kind
+    prefs.refresh_devices()
+    names = []
+    for device in prefs.devices:
+        device.use = device.type == kind
+        if device.use:
+            names.append(device.name)
+    print(f"render_device={kind} gpus={','.join(names)}", flush=True)
+    return names
+
+
+def _render_still(path, kind):
+    scene = bpy.context.scene
+    window = bpy.context.window_manager.windows[0]
+    area = next(item for item in window.screen.areas if item.type == "VIEW_3D")
+    view = area.spaces.active.region_3d
+    camera = bpy.data.objects.new("still", bpy.data.cameras.new("still"))
+    scene.collection.objects.link(camera)
+    camera.matrix_world = view.view_matrix.inverted()
+    scene.camera = camera
+    scene.render.engine = "CYCLES"
+    scene.cycles.device = "GPU"
+    scene.cycles.samples = config.STILL_SAMPLES
+    scene.cycles.use_denoising = True
+    scene.cycles.denoiser = "OPENIMAGEDENOISE"
+    scene.cycles.denoising_use_gpu = False
+    _cycles_devices(kind)
+    scene.render.filepath = str(path)
+    scene.render.image_settings.file_format = "PNG"
+    started = time.perf_counter()
+    bpy.ops.render.render(write_still=True)
+    print(f"STILL device={kind} seconds={time.perf_counter() - started:.2f}", flush=True)
 
 
 dismiss_splash()
@@ -230,6 +287,14 @@ class Live:
                     sp.region_3d.view_location = args.view[:3]
                     sp.region_3d.view_rotation = args.view[3:7]
                     sp.region_3d.view_distance = args.view[7]
+        scene.view_settings.view_transform = "AgX"
+        scene.view_settings.look = "None"
+        _world(scene)
+        _cycles_devices("CUDA")
+        if bpy.data.objects.get("scan"):
+            for *_, sheet, _, arrows in self.map:
+                sheet.hide_set(True)
+                arrows.hide_set(True)
 
     def set_label(self, text):
         STATE["status"] = text
@@ -430,8 +495,10 @@ class Live:
                         near = [cells[np.argmin(np.sum((centres - p)**2, axis=1))] for p in points]
                         self.surfaces.append((obj.data, near))
             for mesh, near in self.surfaces:
-                rgb = temperature_color(w.matrix_C.ravel()[near])
+                celsius = w.matrix_C.ravel()[near]
+                rgb = temperature_color(celsius)
                 mesh.color_attributes["surface"].data.foreach_set("color", rgb.ravel())
+                mesh.attributes["celsius"].data.foreach_set("value", celsius.astype(np.float32))
                 mesh.update()
         for idx, axis, plane, obj, attr, aobj in self.map:
             sub = tuple(idx.T[::-1])
@@ -470,6 +537,9 @@ def finish():
         if args.shot:
             args.shot.parent.mkdir(parents=True, exist_ok=True)
             bpy.ops.screen.screenshot(filepath=str(args.shot.resolve()), check_existing=False)
+        if args.still:
+            args.still.parent.mkdir(parents=True, exist_ok=True)
+            _render_still(args.still, args.gpu)
         bpy.ops.wm.quit_blender()
     except Exception:
         _die()

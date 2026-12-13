@@ -51,8 +51,17 @@ MARKER_SLOW = (0.06, 0.85, 1.5, 1.0)
 MARKER_FAST = (1.0, 0.85, 0.02, 1.0)
 ARROW_GRID_MM = 80
 LIVE_TRACER_AGE_S = 1.2      # sim seconds a marker lives
-# Live viewport start camera: target x y z (m), rotation quaternion w x y z, distance (m). Override with --view x y z qw qx qy qz dist.
-LIVE_VIEW = (0.3727, 0.2423, 0.2063, 0.51746, 0.32072, 0.41793, 0.67432, 0.9163)
+# Live viewport: target x y z (m), quaternion w x y z, distance (m). Override with --view.
+# pit looks into the fire from the tuyere side; tuyere looks along the blower.
+LIVE_VIEW = (0.256, 0.179, 0.22, 0.87789, 0.43240, 0.09092, 0.18460, 1.72264)
+LIVE_VIEWS = {
+    "pit": LIVE_VIEW,
+    "tuyere": (0.256, 0.179, 0.2, 0.59042, 0.46484, -0.40814, -0.51841, 1.19306),
+}
+SUN_ELEVATION_DEG = 42.0
+SUN_ROTATION_DEG = -35.0
+SUN_STRENGTH = 0.8
+STILL_SAMPLES = 32
 AMBIENT_C = 20.0
 ENTHALPY_BINS = 4096
 CALM_MARGIN_MM = dict(up=200, down=200, side=200, top=450)

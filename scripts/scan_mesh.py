@@ -372,6 +372,9 @@ def _relink(obj, source):
             principled = next(item for item in nodes if item.type == "BSDF_PRINCIPLED")
             material.node_tree.links.new(node.outputs["Color"], principled.inputs["Base Color"])
         node.image = image
+        principled = next((item for item in nodes if item.type == "BSDF_PRINCIPLED"), None)
+        if principled:
+            principled.inputs["Roughness"].default_value = 0.9
         if "1002" in material.name:
             mapping = nodes.new("ShaderNodeMapping")
             mapping.inputs["Location"].default_value[0] = -1.0

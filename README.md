@@ -57,6 +57,13 @@ Close Blender before each launch, run one simulation at a time, and start from t
 
 With no physics switch the build starts in still air and only the clock runs. Results of a run go to `out/` (git-ignored): the saved fields, the per-frame log and screenshots. In the sidebar panel, **Save results** stores measured state, and **Save edited poses** writes moved positions back to the build while stopped.
 
+Quick checks, from the repository root, one at a time:
+
+```powershell
+& "<path-to>\blender.exe" --window-geometry 553 0 1371 1031 --python-exit-code 1 --python scripts/forgecad_live.py -- examples/forge_v2.json --wind --gravity --start --cell 40 --stop-at 24 --shot out/shots/q_wind.png
+& "<path-to>\blender.exe" --window-geometry 553 0 1371 1031 --python-exit-code 1 --python scripts/forgecad_live.py -- examples/forge_full.json --blower --heat --fire --gravity --start --cell 20 --stop-at 24 --shot out/shots/q_fire.png
+```
+
 ## Repository layout
 
 ```

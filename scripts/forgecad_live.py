@@ -15,6 +15,7 @@ sys.path.insert(0, str(ROOT / ".warp"))
 
 from forgecad import config  # noqa: E402
 from forgecad.engine import Engine, wp  # noqa: E402
+from scan_mesh import attach  # noqa: E402
 from show_build import build_scene, clear_objects  # noqa: E402
 
 parser = argparse.ArgumentParser(prog="ForgeCAD")
@@ -26,14 +27,20 @@ parser.add_argument("--view", type=float, nargs=8, default=config.LIVE_VIEW)
 parser.add_argument("--tracers", type=int, default=config.LIVE_TRACERS)
 parser.add_argument("--stop-at", type=int)
 parser.add_argument("--shot", type=Path)
+parser.add_argument("--align", action="store_true")
 args = parser.parse_args(sys.argv[sys.argv.index("--") + 1:])
 STATE = {"stop": False, "save": False, "quit": False, "status": "idle"}
 
 
 def dismiss_splash():
+    prefs = bpy.context.preferences
+    prefs.view.show_splash = False
+    if prefs.is_dirty:
+        prefs.is_dirty = False
     for window in list(bpy.context.window_manager.windows):
-        name = window.screen.name if window.screen else ""
-        if name.startswith("temp") or "Splash" in name:
+        screen = window.screen
+        areas = [area.type for area in screen.areas] if screen else []
+        if "VIEW_3D" not in areas and len(bpy.context.window_manager.windows) > 1:
             with bpy.context.temp_override(window=window):
                 bpy.ops.wm.window_close()
 
@@ -174,6 +181,7 @@ class Live:
         self.engine = Engine(args.build.resolve(), args.cell, args.tracers, args.wind, args.heat, args.blower, args.fire, args.arrows, args.gravity)
         clear_objects()
         build_scene(self.engine.build)
+        attach(self.engine.build, args.align)
         bpy.context.view_layer.objects.active = bpy.data.objects[self.engine.build.boxes[0].name]
         scene = bpy.context.scene
         scene.frame_start, scene.frame_end = 1, config.FRAME_END
@@ -214,7 +222,8 @@ class Live:
                     sp = area.spaces.active
                     sp.overlay.show_overlays = False
                     sp.show_gizmo = False
-                    sp.shading.type = "SOLID"
+                    scanned = bpy.data.objects.get("scan") is not None
+                    sp.shading.type = "MATERIAL" if scanned else "SOLID"
                     sp.shading.color_type = "VERTEX"
                     sp.shading.show_backface_culling = False
                     sp.region_3d.view_perspective = "PERSP"

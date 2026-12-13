@@ -65,6 +65,10 @@ def build_scene(build):
         attr = obj.data.color_attributes.new("surface", type="FLOAT_COLOR", domain="POINT")
         obj.data.color_attributes.active_color = attr
         attr.data.foreach_set("color", list(obj.color) * len(attr.data))
+        material = bpy.data.materials.new(entry.name)
+        material.use_nodes = True
+        material.node_tree.nodes["Principled BSDF"].inputs["Base Color"].default_value = obj.color
+        obj.data.materials.append(material)
     for entry in build.boxes:
         for pipe, diameter in entry.holes:
             cutter = _mesh(pipe, ((diameter, -1), (diameter, 1)))

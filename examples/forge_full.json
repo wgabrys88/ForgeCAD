@@ -6,12 +6,12 @@
     "cameras": "%USERPROFILE%/Downloads/forge-videos-to-process/MeshroomCache/StructureFromMotion/09cab71b40ffbc090f7952db347fc0c919839cbc/cameras.sfm",
     "scale_part": "firebrick",
     "transform": {
-      "scale_mm": 707.772,
-      "rotation": [-0.10558624261724012, 0.07160707107095454, -0.6570048306704985, 0.743013206624379],
-      "translation_mm": [204.08850284961693, 235.57982622081602, 192.97422238516984],
+      "scale_mm": 874.4958,
+      "rotation": [0.6934789814559664, 0.6639824296004927, -0.21404721787889094, -0.17999451096888658],
+      "translation_mm": [208.0483628879366, 246.6577087803841, -124.33865565511977],
       "edge_spread_mm": 71.25,
-      "rms_mm": 22.2786,
-      "comment": "scale_hist_mm 1033.8 from the coarse vertical span, scale_icp_mm 707.772 kept. RMS 22.3 mm. Lower courses sit about 12 to 19 mm off the scan; C, D and the upper E courses have no scan surface within 30 mm."
+      "rms_mm": 22.0168,
+      "comment": "Yaw about the ground normal, one scale and an x/y shift. Seed 1033.8 mm from the coarse vertical span. Kept scale 874.4958 mm. RMS 22.0 mm, inlier fraction 0.752 inside the build box plus 50 mm, 20 mm bin coverage 0.951 and 1. D1, C2 and D2 have no scan surface within 30 mm."
     }
   },
   "note": "The outlet points through the centre line of the E2 course at y 179 mm, 56 mm above the floor. The tip extends 40 mm beyond the start of the fuel at x 20 mm. The 1000 C starting zone around the outlet reaches the bed surface. Its stored heat is accounted separately.",

@@ -38,18 +38,27 @@ def attach(build, align):
         _report(stored, mode="apply", load_s=time.perf_counter() - started, tris=len(obj.data.polygons))
         return obj
     fitted = _fit(build, raw, _cameras(cam_path), spec["scale_part"])
-    keep = _inside_box(raw, fitted, _bounds(build))
-    _crop_keep(obj, keep)
-    _decimate(obj)
-    cache.parent.mkdir(parents=True, exist_ok=True)
-    _export(obj, cache, mesh_path.parent)
     _place(obj, fitted)
-    fitted["tris"] = len(obj.data.polygons)
-    fitted["load_s"] = time.perf_counter() - started
-    _report(fitted, mode="fit")
-    _entries(build, raw[:: max(1, len(raw) // config.SCAN_SAMPLES)], fitted)
-    if fitted["rms_mm"] > config.SCAN_RMS_MAX_MM:
-        print(f"SCAN reject=1 rms_mm={fitted['rms_mm']:.4f}", flush=True)
+    _views(build, fitted)
+    if fitted["accepted"]:
+        keep = _inside_box(raw, fitted, _bounds(build))
+        _crop_keep(obj, keep)
+        _decimate(obj)
+        cache.parent.mkdir(parents=True, exist_ok=True)
+        _export(obj, cache, mesh_path.parent)
+        show = fitted
+    else:
+        print("SCAN reject=1 keep=stored", flush=True)
+        bpy.data.objects.remove(obj, do_unlink=True)
+        obj = _import_obj(cache)
+        _relink(obj, mesh_path.parent)
+        _place(obj, stored)
+        show = stored
+    show = dict(show)
+    show["tris"] = len(obj.data.polygons)
+    show["load_s"] = time.perf_counter() - started
+    _report(show, mode="fit" if fitted["accepted"] else "apply")
+    _entries(build, raw[:: max(1, len(raw) // config.SCAN_SAMPLES)], fitted if fitted["accepted"] else show)
     return obj
 
 
@@ -104,16 +113,30 @@ def _fit(build, raw, cameras, part_name):
     offset = raw - centre
     coarse = raw[np.linalg.norm(offset - np.outer(offset @ normal, normal), axis=1) <= radius]
     upright = _turn(up, coarse - centre)
+    low_z, high_z = np.percentile(upright[:, 2], [2, 98])
+    if abs(float(low_z)) > abs(float(high_z)):
+        up = _mul((0.0, 1.0, 0.0, 0.0), up)
+        upright = _turn(up, coarse - centre)
     bounds = _bounds(build)
     seed, spread = _scale_guess(upright[:, 2], _part_sizes(build, part_name), bounds[1][2] - bounds[0][2])
     entries = [e for e in build.boxes if not e.dynamic and e.part]
     box_centre = (bounds[0] + bounds[1]) / 2
-    yaw0 = _yaw_hint(upright[:, :2], bounds)
-    picked = coarse[:: max(1, len(coarse) // config.SCAN_SAMPLES)]
-    scale, quat, translation, rms = _icp_full(picked, entries, up, seed, centre, box_centre, yaw0)
-    return dict(scale_mm=scale, scale_hist_mm=seed, scale_icp_mm=scale, scale_kept="icp",
-                rotation=list(as_unit(quat)), translation_mm=np.asarray(translation).tolist(),
-                edge_spread_mm=spread, rms_mm=rms, up=normal.tolist())
+    tall = upright[:, 2] > config.SCAN_TALL_MM / max(seed, 1.0)
+    hint = upright[tall, :2] if int(tall.sum()) > 50 else upright[:, :2]
+    yaw0 = _yaw_hint(hint, bounds)
+    lifted = coarse[upright[:, 2] > config.SCAN_GROUND_MM / max(seed, 1.0)]
+    if len(lifted) < 50:
+        lifted = coarse
+    picked = lifted[:: max(1, len(lifted) // config.SCAN_SAMPLES)]
+    candidates = []
+    for turn in (yaw0, yaw0 + math.pi / 2, yaw0 + math.pi, yaw0 + 3 * math.pi / 2):
+        candidates.append(_yaw_fit(picked, entries, up, turn, seed, centre, box_centre, bounds, spread))
+    best = min(candidates, key=lambda item: item["rms_mm"])
+    best["accepted"] = _passes(best)
+    for item in candidates:
+        print("SCAN candidate yaw=%.3f scale_mm=%.4f rms_mm=%.4f inlier_frac=%.3f coverage_x=%.3f coverage_y=%.3f accepted=%d" % (
+            item["yaw"], item["scale_mm"], item["rms_mm"], item["inlier_frac"], item["coverage_x"], item["coverage_y"], int(_passes(item))), flush=True)
+    return best
 
 
 def _plane(sample, cameras, rng):
@@ -224,33 +247,97 @@ def _mul(q1, q0):
             w1 * y0 - x1 * z0 + y1 * w0 + z1 * x0, w1 * z0 + x1 * y0 - y1 * x0 + z1 * w0)
 
 
-def _icp_full(coarse, entries, up, seed, centre, box_centre, yaw0):
-    best = None
-    picked = coarse[:: max(1, len(coarse) // config.SCAN_SAMPLES)]
-    for turn in (yaw0, yaw0 + math.pi / 2, yaw0 + math.pi, yaw0 + 3 * math.pi / 2):
-        quat = _mul(_yaw(turn), up)
-        scale, quat, translation, rms = _icp(picked, entries, quat, seed, centre, box_centre)
-        if best is None or rms < best[-1]:
-            best = (scale, quat, translation, rms)
-    return best
+def _focus(points, quat, ground_z, seed):
+    turned = _turn(quat, points)
+    height = turned[:, 2] - ground_z
+    tall = height > config.SCAN_TALL_MM / max(seed, 1.0)
+    xy = turned[tall, :2]
+    if len(xy) < 30:
+        return turned.mean(0)
+    hist, xedges, yedges = np.histogram2d(xy[:, 0], xy[:, 1], bins=40)
+    i, j = np.unravel_index(int(hist.argmax()), hist.shape)
+    x0, x1 = xedges[max(0, i - 1)], xedges[min(len(xedges) - 1, i + 2)]
+    y0, y1 = yedges[max(0, j - 1)], yedges[min(len(yedges) - 1, j + 2)]
+    chosen = xy[(xy[:, 0] >= x0) & (xy[:, 0] < x1) & (xy[:, 1] >= y0) & (xy[:, 1] < y1)]
+    centre = chosen.mean(0) if len(chosen) else xy.mean(0)
+    return np.array([centre[0], centre[1], 0.0])
 
 
-def _icp(points, entries, quat, scale, centre, box_centre):
-    ground = scale * np.array(rotate(quat, centre))
-    translation = np.array([box_centre[0] - ground[0], box_centre[1] - ground[1], -ground[2]])
+def _yaw_fit(points, entries, up, yaw, seed, centre, box_centre, bounds, spread):
+    quat = _mul(_yaw(yaw), up)
+    ground = _turn(quat, centre)
+    scale = seed
+    shift = box_centre[:2] - scale * _focus(points, quat, ground[2], seed)[:2]
+    band = config.SCAN_INLIER_MM
     for _ in range(config.SCAN_ICP_ITERS):
-        moved = scale * _turn(quat, points) + translation
+        moved = _placed(points, quat, scale, shift, ground[2])
         nearest, dist = _nearest(moved, entries)
-        keep = dist < config.SCAN_INLIER_MM
+        keep = dist < band
+        if int(keep.sum()) < 30:
+            keep = dist < band * 4
         if int(keep.sum()) < 30:
             break
-        scale, rot, translation = _umeyama(points[keep], nearest[keep])
-        quat = _mat_quat(rot)
-    moved = scale * _turn(quat, points) + translation
+        scale, shift = _scale_xy(points[keep], nearest[keep], quat, ground[2])
+        if scale <= 0:
+            break
+    moved = _placed(points, quat, scale, shift, ground[2])
     _, dist = _nearest(moved, entries)
-    keep = dist < config.SCAN_INLIER_MM
-    rms = float(np.sqrt(np.mean(dist[keep] ** 2))) if keep.any() else float(dist.mean())
-    return scale, quat, translation, rms
+    gate = _gate(moved, dist, bounds)
+    translation = [float(shift[0]), float(shift[1]), float(-scale * ground[2])]
+    return dict(scale_mm=float(scale), scale_hist_mm=seed, scale_icp_mm=float(scale), scale_kept="yaw",
+                rotation=list(as_unit(quat)), translation_mm=translation, edge_spread_mm=spread,
+                yaw=float(yaw), up=list(_turn(up, np.array([0.0, 0.0, 1.0]))), **gate)
+
+
+def _placed(points, quat, scale, shift, ground_z):
+    moved = scale * _turn(quat, points)
+    moved = np.array(moved, copy=True)
+    moved[:, 0] += shift[0]
+    moved[:, 1] += shift[1]
+    moved[:, 2] -= scale * ground_z
+    return moved
+
+
+def _scale_xy(raw, target, quat, ground_z):
+    turned = _turn(quat, raw)
+    count = len(raw)
+    design = np.zeros((3 * count, 3))
+    design[0::3, 0] = turned[:, 0]
+    design[0::3, 1] = 1.0
+    design[1::3, 0] = turned[:, 1]
+    design[1::3, 2] = 1.0
+    design[2::3, 0] = turned[:, 2] - ground_z
+    solved, *_ = np.linalg.lstsq(design, target.ravel(), rcond=None)
+    return float(solved[0]), solved[1:3]
+
+
+def _gate(moved, dist, bounds):
+    low, high = bounds
+    pad = config.SCAN_INLIER_MM
+    inside = np.all((moved >= low - pad) & (moved <= high + pad), axis=1)
+    chosen = dist[inside]
+    near = chosen < config.SCAN_INLIER_MM
+    rms = float(np.sqrt(np.mean(chosen[near] ** 2))) if near.any() else float("inf")
+    return dict(rms_mm=rms, inlier_frac=float(near.mean()) if len(chosen) else 0.0,
+                coverage_x=_bins(moved[inside][near], low, high, 0),
+                coverage_y=_bins(moved[inside][near], low, high, 1))
+
+
+def _bins(points, low, high, axis):
+    if len(points) == 0:
+        return 0.0
+    edges = np.arange(low[axis], high[axis] + config.SCAN_BIN_MM, config.SCAN_BIN_MM)
+    if len(edges) < 2:
+        return 0.0
+    marks = np.zeros(len(edges) - 1, dtype=bool)
+    index = np.digitize(points[:, axis], edges) - 1
+    index = index[(index >= 0) & (index < len(marks))]
+    marks[index] = True
+    return float(marks.mean())
+
+
+def _passes(item):
+    return item["rms_mm"] <= config.SCAN_RMS_MAX_MM and item["inlier_frac"] >= config.SCAN_INLIER_FRAC and item["coverage_x"] >= config.SCAN_COVERAGE and item["coverage_y"] >= config.SCAN_COVERAGE
 
 
 def _umeyama(src, dst):
@@ -396,14 +483,36 @@ def _report(transform, mode, load_s=None, tris=None):
     tris = transform.get("tris", tris)
     quat = transform["rotation"]
     shift = transform["translation_mm"]
-    print("SCAN mode=%s scale_hist_mm=%s scale_icp_mm=%s scale_kept=%s edge_spread_mm=%s rms_mm=%s qw=%s qx=%s qy=%s qz=%s tx=%s ty=%s tz=%s tris=%s load_s=%.3f" % (
+    print("SCAN mode=%s scale_hist_mm=%s scale_icp_mm=%s scale_kept=%s edge_spread_mm=%s rms_mm=%s inlier_frac=%s coverage_x=%s coverage_y=%s qw=%s qx=%s qy=%s qz=%s tx=%s ty=%s tz=%s tris=%s load_s=%.3f" % (
         mode, _num(transform.get("scale_hist_mm", transform["scale_mm"])), _num(transform.get("scale_icp_mm", transform["scale_mm"])),
         transform.get("scale_kept", "stored"), _num(transform.get("edge_spread_mm")), _num(transform.get("rms_mm")),
-        quat[0], quat[1], quat[2], quat[3], shift[0], shift[1], shift[2], tris, load_s), flush=True)
+        _num(transform.get("inlier_frac")), _num(transform.get("coverage_x")), _num(transform.get("coverage_y")),
+        quat[0], quat[1], quat[2], quat[3], shift[0], shift[1], shift[2], tris, load_s or 0.0), flush=True)
 
 
 def _num(value):
     return "nan" if value is None else f"{float(value):.6g}"
+
+
+def _views(build, fitted):
+    from mathutils import Vector
+    low, high = _bounds(build)
+    centre = (low + high) / 2
+    target = Vector(centre) / 1000
+    window = bpy.context.window_manager.windows[0]
+    area = next(item for item in window.screen.areas if item.type == "VIEW_3D")
+    region = area.spaces.active.region_3d
+    root = Path(__file__).resolve().parents[1] / "out" / "shots"
+    root.mkdir(parents=True, exist_ok=True)
+    for name, offset in (("a_top", (0.0, -0.05, 2.6)), ("a_side", (2.4, -0.2, 0.35))):
+        eye = target + Vector(offset)
+        region.view_location = target
+        region.view_rotation = (target - eye).normalized().to_track_quat("-Z", "Y")
+        region.view_distance = (eye - target).length
+        bpy.context.view_layer.update()
+        with _view():
+            bpy.ops.screen.screenshot(filepath=str(root / f"{name}.png"), check_existing=False)
+    print(f"SCAN views accepted={int(fitted['accepted'])}", flush=True)
 
 
 def _entries(build, raw, transform):

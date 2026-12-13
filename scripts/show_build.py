@@ -49,6 +49,7 @@ def _material(entry, color):
     bsdf.inputs["Base Color"].default_value = color
     bsdf.inputs["Roughness"].default_value = raw.get("roughness", 0.8)
     bsdf.inputs["Metallic"].default_value = raw.get("metallic", 0.0)
+    _surface(nodes, links, bsdf, color, raw)
     attr = nodes.new("ShaderNodeAttribute")
     attr.attribute_name = "celsius"
     attr.attribute_type = "GEOMETRY"
@@ -75,6 +76,73 @@ def _material(entry, color):
     return material
 
 
+def _surface(nodes, links, bsdf, color, raw):
+    """Optional colour variation, roughness noise and edge wear. Absent keys leave the flat material."""
+    scale = raw.get("roughness_noise_mm")
+    vary = float(raw.get("color_variation", 0.0))
+    wear = float(raw.get("edge_wear", 0.0))
+    if not scale and not vary and not wear:
+        return
+    noise = nodes.new("ShaderNodeTexNoise")
+    coord = nodes.new("ShaderNodeTexCoord")
+    links.new(coord.outputs["Object"], noise.inputs["Vector"])
+    noise.inputs["Scale"].default_value = 1000.0 / (scale or 8.0)
+    noise.inputs["Detail"].default_value = 2.0
+    span = nodes.new("ShaderNodeMapRange")
+    span.inputs["To Min"].default_value = -vary
+    span.inputs["To Max"].default_value = vary
+    links.new(noise.outputs["Fac"], span.inputs["Value"])
+    bright = nodes.new("ShaderNodeBrightContrast")
+    bright.inputs["Color"].default_value = color
+    links.new(span.outputs["Result"], bright.inputs["Bright"])
+    grain = nodes.new("ShaderNodeMapRange")
+    grain.inputs["To Min"].default_value = -0.15
+    grain.inputs["To Max"].default_value = 0.15
+    links.new(noise.outputs["Fac"], grain.inputs["Value"])
+    rough = nodes.new("ShaderNodeMath")
+    rough.operation = "ADD"
+    rough.inputs[0].default_value = bsdf.inputs["Roughness"].default_value
+    links.new(grain.outputs["Result"], rough.inputs[1])
+    color_out = bright.outputs["Color"]
+    rough_out = rough.outputs["Value"]
+    if wear:
+        edge = nodes.new("ShaderNodeLayerWeight")
+        gap = nodes.new("ShaderNodeMath")
+        gap.operation = "SUBTRACT"
+        gap.inputs[0].default_value = 1.0
+        links.new(edge.outputs["Facing"], gap.inputs[1])
+        fade = nodes.new("ShaderNodeMath")
+        fade.operation = "MULTIPLY"
+        fade.inputs[1].default_value = wear
+        links.new(gap.outputs["Value"], fade.inputs[0])
+        worn = nodes.new("ShaderNodeMath")
+        worn.operation = "ADD"
+        links.new(rough.outputs["Value"], worn.inputs[0])
+        links.new(fade.outputs["Value"], worn.inputs[1])
+        rough_out = worn.outputs["Value"]
+        dark = nodes.new("ShaderNodeMix")
+        dark.data_type = "RGBA"
+        dark.inputs["A"].default_value = color
+        dark.inputs["B"].default_value = tuple(channel * 0.55 for channel in color[:3]) + (color[3],)
+        links.new(fade.outputs["Value"], dark.inputs["Factor"])
+        links.new(bright.outputs["Color"], dark.inputs["A"])
+        color_out = dark.outputs["Result"]
+    links.new(rough_out, bsdf.inputs["Roughness"])
+    links.new(color_out, bsdf.inputs["Base Color"])
+
+
+def _lump(obj, mm, wavelength):
+    mesh = bmesh.new()
+    mesh.from_mesh(obj.data)
+    mesh.normal_update()
+    for vert in mesh.verts:
+        p = vert.co
+        wave = math.sin(p.x / wavelength) * math.sin(p.y / wavelength + 1.7) * math.sin(p.z / wavelength + 0.4)
+        vert.co += vert.normal * (mm / 1000.0) * wave
+    mesh.to_mesh(obj.data)
+    mesh.free()
+
+
 def build_scene(build):
     scene = bpy.context.scene
     scene.unit_settings.system = "METRIC"
@@ -91,6 +159,9 @@ def build_scene(build):
             bmesh.ops.subdivide_edges(mesh, edges=list(mesh.edges), cuts=config.BED_SURFACE_CUTS, use_grid_fill=True)
             mesh.to_mesh(obj.data)
             mesh.free()
+            lump = entry.part.material.raw.get("lump_mm")
+            if lump:
+                _lump(obj, float(lump), float(entry.part.material.raw.get("diameter") or 0.015))
         obj.location = tuple(c / 1000 for c in entry.centre)
         obj.rotation_mode = "QUATERNION"
         obj.rotation_quaternion = entry.rotation

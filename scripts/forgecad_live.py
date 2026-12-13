@@ -225,6 +225,8 @@ class Live:
         n = int(self.carry / w.dt)
         self.carry -= n * w.dt
         self.tick = time.perf_counter()
+        upcoming = bpy.context.scene.frame_current
+        w.trace = upcoming in (1, 24)
         self.simulated = self.geometry()
         w.set_geometry(self.simulated)
         w.advance(n)
@@ -250,6 +252,7 @@ class Live:
         links.new(color.outputs["Color"], bsdf.inputs["Emission Color"])
         links.new(color.outputs["Alpha"], bsdf.inputs["Emission Strength"])
         obj.data.materials.append(material)
+        obj.show_in_front = True
         self.field = obj
         self.field_corners = corners
 
@@ -278,6 +281,7 @@ class Live:
             centres /= 1000.0
             values = w.temperature.ravel()[idx] if w.thermal else speed.ravel()[idx] / config.U_LB
             colors[:len(idx)] = temperature_color(values) if w.thermal else _cmap(values)
+            self.field_max_C = float(values.max()) if w.thermal else None
         half = 0.22 * w.dx
         corners = centres[:, None, :] + self.field_corners[None, :, :] * half
         mesh = self.field.data
@@ -297,7 +301,7 @@ class Live:
         still = next(iter(self.regions.values()))["still"] if self.regions else None
         rho = w.live_rho.numpy()[~solid.ravel()]
         nan = int((~np.isfinite(rho)).sum())
-        low = rho.min()
+        low = float(rho.min())
         self.peak = max(self.peak, w.device.total_memory - w.device.free_memory)
         pool = wp.get_mempool_used_mem_high(w.device)
         self.last = u, solid
@@ -318,17 +322,18 @@ class Live:
         self.metrics = w.thermal.report() if w.thermal else {}
         if w.thermal:
             self.metrics.update(gas_C=w.temperature[~solid].max(), solid_C=w.matrix_C.ravel()[w.eps < 1].max(),
-                                max_ms=np.linalg.norm(u, axis=-1).max() * w.ul)
+                                max_ms=np.linalg.norm(u, axis=-1).max() * w.ul,
+                                field_max_C=getattr(self, "field_max_C", None) or 0.0)
             status.append(f"Gas {self.metrics['gas_C']:.1f} C   Solid {self.metrics['solid_C']:.1f} C")
         if w.fire:
             power = self.metrics.get("Q_W", 0.0) / 1000.0
-            low, high, flame, intermittent, plume = config.MCCAFFREY
+            break_z, break_high, flame, intermittent, plume = config.MCCAFFREY
             for region in w.build.regions:
                 height = (region.z + region.dz / 2) / 1000.0
                 if power <= 0.0 or height <= 0.0 or region.name not in self.regions:
                     continue
                 place = height / power**0.4
-                speed = flame * height**0.5 if place < low else intermittent * power**0.2 if place < high else plume * (power / height)**(1.0 / 3.0)
+                speed = flame * height**0.5 if place < break_z else intermittent * power**0.2 if place < break_high else plume * (power / height)**(1.0 / 3.0)
                 peak = self.regions[region.name]["vz_max"]
                 self.metrics[f"{region.name}.mccaffrey_ms"] = speed
                 self.metrics[f"{region.name}.plume_ratio"] = peak / speed if speed else 0.0
@@ -351,6 +356,10 @@ class Live:
         self.metrics.update({f"{name}.{key}": val for name, stats in self.regions.items() for key, val in stats.items()})
         line += "".join(f" {k}={v:.9g}" for k, v in self.metrics.items())
         print(line, flush=True)
+        if frame in (1, 24):
+            rho_line = w.density_probe(frame)
+            print(rho_line, flush=True)
+            self.log.write(rho_line + "\n")
         map_line = f"MAP ms={ms:.3f} wall={self.wall:.4f} field_ms={self.field_ms:.3f}"
         print(map_line, flush=True)
         self.log.write(line + "\n" + map_line + "\n")

@@ -325,6 +325,8 @@ class Engine:
         self.ports = {}
         self.jet = wp.zeros(self.cells, dtype=wp.vec3)
         self.enthalpy = wp.zeros(self.cells, dtype=float)
+        self.trace = False
+        self._pre = None
         self.set_geometry({})
         cu = np.asarray(C) @ self.uin
         feq = (np.array(W) * (1 + 3 * cu + 4.5 * cu**2 - 1.5 * self.uin.dot(self.uin))).astype(np.float32)
@@ -436,6 +438,57 @@ class Engine:
         self.owner.assign(owner)
         self.mat.assign(self.ids.numpy()[owner])
 
+    def density_probe(self, frame):
+        """The least dense fluid cell, and the last substep that produced it."""
+        rho = self.live_rho.numpy()
+        solid = self.solid.numpy()
+        i = int(rho.argmin())
+        nx, ny, nz = (int(v) for v in self.n)
+        x, y, z = i % nx, (i // nx) % ny, i // (nx * ny)
+        pos = self.lo_mm + (np.array([x, y, z]) + 0.5) * self.dx_mm
+        neighbours = 0
+        for link in C[1:]:
+            a, b, c = x + link[0], y + link[1], z + link[2]
+            if 0 <= a < nx and 0 <= b < ny and 0 <= c < nz and solid[a + nx * (b + ny * c)] == 0:
+                neighbours += 1
+        owner = int(self.owner.numpy()[i])
+        name = self.build.boxes[owner - 1].name if owner else "gas"
+        inlet = float(self.inlet.numpy()[i])
+        streamed, sponge, pressure = self._one_step(i, x, y, z, solid, nx, ny, nz)
+        return (f"RHO frame={frame} index={i} x_mm={pos[0]:.2f} y_mm={pos[1]:.2f} z_mm={pos[2]:.2f} "
+                f"porosity={float(self.eps[i]):.4f} owner={owner} owner_name={name} solid={int(solid[i])} fluid_neighbours={neighbours}/18 "
+                f"rho={float(rho[i]):.7f} inlet={inlet:.6g} stream_sum={streamed:.7f} sponge={sponge:.6g} pressure={pressure:.6g}")
+
+    def _one_step(self, i, x, y, z, solid, nx, ny, nz):
+        pre = self._pre
+        if pre is None:
+            return float("nan"), float("nan"), float("nan")
+        nn = self.cells
+        uin = np.asarray(self.uin, dtype=float)
+        uwall = self.uwall.numpy()
+        total = 0.0
+        for q, link in enumerate(C):
+            a, b, c = x - link[0], y - link[1], z - link[2]
+            if c < 0:
+                v = pre[OPP[q] * nn + i]
+            elif ((self.outlet == 1 and a < 0) or (self.outlet == -1 and a >= nx) or (self.outlet == nx and b < 0) or (self.outlet == -nx and b >= ny)):
+                v = pre[q * nn + i + self.outlet]
+            elif a < 0 or a >= nx or b < 0 or b >= ny or c >= nz:
+                cu = float(np.dot(link, uin))
+                v = W[q] * (1.0 + 3.0 * cu + 4.5 * cu * cu - 1.5 * float(np.dot(uin, uin)))
+            else:
+                j = a + nx * (b + ny * c)
+                if solid[j] == 1:
+                    uw = uwall[j]
+                    v = pre[OPP[q] * nn + i] + 6.0 * W[q] * (link[0] * uw[0] + link[1] * uw[1] + link[2] * uw[2])
+                else:
+                    v = pre[q * nn + j]
+            total += float(v)
+        full = float(self.sfull.numpy()[i])
+        relax = float(self.spres.numpy()[i])
+        gap = 1.0 - total
+        return total, (full + relax) * gap, relax * gap
+
     def port_metrics(self):
         metrics = {}
         if self.tubes:
@@ -480,7 +533,10 @@ class Engine:
         if self.tubes:
             self.frame_steps = steps
             self.flux.zero_()
-        for _ in range(steps):
+        self._pre = None
+        for step in range(steps):
+            if self.trace and step == steps - 1:
+                self._pre = self.f.numpy()
             wp.launch(k_step, self.cells, [n, self.f, self.g, self.solid, self.sfull, self.spres, self.tau0, config.CS, wp.vec3(*self.uin), self.outlet,
                       int(self.wind and self.steps >= self.spin), self.acc, self.uu, self.cx, self.cy, self.cz, self.w, self.opp, self.uwall, self.live_rho,
                       self.thermal.T if self.thermal else None, self.gas, (config.GRAVITY_MS2 if self.gravity else 0.0) * self.dt / self.ul,

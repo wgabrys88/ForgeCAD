@@ -42,6 +42,9 @@
     "emissivity": 0.78,
     "roughness": 0.9,
     "metallic": 0.0,
+    "color_variation": 0.12,
+    "roughness_noise_mm": 6.0,
+    "edge_wear": 0.18,
     "max_C": 1430,
     "comment": {
       "density": "kg/m³ from the example's 3.5 kg per 230 × 114 × 64 mm brick.",
@@ -50,6 +53,9 @@
       "emissivity": "Midpoint of low-alumina firebrick range https://ifrf.net/research/handbook/what-data-is-available-on-the-emissivity-of-firebrick-and-refractories-as-a-function-of-temperature/",
       "roughness": "Matte refractory surface, consistent with the diffuse firebrick emissivity above.",
       "metallic": "Dielectric ceramic.",
+      "color_variation": "View only. Slight shade change across one brick, with no course lines inside the part.",
+      "roughness_noise_mm": "mm, view-only grain size on the matte surface.",
+      "edge_wear": "View only. Edges a little rougher and darker than the face.",
       "max_C": "Representative high-duty grade, verify against the actual brick https://www.vitcas.com/uploads/drive/catalogue-25/VITCAS-Fire-Cement--Heat-Resistant-Materials-25.1.pdf#page=29"
     }
   },
@@ -82,6 +88,7 @@
     "emissivity": 0.8,
     "roughness": 1.0,
     "metallic": 0.0,
+    "lump_mm": 4.0,
     "max_C": null,
     "diameter": 0.015,
     "voidage": 0.45,
@@ -96,6 +103,7 @@
       "emissivity": "Particle surface. Li et al. p. 7.",
       "roughness": "Fully diffuse particle bed, matching the particle emissivity in Li et al. p. 7.",
       "metallic": "Carbonaceous dielectric.",
+      "lump_mm": "mm, view-only lump height. The wavelength is the particle diameter.",
       "max_C": "Consumable fuel with no service rating.",
       "diameter": "m, nominal size in the example's 6–25 mm blend. Packing measurements https://www.jstage.jst.go.jp/article/isijinternational/55/6/55_1237/_html/-char/ja",
       "voidage": "Loose-packing assumption. ISIJ International 55, 1237, equation 3 gives about 0.36 for uniform 15 mm particles.",

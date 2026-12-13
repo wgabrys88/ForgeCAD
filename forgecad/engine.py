@@ -332,8 +332,9 @@ def _omega(q0, q1, dt):
 
 
 class Engine:
-    def __init__(self, build_path, cell_mm=config.WIND_CELL_MM, tracers=config.LIVE_TRACERS, wind=False, heat=False, blower=False, fire=False, arrows=False):
+    def __init__(self, build_path, cell_mm=config.WIND_CELL_MM, tracers=config.LIVE_TRACERS, wind=False, heat=False, blower=False, fire=False, arrows=False, gravity=False):
         self.fire = fire
+        self.gravity = gravity
         if fire and not heat:
             raise ValueError("--fire requires --heat")
         self.blower = blower
@@ -409,6 +410,7 @@ class Engine:
         self.inlet = wp.zeros(self.cells, dtype=float)
         self.meter = self.flux = None
         self.tubes = [e for e in self.build.boxes if e.part.shape == "tube"]
+        self.ports = {}
         self.set_geometry({})
         cu = np.asarray(C) @ self.uin
         feq = (np.array(W) * (1 + 3 * cu + 4.5 * cu**2 - 1.5 * self.uin.dot(self.uin))).astype(np.float32)
@@ -561,7 +563,7 @@ class Engine:
         for _ in range(steps):
             wp.launch(k_step, self.cells, [n, self.f, self.g, self.solid, self.sfull, self.spres, self.tau0, config.CS, wp.vec3(*self.uin), self.outlet,
                       int(self.wind and self.steps >= self.spin), self.acc, self.uu, self.cx, self.cy, self.cz, self.w, self.opp, self.uwall, self.live_rho,
-                      self.thermal.T if self.thermal else None, self.gas, config.GRAVITY_MS2 * self.dt / self.ul,
+                      self.thermal.T if self.thermal else None, self.gas, (config.GRAVITY_MS2 if self.gravity else 0.0) * self.dt / self.ul,
                       self.resistance, self.mat, self.porosity, self.inlet, self.dt / self.dx**3, self.meter, self.flux,
                       self.thermal.O if self.fire else None, self.thermal.adv if self.thermal else None,
                       self.thermal.outlet if self.thermal else None, self.thermal.gas[0] if self.thermal else 0.0])

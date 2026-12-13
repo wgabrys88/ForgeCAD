@@ -160,7 +160,7 @@ class Thermal:
         self.T, self.K, self.Ts, self.Ks, self.outlet = (wp.zeros(e.cells, dtype=float) for _ in range(5))
         self.adv = wp.zeros(e.cells, dtype=wp.vec4)
         self.fluid = wp.vec4(self.rho, g["mu0"], g["T0_K"], g["S_mu"])
-        self.chem = wp.vec3(self.rho * g["oxygen"], g["J_kg_O2"], config.O2_DIFFUSIVITY)
+        self.chem = wp.vec3(self.rho * g["oxygen"], g["J_kg_O2"], g["diffusivity"])
         self.nu = wp.vec3(*config.BED_NU)
         bed, reaction = np.zeros((len(bins), 2)), np.zeros((len(bins), 3))
         for m in e.build.materials.values():

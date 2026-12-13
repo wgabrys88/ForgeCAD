@@ -14,6 +14,7 @@
     "max_C": null,
     "oxygen": 0.2314,
     "J_kg_O2": 12298000,
+    "diffusivity": 2e-5,
     "comment": {
       "density": "kg/m³ at 20 °C from pressure / (R × 293.15 K).",
       "pressure": "Pa, standard atmosphere. NOAA flux handbook p. 61 https://downloads.psl.noaa.gov/BLO/Air-Sea/wcrp_wgsf/flux_handbook/fluxhandbook_NOAA-TECH%20PSD-311v3.pdf#page=61",
@@ -28,7 +29,8 @@
       "emissivity": "No solid surface.",
       "max_C": "No service rating for the gas.",
       "oxygen": "Assumed dry mass fraction close to CIPM-2007 Table 1, 0.23132 https://www.nist.gov/system/files/documents/calibrations/CIPM-2007.pdf#page=3",
-      "J_kg_O2": "Complete carbon oxidation, 393.51 kJ/mol divided by 0.0319988 kg/mol O2 https://webbook.nist.gov/cgi/cbook.cgi?ID=C124389&Mask=1"
+      "J_kg_O2": "Complete carbon oxidation, 393.51 kJ/mol divided by 0.0319988 kg/mol O2 https://webbook.nist.gov/cgi/cbook.cgi?ID=C124389&Mask=1",
+      "diffusivity": "m2/s, oxygen in air near 300 K. Fuller, Schettler and Giddings, Ind. Eng. Chem. 58 (1966) 18-27."
     }
   },
   "firebrick": {

@@ -189,7 +189,7 @@ class Build:
             state = temperatures[e.name].copy()
             if e.dynamic:
                 x, y, z, *q = poses[e.name]
-                state["pose"] = dict(x=x, y=y, z=z, rotation=as_unit(q))
+                state["pose"] = dict(x=x, y=y, z=z, rotation=list(as_unit(q)))
             changes[e.name] = {"state": state}
         self._write(changes)
 
@@ -211,7 +211,7 @@ class Build:
             patch = {k: v for k, v in zip("xyz", (x, y, z)) if abs(v - raw[k]) > config.SIZE_TOL_MM}
             old = np.array(raw.get("rotation", IDENTITY))
             if round(min(np.linalg.norm(old - q), np.linalg.norm(old + q)), config.POSE_ROT_DIGITS):
-                patch["rotation"] = q
+                patch["rotation"] = list(q)
             if patch:
                 if "outlet_mm" in raw:
                     delta = np.array(raw["outlet_mm"]) - _entry(raw, e.part).centre

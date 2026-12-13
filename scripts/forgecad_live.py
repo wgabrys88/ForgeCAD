@@ -30,6 +30,30 @@ args = parser.parse_args(sys.argv[sys.argv.index("--") + 1:])
 STATE = {"stop": False, "save": False, "quit": False, "status": "idle"}
 
 
+def dismiss_splash():
+    for window in list(bpy.context.window_manager.windows):
+        name = window.screen.name if window.screen else ""
+        if name.startswith("temp") or "Splash" in name:
+            with bpy.context.temp_override(window=window):
+                bpy.ops.wm.window_close()
+
+
+def _die():
+    import os
+    import traceback
+    text = traceback.format_exc()
+    sys.stderr.write(text)
+    LIVE.log.write(text)
+    LIVE.log.flush()
+    LIVE.log.close()
+    sys.stdout.flush()
+    sys.stderr.flush()
+    os._exit(1)
+
+
+dismiss_splash()
+
+
 def temperature_color(t):
     scale, *rgb = np.array(config.TEMP_PALETTE).T
     return np.column_stack([np.interp(t, scale, c) for c in rgb] + [np.ones(len(t))]).astype(np.float32)
@@ -147,31 +171,31 @@ class Glyphs:
 class Live:
     def __init__(self):
         self.physics = [k.capitalize() for k in ("wind", "blower", "heat", "fire", "gravity") if getattr(args, k)]
-        self.wind = Engine(args.build.resolve(), args.cell, args.tracers, args.wind, args.heat, args.blower, args.fire, args.arrows)
+        self.engine = Engine(args.build.resolve(), args.cell, args.tracers, args.wind, args.heat, args.blower, args.fire, args.arrows, args.gravity)
         clear_objects()
-        build_scene(self.wind.build)
-        bpy.context.view_layer.objects.active = bpy.data.objects[self.wind.build.boxes[0].name]
+        build_scene(self.engine.build)
+        bpy.context.view_layer.objects.active = bpy.data.objects[self.engine.build.boxes[0].name]
         scene = bpy.context.scene
         scene.frame_start, scene.frame_end = 1, config.FRAME_END
         scene.render.fps = config.LIVE_FPS
         scene.frame_set(1)
-        self.dyn = {e.name: e.centre[2] for e in self.wind.build.boxes if e.dynamic}
+        self.dyn = {e.name: e.centre[2] for e in self.engine.build.boxes if e.dynamic}
         if args.gravity:
             self._bodies()
         self.carry = 0.0
-        self.glyphs = Glyphs(self.wind.particles) if self.wind.particles else None
-        self.hot = bool(self.wind.thermal)
+        self.glyphs = Glyphs(self.engine.particles) if self.engine.particles else None
+        self.hot = bool(self.engine.thermal)
         self.sheets = True
         self.map, self.base = [], {}
         self.skipped = []
-        centre = self.wind.build.regions[0].centre
+        centre = self.engine.build.regions[0].centre
         for name, axis, plane in (("slice_y", 1, centre[1]), ("slice_z", 2, centre[2])):
-            idx = _sheet_index(self.wind, axis, plane)
+            idx = _sheet_index(self.engine, axis, plane)
             if idx is None:
                 self.skipped.append(name)
                 continue
             n = len(idx)
-            obj, attr = _mesh(name, _quad_coords(idx, self.wind.lo_mm, self.wind.dx_mm, plane, axis),
+            obj, attr = _mesh(name, _quad_coords(idx, self.engine.lo_mm, self.engine.dx_mm, plane, axis),
                               [(i * 4, i * 4 + 1, i * 4 + 2, i * 4 + 3) for i in range(n)])
             aobj, aattr = _mesh("arrow_" + name[-1], [(0.0, 0.0, 0.0)] * (n * 3), [(i * 3, i * 3 + 1, i * 3 + 2) for i in range(n)])
             aattr.data.foreach_set("color", list(config.ARROW_RGBA) * (n * 3))
@@ -183,7 +207,7 @@ class Live:
         log_dir = ROOT / "out"
         log_dir.mkdir(exist_ok=True)
         self.log = (log_dir / "live.log").open("w", encoding="utf-8")
-        self.set_label(f"ForgeCAD: press Start | GPU {self.wind.device.name}")
+        self.set_label(f"ForgeCAD: press Start | GPU {self.engine.device.name}")
         for screen in bpy.data.screens:
             for area in screen.areas:
                 if area.type == "VIEW_3D":
@@ -200,12 +224,18 @@ class Live:
 
     def set_label(self, text):
         STATE["status"] = text
+        for window in bpy.context.window_manager.windows:
+            for area in window.screen.areas:
+                if area.type == "VIEW_3D":
+                    for region in area.regions:
+                        if region.type == "UI":
+                            region.tag_redraw()
 
     def geometry(self):
         """Entry poses: min corner (mm) of the unrotated box and rotation w x y z (w >= 0)."""
         pos = {}
         graph = bpy.context.evaluated_depsgraph_get()
-        for e in self.wind.build.boxes:
+        for e in self.engine.build.boxes:
             m = bpy.data.objects[e.name].evaluated_get(graph).matrix_world
             t, q = m.translation, m.to_quaternion()
             if q.w < 0:
@@ -215,7 +245,7 @@ class Live:
 
     def update(self):
         """Lockstep: show the frame the GPU finished, step Blender one frame, hand over the new poses."""
-        w = self.wind
+        w = self.engine
         if self.pending and not w.done.is_complete:
             return
         if self.t0 is None:
@@ -247,7 +277,7 @@ class Live:
         glyph_start = time.perf_counter()
         count, marker_ms = self.glyphs.update() if self.glyphs else (0, 0.0)
         glyph_ms = (time.perf_counter() - glyph_start) * 1000
-        w = self.wind
+        w = self.engine
         frame = bpy.context.scene.frame_current
         started = time.perf_counter()
         u, solid, _ = w._field()
@@ -289,7 +319,7 @@ class Live:
             status += [f"{m['Q_W']/1000:.3f} kW   {m['fuel_kg_h']:.3f} kg/h",
                        f"O2 consumed {1000*m['O2_burn_kg']:.3f} g", f"Energy error {m['energy_pct']:.4f}%"]
         self.metrics.update(w.port_metrics())
-        for name in getattr(w, "ports", {}):
+        for name in w.ports:
             status.append(f"{name} {self.metrics[name+'.m3_h']:.2f} m3/h   {self.metrics[name+'.tip_ms']:.2f} m/s")
         if args.gravity:
             for name in self.dyn:
@@ -332,7 +362,7 @@ class Live:
         area = next(a for a in win.screen.areas if a.type == "VIEW_3D")
         region = next(r for r in area.regions if r.type == "WINDOW")
         with bpy.context.temp_override(window=win, area=area, region=region):
-            for e in self.wind.build.boxes:
+            for e in self.engine.build.boxes:
                 if e.part.shape == "porous":
                     continue
                 obj = bpy.data.objects[e.name]
@@ -351,7 +381,7 @@ class Live:
                     rb.mass = e.part.material.density * e.dx * e.dy * e.dz * 1e-9
                     for key, value in config.ACTIVE_SETTINGS.items():
                         setattr(rb, key, value)
-            static = [e for e in self.wind.build.boxes if not e.dynamic]
+            static = [e for e in self.engine.build.boxes if not e.dynamic]
             pad, thick = config.GROUND_MARGIN_MM, config.GROUND_THICK_MM
             x0, x1 = min(e.x for e in static) - pad, max(e.x + e.dx for e in static) + pad
             y0, y1 = min(e.y for e in static) - pad, max(e.y + e.dy for e in static) + pad
@@ -375,7 +405,7 @@ class Live:
 
     def _paint(self, u, solid):
         sp = np.where(solid, 0.0, np.linalg.norm(u, axis=-1)) / config.U_LB
-        w = self.wind
+        w = self.engine
         if w.thermal:
             # Associate each visible surface vertex with its nearest occupied cell.
             if getattr(self, "surface_key", None) != w.vox_key:
@@ -411,11 +441,11 @@ class Live:
                 obj.data.vertices.foreach_set("co", co.astype(np.float32).ravel())
             attr.data.foreach_set("color", cols.reshape(-1).tolist())
             obj.data.update()
-            aobj.data.vertices.foreach_set("co", _arrow_coords(idx, self.wind.lo_mm, self.wind.dx_mm, plane, axis, u, solid).tolist())
+            aobj.data.vertices.foreach_set("co", _arrow_coords(idx, self.engine.lo_mm, self.engine.dx_mm, plane, axis, u, solid).tolist())
             aobj.data.update()
 
     def save(self, write):
-        w = self.wind
+        w = self.engine
         w.save(ROOT / "out" / "air.npz")
         if write:
             w.build.save_results(w.results(self.regions), self.simulated)
@@ -426,10 +456,14 @@ LIVE = Live()
 
 
 def finish():
-    if args.shot:
-        args.shot.parent.mkdir(parents=True, exist_ok=True)
-        bpy.ops.screen.screenshot(filepath=str(args.shot.resolve()), check_existing=False)
-    bpy.ops.wm.quit_blender()
+    try:
+        dismiss_splash()
+        if args.shot:
+            args.shot.parent.mkdir(parents=True, exist_ok=True)
+            bpy.ops.screen.screenshot(filepath=str(args.shot.resolve()), check_existing=False)
+        bpy.ops.wm.quit_blender()
+    except Exception:
+        _die()
 
 
 class FORGECAD_OT_live(bpy.types.Operator):
@@ -446,18 +480,21 @@ class FORGECAD_OT_live(bpy.types.Operator):
         return {"RUNNING_MODAL"}
 
     def modal(self, context, event):
-        if event.type == "ESC":
-            STATE["stop"] = True
-        if event.type == "TIMER" or (STATE["stop"] and not LIVE.pending):
-            LIVE.update()
-        if STATE["stop"] and not LIVE.pending:
-            context.window_manager.event_timer_remove(self._timer)
-            LIVE.set_label("stopped | " + STATE["status"])
-            if STATE["quit"]:
-                context.area.tag_redraw()
-                bpy.app.timers.register(finish, first_interval=config.SHOT_DELAY_S)
-            return {"CANCELLED"}
-        return {"PASS_THROUGH"}
+        try:
+            if event.type == "ESC":
+                STATE["stop"] = True
+            if event.type == "TIMER" or (STATE["stop"] and not LIVE.pending):
+                LIVE.update()
+            if STATE["stop"] and not LIVE.pending:
+                context.window_manager.event_timer_remove(self._timer)
+                LIVE.set_label("stopped | " + STATE["status"])
+                if STATE["quit"]:
+                    context.area.tag_redraw()
+                    bpy.app.timers.register(finish, first_interval=config.SHOT_DELAY_S)
+                return {"CANCELLED"}
+            return {"PASS_THROUGH"}
+        except Exception:
+            _die()
 
 
 class FORGECAD_OT_stop(bpy.types.Operator):
@@ -475,7 +512,7 @@ class FORGECAD_OT_save(bpy.types.Operator):
 
     @classmethod
     def poll(cls, context):
-        return bool(LIVE.wind.steps)
+        return bool(LIVE.engine.steps)
 
     def execute(self, context):
         if LIVE.pending:
@@ -499,7 +536,7 @@ class FORGECAD_OT_poses(bpy.types.Operator):
             for name in LIVE.dyn:
                 if poses[name] == LIVE.simulated.get(name):
                     del poses[name]
-        LIVE.wind.build.save_poses(poses)
+        LIVE.engine.build.save_poses(poses)
         self.report({"INFO"}, "Saved inputs. Reopen to rebuild derived geometry.")
         return {"FINISHED"}
 
@@ -537,7 +574,7 @@ class FORGECAD_PT_live(bpy.types.Panel):
         row.operator("forgecad.live_save")
         row.operator("forgecad.save_poses")
         row = self.layout.row(align=True)
-        if LIVE.wind.thermal:
+        if LIVE.engine.thermal:
             row.operator("forgecad.display", text="Show speed" if LIVE.hot else "Show temperature").field = True
         row.operator("forgecad.display", text="Hide slices" if LIVE.sheets else "Show slices").field = False
         col = self.layout.column(align=True)
@@ -551,12 +588,15 @@ for cls in (FORGECAD_OT_live, FORGECAD_OT_stop, FORGECAD_OT_save, FORGECAD_OT_po
 
 
 def _start():
-    win = bpy.context.window_manager.windows[0]
-    area = next(a for a in win.screen.areas if a.type == "VIEW_3D")
-    region = next(r for r in area.regions if r.type == "WINDOW")
-    area.spaces.active.show_region_ui = True
-    with bpy.context.temp_override(window=win, area=area, region=region):
-        bpy.ops.forgecad.live_start("INVOKE_DEFAULT")
+    try:
+        win = bpy.context.window_manager.windows[0]
+        area = next(a for a in win.screen.areas if a.type == "VIEW_3D")
+        region = next(r for r in area.regions if r.type == "WINDOW")
+        area.spaces.active.show_region_ui = True
+        with bpy.context.temp_override(window=win, area=area, region=region):
+            bpy.ops.forgecad.live_start("INVOKE_DEFAULT")
+    except Exception:
+        _die()
 
 
 if args.start:

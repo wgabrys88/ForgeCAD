@@ -60,7 +60,6 @@ CALM_SPONGE_MM = 100
 MIN_BORE_CELLS = 4           # two cells across each transverse axis
 ERGUN_A, ERGUN_B = 150.0, 1.75
 BED_NU = (2.0, 1.1, 0.6)
-O2_DIFFUSIVITY = 2.e-5
 TEMP_PALETTE = (
     (20, 0.125, 0.164, 0.23),
     (60, 0.075, 0.31, 0.51),

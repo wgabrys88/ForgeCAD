@@ -1320,7 +1320,6 @@ class Viewer:
         obj = bpy.data.objects.new(name, data)
         bpy.context.scene.collection.objects.link(obj)
         data.materials.append(self.hidden)
-        obj.hide_set(True)
         return obj
     def build(self, build):
         scene = bpy.context.scene
@@ -1762,11 +1761,11 @@ class App:
             bpy.context.view_layer.update()
             ground.data.materials.clear()
             ground.data.materials.append(self.viewer.hidden)
-            ground.hide_set(True)
             bpy.ops.rigidbody.object_add(type="PASSIVE")
             ground.rigid_body.collision_shape = "BOX"
             ground.rigid_body.restitution = Config.RESTITUTION
             ground.rigid_body.use_margin = Config.USE_MARGIN
+            ground.hide_set(True)
             cache = scene.rigidbody_world.point_cache
             cache.frame_start, cache.frame_end = scene.frame_start, scene.frame_end
 def _die():

@@ -70,6 +70,12 @@ Quick checks, from the repository root, one at a time:
 & "<path-to>\blender.exe" --window-geometry 553 0 1371 1031 --python-exit-code 1 --python scripts/forgecad_live.py -- examples/forge_full.json --blower --heat --fire --gravity --start --cell 20 --stop-at 24 --shot out/shots/q_fire.png
 ```
 
+The demo is the same forge with the scanned ground as a height map, the whole coke bed starting at 1000 °C, and a 10 m/s wind that holds from the open end until 3 s, turns toward +Y by 5 s, and holds to 10 s. Cell size 40 mm is the one that finishes that run on a 6 GB Pascal card; 20 mm is about 5.2 million cells and about 47 s a frame. Wind alone keeps the bed burning, so the command does not turn the blower on.
+
+```powershell
+& "<path-to>\blender.exe" --window-geometry 553 0 1371 1031 --python-exit-code 1 --python scripts/forgecad_live.py -- examples/forge_demo.json --wind --heat --fire --gravity --start --cell 40 --shot-at 24 out/shots/demo_1s.png --shot-at 72 out/shots/demo_3s.png --shot-at 120 out/shots/demo_5s.png --stop-at 240 --shot out/shots/demo_10s.png
+```
+
 ## Repository layout
 
 ```

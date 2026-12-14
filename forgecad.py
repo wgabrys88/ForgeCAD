@@ -1547,7 +1547,7 @@ class Viewer:
     def _draw_blocks(self):
         if len(self.block_pos) == 0:
             return
-        if self.mesh_new:
+        if self.mesh_new or self.color_new:
             fmt = gpu.types.GPUVertFormat()
             fmt.attr_add(id="pos", comp_type="F32", len=3, fetch_mode="FLOAT")
             fmt.attr_add(id="color", comp_type="F32", len=4, fetch_mode="FLOAT")
@@ -1556,9 +1556,6 @@ class Viewer:
             self.block_vbo.attr_fill("color", self.block_color)
             self.block_batch = gpu.types.GPUBatch(type="TRIS", buf=self.block_vbo)
             self.mesh_new = False
-            self.color_new = False
-        elif self.color_new:
-            self.block_vbo.attr_fill("color", self.block_color)
             self.color_new = False
         self.block_batch.draw(gpu.shader.from_builtin("SMOOTH_COLOR"))
     def _draw_arrows(self):

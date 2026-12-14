@@ -5,5 +5,4 @@
 out/
 __pycache__/
 !.gitignore
-!forgecad.py
 !forgecad2.py

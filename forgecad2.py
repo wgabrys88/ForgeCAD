@@ -1441,11 +1441,12 @@ def slice_material(image):
     tex = nodes.new("ShaderNodeTexImage")
     tex.image = image
     links.new(tex.outputs["Color"], bsdf.inputs["Base Color"])
+    links.new(tex.outputs["Color"], bsdf.inputs["Emission Color"])
     links.new(tex.outputs["Alpha"], bsdf.inputs["Alpha"])
-    bsdf.inputs["Emission Strength"].default_value = Config.SLICE_ALPHA
+    bsdf.inputs["Emission Strength"].default_value = Config.FLOW_COLOR[-1][0]
     return material
 def fluid_color(values):
-    span = max(Config.HEAT_MARK_C * 2.0 - Config.AMBIENT_C, 1.0)
+    span = max(Config.HEAT_MARK_C - Config.AMBIENT_C, 1.0)
     tone = np.clip((np.asarray(values, np.float32) - Config.AMBIENT_C) / span, 0.0, 1.0)
     blue = np.array(Config.FLOW_COLOR[0][:3], np.float32)
     white = np.ones(3, np.float32)
@@ -1694,6 +1695,7 @@ class View:
                 [(x0, y0, z), (x1, y0, z), (x1, y1, z), (x0, y1, z)], [], [(0, 1, 2, 3)])
             mesh.materials.append(slice_material(image))
             obj = bpy.data.objects.new(f"slice{index}", mesh)
+            obj.show_in_front = True
             bpy.context.scene.collection.objects.link(obj)
             self.slices.append((image, k, res, res))
     def _flow(self, velocity_m, solid, lo, dx):
@@ -2250,6 +2252,7 @@ class App:
         path.parent.mkdir(parents=True, exist_ok=True)
         if "scan" in bpy.data.objects:
             bpy.data.objects["scan"].hide_set(False)
+        clear_selection()
         self._png(path)
         if ortho:
             self._ortho("TOP", path.with_name(path.stem + "-top" + path.suffix))
@@ -2330,36 +2333,25 @@ def finish():
         APP.log.close()
         bpy.ops.wm.quit_blender()
     guard(body)
-def panel_value(cls, key):
-    for base in cls.__mro__:
-        if key in base.__dict__:
-            return base.__dict__[key]
-    return ""
-def panel_tree(cls):
-    found = []
-    for child in cls.__subclasses__():
-        found.append(child)
-        found.extend(panel_tree(child))
-    return found
+def clear_selection():
+    window, area, region = view_window()
+    with bpy.context.temp_override(window=window, area=area, region=region):
+        bpy.ops.object.select_all(action="DESELECT")
+    bpy.context.view_layer.objects.active = None
 def hide_item_panels():
-    for cls in panel_tree(bpy.types.Panel):
-        if not cls.__name__.startswith("OBJECT_PT_"):
-            continue
-        if cls.__name__ == "OBJECT_PT_context_object":
-            continue
-        if cls.is_registered:
-            bpy.utils.unregister_class(cls)
-    for cls in panel_tree(bpy.types.Panel):
-        if panel_value(cls, "bl_space_type") != "VIEW_3D":
-            continue
-        if panel_value(cls, "bl_region_type") != "UI":
-            continue
-        if panel_value(cls, "bl_category") != "Item":
-            continue
-        if panel_value(cls, "bl_idname") == "VIEW3D_PT_forgecad_live":
+    clear_selection()
+    pending = list(bpy.types.Panel.__subclasses__())
+    while pending:
+        cls = pending.pop()
+        pending.extend(cls.__subclasses__())
+        if cls.__name__ != "OBJECT_PT_transform":
             continue
         if cls.is_registered:
             bpy.utils.unregister_class(cls)
+    for window in bpy.context.window_manager.windows:
+        for area in window.screen.areas:
+            if area.type == "PROPERTIES":
+                area.type = "OUTLINER"
 def begin():
     def body():
         window, area, region = view_window()

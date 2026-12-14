@@ -45,7 +45,7 @@ class Config:
     HEAT_CAP, HEAT_PX, ARROW_PX = 2500, 8.0, 3.0
     ARROW_COLOR = (0.15, 0.45, 0.95, 1.0)
     BRICK_ALPHA, FLOOR_ALPHA = 0.35, 1.0
-    ARROW_STRIDE, ARROW_SEC, ARROW_MAX_M = 4, 0.07, 0.35
+    ARROW_STRIDE, ARROW_SEC, ARROW_MAX_M, ARROW_CAP = 4, 0.07, 0.35, 200
     ARROW_HEAD, ARROW_WING, ARROW_ALIGN = 0.3, 0.5, 0.9
     ARROW_EPS, AXIS_EPS, QUAT_EPS = 1e-8, 1e-8, 1e-8
     ARROW_REF, ARROW_ALT = (0.0, 0.0, 1.0), (1.0, 0.0, 0.0)
@@ -1593,6 +1593,8 @@ class Viewer:
         idx = idx[fast]
         if len(idx) == 0:
             return
+        if len(idx) > Config.ARROW_CAP:
+            idx = idx[::len(idx) // Config.ARROW_CAP][:Config.ARROW_CAP]
         origin = self._centres(lattice, idx, solid.shape)
         vel = velocity.reshape(-1, 3)[idx] * lattice.ul
         mag = np.linalg.norm(vel, axis=1)

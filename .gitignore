@@ -11,6 +11,5 @@ __pycache__/
 !README.md
 !AGENTS.md
 !examples/*.json
-!forgecad/*.py
 !parts/*.json
-!scripts/*.py
+!forgecad.py

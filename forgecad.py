@@ -1338,6 +1338,7 @@ class Viewer:
             obj.rotation_quaternion = box.rotation
             if part.shape == "box":
                 solids.objects.link(obj)
+                obj.lineart.usage = "INCLUDE"
         for hole in build.holes:
             pipe = named[hole.pipe]
             verts, faces = prism(
@@ -1425,9 +1426,19 @@ class Viewer:
                 space.region_3d.view_location = view[:3]
                 space.region_3d.view_rotation = view[3:7]
                 space.region_3d.view_distance = view[7]
+                self._line_camera(space.region_3d.view_matrix.inverted())
         scene = bpy.context.scene
         scene.view_settings.view_transform = "AgX"
         scene.view_settings.look = "None"
+    def _line_camera(self, matrix):
+        if "line" in bpy.data.objects:
+            cam = bpy.data.objects["line"]
+        else:
+            data = bpy.data.cameras.new("line")
+            cam = bpy.data.objects.new("line", data)
+            bpy.context.scene.collection.objects.link(cam)
+        cam.matrix_world = matrix
+        bpy.context.scene.camera = cam
     def bind(self, lattice):
         self.floor_lo = (lattice.lo_mm[0] / Config.MM, lattice.lo_mm[1] / Config.MM)
         self.floor_hi = (
@@ -1709,6 +1720,7 @@ class App:
         due = [Path(path) for frame_s, path in args.shot_at if int(frame_s) == frame]
         if not due:
             return
+        line_counts(frame)
         with view3d():
             bpy.ops.wm.redraw_timer(type="DRAW_WIN_SWAP", iterations=1)
             for path in due:
@@ -1778,8 +1790,24 @@ def guard(fn):
         except Exception:
             _die()
     return wrapped
+def line_counts(frame):
+    with view3d():
+        bpy.ops.wm.redraw_timer(type="DRAW_WIN_SWAP", iterations=1)
+    graph = bpy.context.evaluated_depsgraph_get()
+    scene = bpy.context.scene
+    for name in ("visible", "hidden"):
+        obj = bpy.data.objects[name].evaluated_get(graph)
+        layer = obj.data.layers["ink"]
+        drawn = layer.get_frame_at(scene.frame_current) or layer.current_frame()
+        count = len(drawn.drawing.strokes) if drawn else 0
+        text = f"LINEART name={name} frame={frame} strokes={count}"
+        print(text, flush=True)
+        APP.log.write(text + "\n")
+    APP.log.flush()
 def _finish():
     dismiss_splash()
+    frame = bpy.context.scene.frame_current
+    line_counts(frame)
     if args.shot:
         args.shot.parent.mkdir(parents=True, exist_ok=True)
         bpy.ops.screen.screenshot(filepath=str(args.shot.resolve()), check_existing=False)

@@ -13,7 +13,7 @@ from forgecad.quat import as_unit, from_to, mul, rotate, turn, yaw
 
 
 def attach(build, align):
-    spec = build.raw.get("scan")
+    spec = build.scan
     if not spec:
         return None
     started = time.perf_counter()

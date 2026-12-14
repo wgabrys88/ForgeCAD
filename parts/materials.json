@@ -112,5 +112,23 @@
       "hot_C": "Red-hot coke reference for full reaction rate https://www.eng.nipponsteel.com/files/co/upload/en/news/release_20220711_en.pdf#page=2",
       "rate": "Assumed first-order oxygen removal rate in 1/s at hot_C, a 10 ms time scale for visualization."
     }
+  },
+  "soil": {
+    "density": 1650,
+    "k": 0.264,
+    "cp": 795,
+    "emissivity": 0.92,
+    "roughness": 0.95,
+    "metallic": 0.0,
+    "max_C": null,
+    "comment": {
+      "density": "kg/m³, dry sandy soil. Thermtest materials database, soil sandy dry. https://thermtest.com/thermal-resources/materials-database",
+      "k": "W/(m K), same Thermtest row, soil sandy dry.",
+      "cp": "J/(kg K), same Thermtest row, soil sandy dry.",
+      "emissivity": "Dry soil at 20 °C, total spectrum, 0.92. FLIR emissivity tables, table 22.1. https://support.flir.com/docdownload/assets/web/27eh/en-us/T505002.xml.html Engineering Toolbox lists soil as 0.90–0.95. https://www.engineeringtoolbox.com/emissivity-coefficients-d_447.html",
+      "roughness": "Loose yard surface, diffuse.",
+      "metallic": "Dielectric mineral soil.",
+      "max_C": "Not a structural material. The height map is the ground around the build."
+    }
   }
 }

@@ -143,26 +143,50 @@ def _lump(obj, mm, wavelength):
     mesh.free()
 
 
+def _height_mesh(entry):
+    """Samples in the box frame. The object origin is the box centre, like every other part."""
+    pitch = entry.part.raw["pitch_mm"] / 1000.0
+    rows = entry.part.raw["heights_mm"]
+    width = len(rows[0])
+    cx, cy, cz = entry.dx / 2000.0, entry.dy / 2000.0, entry.dz / 2000.0
+    verts = [((i + 0.5) * pitch - cx, (j + 0.5) * pitch - cy, h / 1000.0 - cz)
+             for j, row in enumerate(rows) for i, h in enumerate(row)]
+    faces = [(a, a + 1, a + width + 1, a + width)
+             for j in range(len(rows) - 1) for i in range(width - 1) for a in (j * width + i,)]
+    mesh = bpy.data.meshes.new(entry.name)
+    mesh.from_pydata(verts, [], faces)
+    for poly in mesh.polygons:
+        poly.use_smooth = False
+    mesh.update()
+    obj = bpy.data.objects.new(entry.name, mesh)
+    bpy.context.scene.collection.objects.link(obj)
+    return obj
+
+
 def build_scene(build):
     scene = bpy.context.scene
     scene.unit_settings.system = "METRIC"
     scene.unit_settings.length_unit = "MILLIMETERS"
     for entry in build.boxes:
-        rings = ()
-        if entry.part.shape == "tube":
-            d, b = entry.dx, entry.part.raw["inner_mm"]
-            rings = ((d, -1), (d, 1), (b, 1), (b, -1))
-        obj = _mesh(entry, rings)
-        if entry.part.shape == "porous":
-            mesh = bmesh.new()
-            mesh.from_mesh(obj.data)
-            bmesh.ops.subdivide_edges(mesh, edges=list(mesh.edges), cuts=config.BED_SURFACE_CUTS, use_grid_fill=True)
-            mesh.to_mesh(obj.data)
-            mesh.free()
-            lump = entry.part.material.raw.get("lump_mm")
-            if lump:
-                _lump(obj, float(lump), float(entry.part.material.raw.get("diameter") or 0.015))
-        obj.location = tuple(c / 1000 for c in entry.centre)
+        if entry.part.shape == "heightmap":
+            obj = _height_mesh(entry)
+            obj.location = tuple(c / 1000 for c in entry.centre)
+        else:
+            rings = ()
+            if entry.part.shape == "tube":
+                d, b = entry.dx, entry.part.raw["inner_mm"]
+                rings = ((d, -1), (d, 1), (b, 1), (b, -1))
+            obj = _mesh(entry, rings)
+            if entry.part.shape == "porous":
+                mesh = bmesh.new()
+                mesh.from_mesh(obj.data)
+                bmesh.ops.subdivide_edges(mesh, edges=list(mesh.edges), cuts=config.BED_SURFACE_CUTS, use_grid_fill=True)
+                mesh.to_mesh(obj.data)
+                mesh.free()
+                lump = entry.part.material.raw.get("lump_mm")
+                if lump:
+                    _lump(obj, float(lump), float(entry.part.material.raw.get("diameter") or 0.015))
+            obj.location = tuple(c / 1000 for c in entry.centre)
         obj.rotation_mode = "QUATERNION"
         obj.rotation_quaternion = entry.rotation
         group = build.groups.get(entry.group)

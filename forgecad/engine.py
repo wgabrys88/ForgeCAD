@@ -412,11 +412,12 @@ class Engine:
         axes = [[rotate(e.rotation, (float(k == 0), float(k == 1), float(k == 2))) for k in range(3)] for e in b]
         v3 = lambda rows: wp.array(rows, dtype=wp.vec3)
         wp.launch(k_voxel, self.cells, [wp.vec3i(*self.n), wp.vec3(*(self.lo_mm / 1000)), self.dx, len(b), v3([[c / 1000 for c in e.centre] for e in b]),
-                  v3([a[0] for a in axes]), v3([a[1] for a in axes]), v3([a[2] for a in axes]), v3([[e.dx / 2000, e.dy / 2000, e.dz / 2000] if e.part.shape != "tube" else [0]*3 for e in b]),
+                  v3([a[0] for a in axes]), v3([a[1] for a in axes]), v3([a[2] for a in axes]), v3([[e.dx / 2000, e.dy / 2000, e.dz / 2000] if e.part.shape not in ("tube", "heightmap") else [0, 0, 0] for e in b]),
                   self.solid, v3(self.vlin), v3(self.omg), self.ul, self.uwall, self.ids, self.owner, self.mat])
         new = self.solid.numpy()
         if self.tubes:
             self._channels()
+        self._heightmaps()
         self.eps = self.void[self.owner.numpy()]
         self.porosity.assign(self.eps)
         new[:] = self.eps == 0
@@ -486,6 +487,50 @@ class Engine:
         self.flux = wp.zeros(len(tips), dtype=wp.vec3)
         self.inlet.assign(inlet)
         self.jet.assign(jet)
+        self.owner.assign(owner)
+        self.mat.assign(self.ids.numpy()[owner])
+
+    def _heightmaps(self):
+        """Fill air under a height map. Cells already owned by another part stay as they are."""
+        maps = [(i, e) for i, e in enumerate(self.build.boxes, 1) if e.part.shape == "heightmap"]
+        if not maps:
+            return
+        owner = self.owner.numpy()
+        nx, ny, nz = (int(v) for v in self.n)
+        cx = self.lo_mm[0] + (np.arange(nx) + 0.5) * self.dx_mm
+        cy = self.lo_mm[1] + (np.arange(ny) + 0.5) * self.dx_mm
+        cz = self.lo_mm[2] + (np.arange(nz) + 0.5) * self.dx_mm
+        for index, entry in maps:
+            pitch = float(entry.part.raw["pitch_mm"])
+            field = np.asarray(entry.part.raw["heights_mm"], np.float32)
+            rows, cols = field.shape
+            fx = (cx - entry.x) / pitch - 0.5
+            fy = (cy - entry.y) / pitch - 0.5
+            i0 = np.floor(fx).astype(int)
+            j0 = np.floor(fy).astype(int)
+            valid_x = (i0 >= 0) & (i0 < cols - 1)
+            valid_y = (j0 >= 0) & (j0 < rows - 1)
+            if not valid_x.any() or not valid_y.any():
+                continue
+            tx = fx[valid_x] - i0[valid_x]
+            ty = fy[valid_y] - j0[valid_y]
+            ii, jj = i0[valid_x], j0[valid_y]
+            h00 = field[np.ix_(jj, ii)]
+            h10 = field[np.ix_(jj, ii + 1)]
+            h01 = field[np.ix_(jj + 1, ii)]
+            h11 = field[np.ix_(jj + 1, ii + 1)]
+            height = ((1 - ty)[:, None] * ((1 - tx) * h00 + tx * h10) + ty[:, None] * ((1 - tx) * h01 + tx * h11))
+            xs = np.flatnonzero(valid_x)
+            ys = np.flatnonzero(valid_y)
+            for ky, y in enumerate(ys):
+                for kx, x in enumerate(xs):
+                    top = entry.z + float(height[ky, kx])
+                    for z, centre in enumerate(cz):
+                        if centre >= top:
+                            break
+                        flat = x + nx * (y + ny * z)
+                        if owner[flat] == 0:
+                            owner[flat] = index
         self.owner.assign(owner)
         self.mat.assign(self.ids.numpy()[owner])
 

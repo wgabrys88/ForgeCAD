@@ -9,5 +9,18 @@
       {"t": 5, "speed": 10, "direction": [0, 1, 0]},
       {"t": 10, "speed": 10, "direction": [0, 1, 0]}
     ]
-  }
+  },
+  "boxes": [
+    {
+      "name": "ground",
+      "part": "../parts/terrain.json",
+      "x": -840,
+      "y": -600,
+      "z": 0,
+      "dx": 2040,
+      "dy": 1560,
+      "dz": 150,
+      "color": "#6e5b45"
+    }
+  ]
 }

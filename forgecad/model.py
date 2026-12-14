@@ -120,12 +120,15 @@ class Build:
             layers.insert(0, (src.parent, _read(src)))
 
         parts, groups, entries = {}, {}, {}
+        self.scan = None
         for base, data in layers:
             if "materials" in data:
                 catalog = _read(base / data["materials"])
                 self.materials = {key: Material(i, key, props) for i, (key, props) in enumerate(catalog.items())}
             if "gas" in data:
                 gas = data["gas"]
+            if "scan" in data:
+                self.scan = data["scan"]
             groups.update(data.get("groups", {}))
             for name, changes in data.get("overrides", {}).items():
                 entries[name][0].update(changes)

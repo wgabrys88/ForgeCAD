@@ -408,7 +408,7 @@ class Live:
         region = next(r for r in area.regions if r.type == "WINDOW")
         with bpy.context.temp_override(window=win, area=area, region=region):
             for e in self.engine.build.boxes:
-                if e.part.shape == "porous":
+                if e.part.shape in ("porous", "heightmap"):
                     continue
                 obj = bpy.data.objects[e.name]
                 for other in bpy.context.view_layer.objects:

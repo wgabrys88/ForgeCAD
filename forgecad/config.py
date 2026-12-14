@@ -2,9 +2,9 @@
 
 WARP_DEVICE = "cuda:0"
 WIND_CELL_MM = 40.0          # voxel size (--cell MM overrides)
-REFERENCE_MS = 5.0           # numerical scale, independent of imposed wind
+REFERENCE_MS = 5.0           # lattice scale without wind keyframes; a schedule scales to its fastest speed
 WIND_MS = 5.0
-WIND_DIRECTION = (-1, 0, 0)  # horizontal cardinal direction
+WIND_DIRECTION = (-1, 0, 0)  # fallback when the build has no wind keyframes
 GROUND_Z_MM = 0.0
 SIZE_TOL_MM = 0.01
 DEFAULT_COLOR = "#e9b48a"
@@ -68,7 +68,7 @@ TEMP_PALETTE = (
     (2600, 2.5, 2.4, 1.8),
 )
 PANEL_SCALE = 0.74
-SHEET_DELTA_C = 5.0
+HEAT_MARK_C = 350.0        # first orange stop of TEMP_PALETTE; cooler gas stays in the log
 BED_SURFACE_CUTS = 13
 SCAN_DECIMATE = 0.15
 SCAN_COARSE_RING = 1.5

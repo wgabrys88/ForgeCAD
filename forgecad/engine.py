@@ -19,6 +19,38 @@ W = [1 / 3] + [1 / 18] * 6 + [1 / 36] * 12
 OPP = [C.index(tuple(-v for v in c)) for c in C]
 
 
+def _unit(direction):
+    vector = np.asarray(direction, float)
+    return vector / np.linalg.norm(vector)
+
+
+def wind_velocity(keys, t):
+    """Free-stream m/s at simulated time. Cosine blend, then the direction is renormalised."""
+    if t <= keys[0]["t"]:
+        return keys[0]["speed"] * _unit(keys[0]["direction"])
+    if t >= keys[-1]["t"]:
+        return keys[-1]["speed"] * _unit(keys[-1]["direction"])
+    for earlier, later in zip(keys, keys[1:]):
+        if t <= later["t"]:
+            span = later["t"] - earlier["t"]
+            blend = 0.0 if span == 0.0 else (t - earlier["t"]) / span
+            ease = 0.5 - 0.5 * math.cos(math.pi * blend)
+            direction = (1.0 - ease) * _unit(earlier["direction"]) + ease * _unit(later["direction"])
+            return ((1.0 - ease) * earlier["speed"] + ease * later["speed"]) * direction / np.linalg.norm(direction)
+
+
+def _swings(keys):
+    """True when the schedule is not one cardinal horizontal direction."""
+    axes = []
+    for key in keys:
+        direction = np.asarray(key["direction"], float)
+        horizontal = np.abs(direction[:2])
+        if horizontal[0] > 1e-8 and horizontal[1] > 1e-8:
+            return True
+        axes.append((horizontal[0] > 1e-8, horizontal[1] > 1e-8, np.sign(direction[0]), np.sign(direction[1])))
+    return len(set(axes)) > 1
+
+
 @wp.func
 def feq_in(q: int, uin: wp.vec3, cx: wp.array(dtype=int), cy: wp.array(dtype=int), cz: wp.array(dtype=int), w: wp.array(dtype=float)):
     cu = wp.dot(wp.vec3(float(cx[q]), float(cy[q]), float(cz[q])), uin)
@@ -50,7 +82,7 @@ def k_voxel(n: wp.vec3i, lo: wp.vec3, dx: float, ne: int, cen: wp.array(dtype=wp
 
 @wp.kernel
 def k_step(n: wp.vec3i, f: wp.array(dtype=float), g: wp.array(dtype=float), solid: wp.array(dtype=int), sfull: wp.array(dtype=float),
-           spres: wp.array(dtype=float), tau0: float, cs: float, uin: wp.vec3, outlet: int, avg: int, acc: wp.array(dtype=wp.vec4), uu: wp.array(dtype=wp.vec3),
+           spres: wp.array(dtype=float), tau0: float, cs: float, uin: wp.vec3, far: int, avg: int, acc: wp.array(dtype=wp.vec4), uu: wp.array(dtype=wp.vec3),
            cx: wp.array(dtype=int), cy: wp.array(dtype=int), cz: wp.array(dtype=int), w: wp.array(dtype=float), opp: wp.array(dtype=int),
            uwall: wp.array(dtype=wp.vec3), live_rho: wp.array(dtype=float), T: wp.array(dtype=float), gas: wp.vec4, gravity: float,
            resistance: wp.array(dtype=wp.vec2), mat: wp.array(dtype=int), porosity: wp.array(dtype=float),
@@ -76,17 +108,36 @@ def k_step(n: wp.vec3i, f: wp.array(dtype=float), g: wp.array(dtype=float), soli
         v = float(0.0)
         if c < 0:
             v = f[opp[q] * nn + i]
-        elif (outlet == 1 and a < 0) or (outlet == -1 and a >= n[0]) or (outlet == n[0] and b < 0) or (outlet == -n[0] and b >= n[1]):
-            v = f[q * nn + i + outlet]
-        elif a < 0 or a >= n[0] or b < 0 or b >= n[1] or c >= n[2]:
-            v = feq_in(q, uin, cx, cy, cz, w)
         else:
-            j = a + n[0] * (b + n[1] * c)
-            if solid[j] == 1:
-                uw = uwall[j]
-                v = f[opp[q] * nn + i] + 6.0 * w[q] * (float(cx[q]) * uw[0] + float(cy[q]) * uw[1] + float(cz[q]) * uw[2])
+            # A fixed cardinal wind keeps one outlet face. A schedule that swings uses equilibrium
+            # on every open face, because moving that outlet made the run NaN as the old downstream face closed.
+            ax = wp.abs(uin[0])
+            ay = wp.abs(uin[1])
+            stride = int(0)
+            strength = float(0.0)
+            if far == 0 and a < 0 and uin[0] < 0.0 and ax >= ay:
+                stride = 1
+                strength = ax
+            if far == 0 and a >= n[0] and uin[0] > 0.0 and ax >= ay and ax > strength:
+                stride = -1
+                strength = ax
+            if far == 0 and b < 0 and uin[1] < 0.0 and ay > ax:
+                stride = n[0]
+                strength = ay
+            if far == 0 and b >= n[1] and uin[1] > 0.0 and ay > ax and ay > strength:
+                stride = -n[0]
+                strength = ay
+            if strength > 0.0:
+                v = f[q * nn + i + stride]
+            elif a < 0 or a >= n[0] or b < 0 or b >= n[1] or c >= n[2]:
+                v = feq_in(q, uin, cx, cy, cz, w)
             else:
-                v = f[q * nn + j]
+                j = a + n[0] * (b + n[1] * c)
+                if solid[j] == 1:
+                    uw = uwall[j]
+                    v = f[opp[q] * nn + i] + 6.0 * w[q] * (float(cx[q]) * uw[0] + float(cy[q]) * uw[1] + float(cz[q]) * uw[2])
+                else:
+                    v = f[q * nn + j]
         # Net populations crossing a link conserve mass even beside cutouts and moving walls.
         if T and q != 0 and c >= 0:
             net = v - f[opp[q] * nn + i]
@@ -256,6 +307,10 @@ class Engine:
         self.device = wp.get_device(config.WARP_DEVICE)
         wp.set_device(self.device)
         self.build = load_build(build_path)
+        spec = self.build.raw.get("wind") if wind else None
+        self.wind_keys = spec["keyframes"] if spec else None
+        self.swings = bool(self.wind_keys) and _swings(self.wind_keys)
+        self.scale_ms = max(float(key["speed"]) for key in self.wind_keys) if self.wind_keys else config.REFERENCE_MS
         b = [e for e in self.build.boxes if not e.dynamic]
         pad = config.GRID_PAD_MM
         centres = np.array([e.centre for e in b])
@@ -267,32 +322,30 @@ class Engine:
             m, s = config.CALM_MARGIN_MM.copy(), config.CALM_SPONGE_MM
             top = max(e.z + e.dz for e in self.build.boxes)
             m["top"] = max(m["top"], top - bhi[2] + dx)
-        direction = np.array(config.WIND_DIRECTION)
-        left = np.where(direction < 0, m["down"], np.where(direction > 0, m["up"], m["side"]))
-        right = np.where(direction > 0, m["down"], np.where(direction < 0, m["up"], m["side"]))
-        right[2] = m["top"]
+        if self.swings:
+            left = np.array([m["down"], m["down"], 0.0])
+            right = np.array([m["down"], m["down"], m["top"]], float)
+        else:
+            direction = np.array(config.WIND_DIRECTION, float)
+            left = np.where(direction < 0, m["down"], np.where(direction > 0, m["up"], m["side"]))
+            right = np.where(direction > 0, m["down"], np.where(direction < 0, m["up"], m["side"]))
+            right[2] = m["top"]
         lo = np.floor((blo - left - s - pad) / dx) * dx
         lo[2] = config.GROUND_Z_MM
         self.n = np.ceil((bhi + right + s + pad - lo) / dx).astype(int)
         self.lo_mm, self.dx_mm, self.dx = lo, dx, dx / 1000
         self.cells = int(self.n.prod())
-        self.dt = config.U_LB * self.dx / config.REFERENCE_MS
+        self.dt = config.U_LB * self.dx / self.scale_ms
         self.ul = self.dx / self.dt
         self.tau0 = 0.5 + 3 * config.NU_AIR * self.dt / self.dx ** 2
-        self.uin = direction * (config.WIND_MS / self.ul if wind else 0)
-        self.outlet = int(-direction[0] - self.n[0] * direction[1]) if wind else 0
+        if self.wind_keys:
+            self.uin = wind_velocity(self.wind_keys, 0.0) / self.ul
+        else:
+            self.uin = np.array(config.WIND_DIRECTION, float) * (config.WIND_MS / self.ul if wind else 0.0)
         self.done = wp.Event()
         ft = int(self.n[0] / config.U_LB)
         self.spin = int(config.SPIN_FT * ft)
-        nx, ny, nz = self.n
-        Z, Y, X = np.meshgrid(*[np.arange(k, dtype=float) for k in (nz, ny, nx)], indexing="ij")
-        ns = s / dx
-        ramp = lambda d: config.SPONGE_MAX * np.clip(1 - d / ns, 0, 1) ** 2
-        distances = [X, nx - 1 - X, Y, ny - 1 - Y, nz - 1 - Z]
-        boundary = {1: 0, -1: 1, nx: 2, -nx: 3}
-        pressure = ramp(distances.pop(boundary[self.outlet])) if wind else ramp(np.minimum.reduce(distances))
-        self.spres = wp.array(pressure.ravel(), dtype=float)
-        self.sfull = wp.array(ramp(np.minimum.reduce(distances)).ravel(), dtype=float) if wind else wp.zeros(self.cells, dtype=float)
+        self._sponges(self.uin)
         self.cx, self.cy, self.cz = (wp.array([c[k] for c in C], dtype=int) for k in range(3))
         self.w, self.opp = wp.array(W, dtype=float), wp.array(OPP, dtype=int)
         self.solid = wp.zeros(self.cells, dtype=int)
@@ -325,8 +378,6 @@ class Engine:
         self.ports = {}
         self.jet = wp.zeros(self.cells, dtype=wp.vec3)
         self.enthalpy = wp.zeros(self.cells, dtype=float)
-        self.trace = False
-        self._pre = None
         self.set_geometry({})
         cu = np.asarray(C) @ self.uin
         feq = (np.array(W) * (1 + 3 * cu + 4.5 * cu**2 - 1.5 * self.uin.dot(self.uin))).astype(np.float32)
@@ -438,57 +489,6 @@ class Engine:
         self.owner.assign(owner)
         self.mat.assign(self.ids.numpy()[owner])
 
-    def density_probe(self, frame):
-        """The least dense fluid cell, and the last substep that produced it."""
-        rho = self.live_rho.numpy()
-        solid = self.solid.numpy()
-        i = int(rho.argmin())
-        nx, ny, nz = (int(v) for v in self.n)
-        x, y, z = i % nx, (i // nx) % ny, i // (nx * ny)
-        pos = self.lo_mm + (np.array([x, y, z]) + 0.5) * self.dx_mm
-        neighbours = 0
-        for link in C[1:]:
-            a, b, c = x + link[0], y + link[1], z + link[2]
-            if 0 <= a < nx and 0 <= b < ny and 0 <= c < nz and solid[a + nx * (b + ny * c)] == 0:
-                neighbours += 1
-        owner = int(self.owner.numpy()[i])
-        name = self.build.boxes[owner - 1].name if owner else "gas"
-        inlet = float(self.inlet.numpy()[i])
-        streamed, sponge, pressure = self._one_step(i, x, y, z, solid, nx, ny, nz)
-        return (f"RHO frame={frame} index={i} x_mm={pos[0]:.2f} y_mm={pos[1]:.2f} z_mm={pos[2]:.2f} "
-                f"porosity={float(self.eps[i]):.4f} owner={owner} owner_name={name} solid={int(solid[i])} fluid_neighbours={neighbours}/18 "
-                f"rho={float(rho[i]):.7f} inlet={inlet:.6g} stream_sum={streamed:.7f} sponge={sponge:.6g} pressure={pressure:.6g}")
-
-    def _one_step(self, i, x, y, z, solid, nx, ny, nz):
-        pre = self._pre
-        if pre is None:
-            return float("nan"), float("nan"), float("nan")
-        nn = self.cells
-        uin = np.asarray(self.uin, dtype=float)
-        uwall = self.uwall.numpy()
-        total = 0.0
-        for q, link in enumerate(C):
-            a, b, c = x - link[0], y - link[1], z - link[2]
-            if c < 0:
-                v = pre[OPP[q] * nn + i]
-            elif ((self.outlet == 1 and a < 0) or (self.outlet == -1 and a >= nx) or (self.outlet == nx and b < 0) or (self.outlet == -nx and b >= ny)):
-                v = pre[q * nn + i + self.outlet]
-            elif a < 0 or a >= nx or b < 0 or b >= ny or c >= nz:
-                cu = float(np.dot(link, uin))
-                v = W[q] * (1.0 + 3.0 * cu + 4.5 * cu * cu - 1.5 * float(np.dot(uin, uin)))
-            else:
-                j = a + nx * (b + ny * c)
-                if solid[j] == 1:
-                    uw = uwall[j]
-                    v = pre[OPP[q] * nn + i] + 6.0 * W[q] * (link[0] * uw[0] + link[1] * uw[1] + link[2] * uw[2])
-                else:
-                    v = pre[q * nn + j]
-            total += float(v)
-        full = float(self.sfull.numpy()[i])
-        relax = float(self.spres.numpy()[i])
-        gap = 1.0 - total
-        return total, (full + relax) * gap, relax * gap
-
     def port_metrics(self):
         metrics = {}
         if self.tubes:
@@ -526,18 +526,46 @@ class Engine:
         wp.launch(k_refill, len(freed), [wp.vec3i(*self.n), wp.array(freed, dtype=int), wp.array(prev, dtype=int), self.uu, self.f, self.g,
                   self.cx, self.cy, self.cz, self.w])
 
+    def _sponges(self, uin):
+        """Pressure sponge on faces the wind leaves through, velocity sponge on the other open faces."""
+        nx, ny, nz = (int(v) for v in self.n)
+        z, y, x = np.meshgrid(*[np.arange(k, dtype=float) for k in (nz, ny, nx)], indexing="ij")
+        thickness = (config.SPONGE_MM if self.wind else config.CALM_SPONGE_MM) / self.dx_mm
+        ramp = lambda d: config.SPONGE_MAX * np.clip(1 - d / thickness, 0, 1) ** 2
+        dist = [x, nx - 1 - x, y, ny - 1 - y, nz - 1 - z]
+        if not self.wind:
+            pressure = ramp(np.minimum.reduce(dist))
+            full = np.zeros(self.cells, np.float32)
+        elif self.swings:
+            edge = ramp(np.minimum.reduce(dist))
+            pressure, full = edge, edge
+        else:
+            ux, uy = float(uin[0]), float(uin[1])
+            ax, ay = abs(ux), abs(uy)
+            leaves = (ux < 0.0 and ax >= ay, ux > 0.0 and ax >= ay, uy < 0.0 and ay > ax, uy > 0.0 and ay > ax)
+            outflow = [dist[i] for i, flag in enumerate(leaves) if flag]
+            inflow = [dist[i] for i, flag in enumerate(leaves) if not flag]
+            inflow.append(dist[4])
+            pressure = ramp(np.maximum.reduce(outflow))
+            full = ramp(np.minimum.reduce(inflow))
+        self.spres = wp.array(np.ascontiguousarray(pressure, np.float32).ravel(), dtype=float)
+        self.sfull = wp.array(np.ascontiguousarray(full, np.float32).ravel(), dtype=float)
+
     def advance(self, steps: int):
+        if self.wind_keys:
+            uin = wind_velocity(self.wind_keys, self.steps * self.dt) / self.ul
+            if not np.allclose(uin, self.uin):
+                self.uin = uin
+                if not self.swings:
+                    self._sponges(uin)
         if float(np.max(np.abs(self.vlin))) <= config.WALL_EPS and float(np.max(np.abs(self.omg))) <= config.WALL_EPS:
             self.uwall.zero_()
         n = wp.vec3i(*self.n)
         if self.tubes:
             self.frame_steps = steps
             self.flux.zero_()
-        self._pre = None
         for step in range(steps):
-            if self.trace and step == steps - 1:
-                self._pre = self.f.numpy()
-            wp.launch(k_step, self.cells, [n, self.f, self.g, self.solid, self.sfull, self.spres, self.tau0, config.CS, wp.vec3(*self.uin), self.outlet,
+            wp.launch(k_step, self.cells, [n, self.f, self.g, self.solid, self.sfull, self.spres, self.tau0, config.CS, wp.vec3(*self.uin), int(self.swings),
                       int(self.wind and self.steps >= self.spin), self.acc, self.uu, self.cx, self.cy, self.cz, self.w, self.opp, self.uwall, self.live_rho,
                       self.thermal.T if self.thermal else None, self.gas, (config.GRAVITY_MS2 if self.gravity else 0.0) * self.dt / self.ul,
                       self.resistance, self.mat, self.porosity, self.inlet, self.dt / self.dx**3, self.meter, self.flux,

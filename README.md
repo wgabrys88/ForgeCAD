@@ -45,7 +45,7 @@ Close Blender before each launch, run one simulation at a time, and start from t
 
 | Option | Effect |
 |---|---|
-| `--wind` | Ambient wind from the configuration. |
+| `--wind` | Ambient wind. A build with `wind.keyframes` (`t`, `speed`, `direction`) uses that schedule on the simulated clock. Otherwise the wind comes from the configuration. |
 | `--gravity` | Gravity: rigid bodies for `dynamic` entries and every other gravity effect. |
 | `--blower` | Inject the flow specified by each connected source. |
 | `--heat` | Temperatures, conduction and advection. |
@@ -54,6 +54,7 @@ Close Blender before each launch, run one simulation at a time, and start from t
 | `--start` | Start immediately. |
 | `--stop-at N` | Save results and exit at frame N. Any runtime error ends Blender with a non-zero exit code. |
 | `--shot PATH` | Save a screenshot of the window before exit. |
+| `--shot-at FRAME PATH` | Save a screenshot at that frame. Repeat the option for several frames. |
 | `--still PATH` | Also save a Cycles GPU still. |
 | `--gpu CUDA\|OPTIX` | Device for that still. Default `CUDA`. |
 | `--view x y z qw qx qy qz distance` | Override the initial camera (metres, quaternion w x y z). |

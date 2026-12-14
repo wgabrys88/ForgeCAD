@@ -27,6 +27,7 @@ parser.add_argument("--cell", type=float, default=config.WIND_CELL_MM)
 parser.add_argument("--view", type=float, nargs=8, default=config.LIVE_VIEW)
 parser.add_argument("--stop-at", type=int)
 parser.add_argument("--shot", type=Path)
+parser.add_argument("--shot-at", nargs=2, action="append", default=[], metavar=("FRAME", "PATH"))
 parser.add_argument("--align", action="store_true")
 parser.add_argument("--still", type=Path)
 parser.add_argument("--gpu", choices=("CUDA", "OPTIX"), default="CUDA")
@@ -225,8 +226,6 @@ class Live:
         n = int(self.carry / w.dt)
         self.carry -= n * w.dt
         self.tick = time.perf_counter()
-        upcoming = bpy.context.scene.frame_current
-        w.trace = upcoming in (1, 24)
         self.simulated = self.geometry()
         w.set_geometry(self.simulated)
         w.advance(n)
@@ -261,7 +260,7 @@ class Live:
         w = self.engine
         speed = np.linalg.norm(u, axis=-1)
         if w.thermal:
-            show = (~solid) & (w.temperature > config.AMBIENT_C + config.SHEET_DELTA_C)
+            show = (~solid) & (w.temperature > config.HEAT_MARK_C)
             score = np.where(show, w.temperature, -1.0)
         else:
             show = (~solid) & (speed * w.ul > config.MARKER_MIN_MS)
@@ -349,6 +348,12 @@ class Live:
         if args.gravity:
             for name in self.dyn:
                 status.append(f"{name}   z {bpy.data.objects[name].matrix_world.translation.z * 1000:.3f} mm")
+        if args.wind:
+            vel = np.asarray(w.uin, float) * w.ul
+            self.metrics["wind_ms"] = float(np.linalg.norm(vel))
+            self.metrics["wind_x"] = float(vel[0])
+            self.metrics["wind_y"] = float(vel[1])
+            status.append(f"wind {self.metrics['wind_ms']:.2f} m/s  ({vel[0]:+.2f}, {vel[1]:+.2f})")
         self.set_label(" | ".join(status))
         line = (f"STATUS frame={frame} steps={w.steps} sim_t={sim_t:.10f} gap={blender_t - sim_t:.10e} "
                 f"still={still} solid={w.solid_cells} cells={w.cells} rho_min={low:.7f} nan={nan} "
@@ -356,10 +361,6 @@ class Live:
         self.metrics.update({f"{name}.{key}": val for name, stats in self.regions.items() for key, val in stats.items()})
         line += "".join(f" {k}={v:.9g}" for k, v in self.metrics.items())
         print(line, flush=True)
-        if frame in (1, 24):
-            rho_line = w.density_probe(frame)
-            print(rho_line, flush=True)
-            self.log.write(rho_line + "\n")
         map_line = f"MAP ms={ms:.3f} wall={self.wall:.4f} field_ms={self.field_ms:.3f}"
         print(map_line, flush=True)
         self.log.write(line + "\n" + map_line + "\n")
@@ -382,7 +383,22 @@ class Live:
         if args.stop_at and frame >= args.stop_at:
             STATE["stop"] = True
             STATE["quit"] = True
+        self._shots(frame)
         self.log.flush()
+
+    def _shots(self, frame):
+        due = [Path(path) for frame_s, path in args.shot_at if int(frame_s) == frame]
+        if not due:
+            return
+        win = bpy.context.window_manager.windows[0]
+        area = next(a for a in win.screen.areas if a.type == "VIEW_3D")
+        region = next(r for r in area.regions if r.type == "WINDOW")
+        with bpy.context.temp_override(window=win, area=area, region=region):
+            bpy.ops.wm.redraw_timer(type="DRAW_WIN_SWAP", iterations=1)
+            for path in due:
+                path.parent.mkdir(parents=True, exist_ok=True)
+                bpy.ops.screen.screenshot(filepath=str(path.resolve()), check_existing=False)
+                print(f"SHOT frame={frame} path={path.as_posix()}", flush=True)
 
     def _bodies(self):
         scene = bpy.context.scene

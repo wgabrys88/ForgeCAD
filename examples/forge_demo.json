@@ -1,0 +1,13 @@
+{
+  "title": "Forge demo",
+  "include": "forge_full.json",
+  "note": "Wind comes in from the open end. A3 and A3' are the front bricks at x = 464, and the tuyere enters from x = -240, so the open side is +X and the velocity is (-1, 0, 0). From 3 s to 5 s the direction turns toward +Y, the W2 long wall, and then holds. 10 m/s is twice the 5 m/s configuration wind, so the lattice scale follows the fastest keyframe and the peak lattice speed stays at U_LB.",
+  "wind": {
+    "keyframes": [
+      {"t": 0, "speed": 10, "direction": [-1, 0, 0]},
+      {"t": 3, "speed": 10, "direction": [-1, 0, 0]},
+      {"t": 5, "speed": 10, "direction": [0, 1, 0]},
+      {"t": 10, "speed": 10, "direction": [0, 1, 0]}
+    ]
+  }
+}

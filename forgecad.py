@@ -24,7 +24,7 @@ class Config:
     NU_AIR, U_LB, CS = 1.5e-5, 0.05, 0.14
     MARGIN_MM = {"up": 650, "down": 1600, "side": 450, "top": 550}
     SPONGE_MM, SPONGE_MAX, SPIN_FT, DEAD = 300, 0.3, 5, 0.2
-    GROUND_MARGIN_MM, GROUND_THICK_MM, GRID_PAD_MM = 200.0, 100.0, 0.0
+    GROUND_MARGIN_MM, GROUND_THICK_MM, GRID_PAD_MM, CUT_PAD_MM = 200.0, 100.0, 0.0, 4.0
     POSE_POS_DIGITS, POSE_ROT_DIGITS, WALL_EPS = 1, 4, 1e-4
     LIVE_FPS, LIVE_TIMER_S, SHOT_DELAY_S, START_DELAY_S = 24, 0.02, 0.4, 3.0
     MARKER_MIN_MS = 0.025
@@ -259,7 +259,7 @@ PARTS = (
     Part("tube", STEEL, outer_mm=33.7, inner_mm=27.3, segments=48),
     Part("porous", COKE),
     Part("box", COKE, (46, 46, 46)),
-    Part("cone", SOIL))
+    Part("cone", SOIL, segments=48))
 BRICK_ROWS = (
     ("A1", 0, 0, 0, 114, 64, 230), ("B1", 116, 0, 0, 114, 64, 230),
     ("C1", 0, 0, 230, 230, 64, 114), ("D1", 0, 0, 344, 230, 64, 114),
@@ -303,7 +303,7 @@ E2_HOLE = (Hole("E2", "tuyere", 36),)
 def coke_bed(zone):
     return Box("bed", 20, 64, 64, 280, 230, 120, P_BED, zones=(zone,))
 LUMP = Box("lump", 266, 156, 1100, 46, 46, 46, P_LUMP, dynamic=True)
-MOUND = Box("mound", -686, 81, 0, 1300, 1300, 330, P_MOUND, clear=("pit",))
+MOUND = Box("mound", -740, -500, 0, 1820, 1360, 360, P_MOUND, clear=("pit",))
 DEMO_WIND = (
     Wind(0, 10, (-1, 0, 0)), Wind(3, 10, (-1, 0, 0)),
     Wind(5, 10, (0, 1, 0)), Wind(10, 10, (0, 1, 0)))
@@ -1255,6 +1255,42 @@ def prism(dx, dy, dz, segments, rings):
         faces.append(tuple(reversed(range(count))))
         faces.append(tuple(range(count, 2 * count)))
     return verts, faces
+def placed(verts, box):
+    centre = tuple(c / Config.MM for c in centre_of(box))
+    world = []
+    for vert in verts:
+        spun = rotate(box.rotation, vert)
+        world.append(tuple(centre[k] + spun[k] for k in range(3)))
+    return world
+def extent(verts):
+    cols = list(zip(*verts))
+    return tuple(v for pair in zip(map(min, cols), map(max, cols)) for v in pair)
+def separated(a, b):
+    return (
+        a[1] <= b[0] or b[1] <= a[0] or a[3] <= b[2] or b[3] <= a[2]
+        or a[5] <= b[4] or b[5] <= a[4])
+def cone_mesh(dx, dy, dz, segments, top_ratio):
+    count = segments
+    z0, z1 = -dz / (2.0 * Config.MM), dz / (2.0 * Config.MM)
+    rx, ry = dx / (2.0 * Config.MM), dy / (2.0 * Config.MM)
+    ring = [
+        (math.cos(math.tau * i / count) * rx, math.sin(math.tau * i / count) * ry)
+        for i in range(count)]
+    base = [(x, y, z0) for x, y in ring]
+    if top_ratio <= 0.0:
+        verts = base + [(0.0, 0.0, z1)]
+        faces = [(i, (i + 1) % count, count) for i in range(count)]
+        faces.append(tuple(reversed(range(count))))
+        return verts, faces
+    top = [(x * top_ratio, y * top_ratio, z1) for x, y in ring]
+    verts = base + top
+    faces = []
+    for i in range(count):
+        j = (i + 1) % count
+        faces.append((i, j, count + j, count + i))
+    faces.append(tuple(reversed(range(count))))
+    faces.append(tuple(range(count, 2 * count)))
+    return verts, faces
 def rgba_material(name, rgba):
     material = bpy.data.materials.new(name)
     material.diffuse_color = rgba
@@ -1304,31 +1340,43 @@ class Viewer:
         self.mesh_new = False
         self.color_new = False
         self.block_vbo = None
-        self.floor_ready = False
         self.arrow_pos = np.zeros((0, 3), np.float32)
         self.heat_pos = np.zeros((0, 3), np.float32)
         self.heat_color = np.zeros((0, 4), np.float32)
-        self.soil = tuple(MATERIAL_RGB[SOIL])
     def clear(self):
         for obj in list(bpy.data.objects):
             bpy.data.objects.remove(obj, do_unlink=True)
-    def add_mesh(self, name, verts, faces):
+    def add_mesh(self, name, verts, faces, shaded=False):
         data = bpy.data.meshes.new(name)
         data.from_pydata(verts, [], faces)
         data.update()
         obj = bpy.data.objects.new(name, data)
         bpy.context.scene.collection.objects.link(obj)
-        obj.display_type = "BOUNDS"
+        if shaded:
+            obj.data.materials.append(bpy.data.materials["soil"])
+        else:
+            obj.display_type = "BOUNDS"
         return obj
     def build(self, build):
         scene = bpy.context.scene
         scene.unit_settings.system = "METRIC"
         scene.unit_settings.length_unit = "MILLIMETERS"
+        rgba_material("soil", (*MATERIAL_RGB[SOIL], 1.0))
         solids = bpy.data.collections.new("solids")
         scene.collection.children.link(solids)
         named = {box.name: box for box in build.boxes}
         for box in build.boxes:
             part = PARTS[box.part]
+            if part.shape == "cone":
+                obj = self.add_mesh(
+                    box.name, *cone_mesh(box.dx, box.dy, box.dz, part.segments, box.top_ratio),
+                    shaded=True)
+                obj.location = tuple(c / Config.MM for c in centre_of(box))
+                obj.rotation_mode = "QUATERNION"
+                obj.rotation_quaternion = box.rotation
+                obj.lineart.usage = "OCCLUSION_ONLY"
+                self._cut(box, build)
+                continue
             if part.shape not in ("box", "tube"):
                 continue
             rings = ()
@@ -1355,6 +1403,42 @@ class Viewer:
             mod.solver = "EXACT"
             mod.object = cutter
         self.line_art(solids)
+    def _cut(self, mound, build):
+        pad = Config.CUT_PAD_MM
+        limit = extent(placed(prism(mound.dx, mound.dy, mound.dz, 0, ())[0], mound))
+        parts = []
+        for box in build.boxes:
+            if box is mound or PARTS[box.part].shape not in ("box", "tube"):
+                continue
+            probe = prism(box.dx, box.dy, box.dz, 0, ())
+            if separated(extent(placed(probe[0], box)), limit):
+                continue
+            grown = prism(box.dx + 2 * pad, box.dy + 2 * pad, box.dz + 2 * pad, 0, ())
+            parts.append((placed(grown[0], box), grown[1]))
+        for name in mound.clear:
+            region = next(item for item in build.regions if item.name == name)
+            grown = prism(
+                region.dx + 2 * pad, region.dy + 2 * pad, region.dz + 2 * pad, 0, ())
+            centre = (
+                (region.x + region.dx / 2) / Config.MM,
+                (region.y + region.dy / 2) / Config.MM,
+                (region.z + region.dz / 2) / Config.MM)
+            parts.append((
+                [tuple(centre[k] + vert[k] for k in range(3)) for vert in grown[0]], grown[1]))
+        if not parts:
+            return
+        verts, faces = [], []
+        for chunk, chunk_faces in parts:
+            base = len(verts)
+            verts.extend(chunk)
+            faces.extend(tuple(index + base for index in face) for face in chunk_faces)
+        cutter = self.add_mesh(mound.name + "_cut", verts, faces)
+        cutter.hide_render = True
+        cutter.hide_set(True)
+        mod = bpy.data.objects[mound.name].modifiers.new("Clear", "BOOLEAN")
+        mod.operation = "DIFFERENCE"
+        mod.solver = "FLOAT"
+        mod.object = cutter
     def line_art(self, solids):
         ink = bpy.data.materials.new("ink")
         bpy.data.materials.create_gpencil_data(ink)
@@ -1462,10 +1546,6 @@ class Viewer:
         cam.matrix_world = matrix
         bpy.context.scene.camera = cam
     def bind(self, lattice):
-        self.floor_lo = (lattice.lo_mm[0] / Config.MM, lattice.lo_mm[1] / Config.MM)
-        self.floor_hi = (
-            (lattice.lo_mm[0] + lattice.n[0] * lattice.dx_mm) / Config.MM,
-            (lattice.lo_mm[1] + lattice.n[1] * lattice.dx_mm) / Config.MM)
         bpy.types.SpaceView3D.draw_handler_add(self._draw_gpu, (), "WINDOW", "POST_VIEW")
     def show(self, lattice, velocity, solid):
         self._blocks(lattice)
@@ -1474,6 +1554,7 @@ class Viewer:
     def _blocks(self, lattice):
         if self.face_key != lattice.vox_key or not self.faces_ready:
             grid = lattice.owner.numpy().reshape(tuple(int(v) for v in lattice.n[::-1]))
+            grid[lattice.mat.numpy().reshape(grid.shape) == SOIL] = 0
             self.block_pos, self.face_cells = exposed_mesh(lattice.lo_mm, lattice.dx_mm, grid)
             self.face_key = lattice.vox_key
             self.faces_ready = True
@@ -1542,12 +1623,9 @@ class Viewer:
         self.heat_color = temperature_color(lattice.temperature.ravel()[idx], Config.FLOOR_ALPHA)
     def _draw_gpu(self):
         gpu.state.depth_test_set("LESS_EQUAL")
-        gpu.state.depth_mask_set(True)
-        gpu.state.blend_set("NONE")
-        gpu.state.face_culling_set("NONE")
-        self._draw_floor()
         gpu.state.depth_mask_set(False)
         gpu.state.blend_set("ALPHA")
+        gpu.state.face_culling_set("NONE")
         self._draw_blocks()
         gpu.state.depth_test_set("NONE")
         gpu.state.blend_set("NONE")
@@ -1555,24 +1633,6 @@ class Viewer:
         self._draw_heat()
         gpu.state.depth_mask_set(True)
         gpu.state.depth_test_set("NONE")
-    def _draw_floor(self):
-        if not self.floor_ready:
-            x0, y0 = self.floor_lo
-            x1, y1 = self.floor_hi
-            z = Config.GROUND_Z_MM / Config.MM
-            pos = np.array(
-                [[x0, y0, z], [x1, y0, z], [x1, y1, z], [x0, y0, z], [x1, y1, z], [x0, y1, z]],
-                np.float32)
-            fmt = gpu.types.GPUVertFormat()
-            fmt.attr_add(id="pos", comp_type="F32", len=3, fetch_mode="FLOAT")
-            vbo = gpu.types.GPUVertBuf(fmt, len(pos))
-            vbo.attr_fill("pos", pos)
-            self.floor_batch = gpu.types.GPUBatch(type="TRIS", buf=vbo)
-            self.floor_ready = True
-        shader = gpu.shader.from_builtin("UNIFORM_COLOR")
-        shader.bind()
-        shader.uniform_float("color", (*self.soil, Config.FLOOR_ALPHA))
-        self.floor_batch.draw(shader)
     def _draw_blocks(self):
         if len(self.block_pos) == 0:
             return
@@ -1745,6 +1805,8 @@ class App:
             return
         self.viewer.sync_line()
         bpy.context.view_layer.update()
+        if args.scan and "scan" in bpy.data.objects:
+            bpy.data.objects["scan"].hide_set(False)
         with view3d():
             bpy.ops.wm.redraw_timer(type="DRAW_WIN_SWAP", iterations=1)
             for path in due:
@@ -1758,7 +1820,7 @@ class App:
         with view3d():
             for box in self.lattice.boxes:
                 shape = PARTS[box.part].shape
-                if shape not in ("box", "tube"):
+                if shape not in ("box", "tube", "cone"):
                     continue
                 for other in bpy.context.view_layer.objects:
                     other.select_set(False)
@@ -1767,19 +1829,26 @@ class App:
                 bpy.context.view_layer.objects.active = obj
                 bpy.ops.rigidbody.object_add(type="ACTIVE" if box.dynamic else "PASSIVE")
                 body = obj.rigid_body
-                body.collision_shape = "MESH" if box.name in hosts or shape == "tube" else "BOX"
-                if body.collision_shape == "MESH":
+                mesh = shape in ("cone", "tube") or box.name in hosts
+                body.collision_shape = "MESH" if mesh else "BOX"
+                if mesh:
                     body.mesh_source = "FINAL"
                 body.restitution = Config.RESTITUTION
                 body.use_margin = Config.USE_MARGIN
-                if box.dynamic:
-                    body.mass = MATERIALS[PARTS[box.part].material].density * box.dx * box.dy * box.dz
+                volume = box.dx * box.dy * box.dz
+                if shape == "cone":
+                    volume = math.pi * volume / 12.0
+                if box.dynamic or shape == "cone":
+                    body.mass = MATERIALS[PARTS[box.part].material].density * volume
                     body.mass /= Config.MM ** 3
+                if box.dynamic:
                     body.linear_damping = Config.LINEAR_DAMPING
                     body.angular_damping = Config.ANGULAR_DAMPING
                     body.use_deactivation = Config.USE_DEACTIVATION
                     body.use_start_deactivated = Config.USE_START_DEACTIVATED
-            static = [box for box in self.lattice.boxes if not box.dynamic]
+            static = [
+                box for box in self.lattice.boxes
+                if not box.dynamic and PARTS[box.part].shape != "cone"]
             pad, thick = Config.GROUND_MARGIN_MM, Config.GROUND_THICK_MM
             x0, x1 = min(box.x for box in static) - pad, max(box.x + box.dx for box in static) + pad
             y0, y1 = min(box.y for box in static) - pad, max(box.y + box.dy for box in static) + pad
@@ -1795,7 +1864,9 @@ class App:
             ground.rigid_body.collision_shape = "BOX"
             ground.rigid_body.restitution = Config.RESTITUTION
             ground.rigid_body.use_margin = Config.USE_MARGIN
-            ground.display_type = "BOUNDS"
+            ground.data.materials.append(bpy.data.materials["soil"])
+            if any(PARTS[box.part].shape == "cone" for box in self.lattice.boxes):
+                ground.hide_set(True)
             cache = scene.rigidbody_world.point_cache
             cache.frame_start, cache.frame_end = scene.frame_start, scene.frame_end
 def _die():
@@ -1819,8 +1890,12 @@ def _finish():
     if args.shot:
         APP.viewer.sync_line()
         bpy.context.view_layer.update()
-        args.shot.parent.mkdir(parents=True, exist_ok=True)
-        bpy.ops.screen.screenshot(filepath=str(args.shot.resolve()), check_existing=False)
+        if args.scan and "scan" in bpy.data.objects:
+            bpy.data.objects["scan"].hide_set(False)
+        with view3d():
+            bpy.ops.wm.redraw_timer(type="DRAW_WIN_SWAP", iterations=1)
+            args.shot.parent.mkdir(parents=True, exist_ok=True)
+            bpy.ops.screen.screenshot(filepath=str(args.shot.resolve()), check_existing=False)
     bpy.ops.wm.quit_blender()
 def finish():
     guard(_finish)()

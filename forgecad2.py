@@ -42,12 +42,17 @@ class Config:
     PANEL_SCALE, HEAT_MARK_C = 0.74, 350.0
     HEAT_CAP, HEAT_PX, ARROW_PX = 2500, 6.0, 3.0
     ARROW_COLOR = (0.15, 0.45, 0.95, 1.0)
-    SKIN_ALPHA = 0.35
+    SKIN_ALPHA = 1.0
+    SLICE_ALPHA, SLICE_RES = 0.55, 64
+    SLICE_Z_MM = (90.0, 150.0, 240.0)
+    FLOW_STEPS, FLOW_CELL = 12, 0.8
+    FLOW_SPEED = (0.25, 1.0, 3.0)
+    FLOW_COLOR = (
+        (0.15, 0.45, 0.95, 0.85), (0.25, 0.75, 0.95, 0.9),
+        (0.95, 0.8, 0.25, 1.0), (1.0, 1.0, 1.0, 1.0))
     VIEW_SPAN = 1.8
-    ARROW_STRIDE, ARROW_SEC, ARROW_MAX_M, ARROW_CAP = 4, 0.07, 0.35, 200
-    ARROW_HEAD, ARROW_WING, ARROW_ALIGN = 0.3, 0.5, 0.9
+    ARROW_STRIDE, ARROW_CAP = 4, 200
     ARROW_EPS, AXIS_EPS, QUAT_EPS = 1e-8, 1e-8, 1e-8
-    ARROW_REF, ARROW_ALT = (0.0, 0.0, 1.0), (1.0, 0.0, 0.0)
     MARKER_MIN_MS = 0.025
     KELVIN, MM, HOUR_S, JET_MM, MIB = 273.15, 1000.0, 3600.0, 1e6, 1048576.0
     RESTITUTION, USE_MARGIN = 0.0, False
@@ -196,6 +201,7 @@ class Part:
     outer_mm: float = 0.0
     inner_mm: float = 0.0
     segments: int = 0
+    fit_cells: float = 1.0
 @dataclass(frozen=True, slots=True)
 class Zone:
     x: float
@@ -269,7 +275,7 @@ MATERIAL_RGB = np.array([rgb_of(item.color) for item in MATERIALS], np.float32)
 PARTS = (
     Part("box", FIREBRICK),
     Part("box", STEEL),
-    Part("tube", STEEL, outer_mm=33.7, inner_mm=27.3, segments=48),
+    Part("tube", STEEL, outer_mm=33.7, inner_mm=27.3, segments=48, fit_cells=2.0),
     Part("porous", COKE),
     Part("box", COKE))
 BRICK_ROWS = (
@@ -343,6 +349,23 @@ def edge_yaw(world, loops, lo, hi):
     hist, edges = np.histogram(folded, bins=90, range=(-45, 45))
     peak = int(np.argmax(hist))
     return float(0.5 * (edges[peak] + edges[peak + 1]))
+def region_means(build, lo, dx, n, matrix, por):
+    result = {}
+    coords = [np.asarray(lo)[k] + (np.arange(int(n[k])) + 0.5) * dx for k in range(3)]
+    field = np.asarray(matrix, np.float32)
+    void = np.asarray(por, np.float32)
+    for region in build.regions:
+        idx = []
+        for axis, low, length in zip(
+                coords, (region.x, region.y, region.z), (region.dx, region.dy, region.dz)):
+            idx.append(np.flatnonzero((axis > low) & (axis < low + length)))
+        if min(item.size for item in idx) == 0:
+            continue
+        sl = np.ix_(*idx[::-1])
+        block = void[sl] < 1.0
+        if np.any(block):
+            result[region.name] = float(field[sl][block].mean())
+    return result
 def solved_build(build, scan):
     if not scan or not Config.DROP_ANCHOR:
         return build
@@ -431,12 +454,16 @@ def bed_box(zone):
     return Box("bed", 20, 64, 64, 280, 230, 120, P_BED, zones=(zone,))
 LUMP = Box("lump", 266, 156, 1100, 46, 46, 46, P_LUMP, dynamic=True)
 PIECES = (
-    Box("p0", 80, 70, 620, 96, 96, 96, P_BED, dynamic=True),
+    Box("p0", 80, 70, 620, 96, 96, 96, P_BED, dynamic=True, zones=(Zone(80, 70, 620, 96, 96, 96, 800),)),
     Box("p1", 180, 70, 820, 96, 96, 96, P_BED, dynamic=True),
-    Box("p2", 80, 180, 980, 96, 96, 96, P_BED, dynamic=True))
+    Box("p2", 80, 180, 980, 96, 96, 96, P_BED, dynamic=True),
+    Box("p3", 200, 160, 700, 96, 96, 96, P_BED, dynamic=True, zones=(Zone(200, 160, 700, 96, 96, 96, 900),)),
+    Box("p4", 100, 180, 1100, 96, 96, 96, P_BED, dynamic=True),
+    Box("p5", 220, 80, 900, 96, 96, 96, P_BED, dynamic=True))
 DEMO_WIND = (
-    Wind(0, 10, (-1, 0, 0)), Wind(3, 10, (-1, 0, 0)),
-    Wind(5, 10, (0, 1, 0)), Wind(10, 10, (0, 1, 0)))
+    Wind(0, 2.5, (-1, 0, 0)), Wind(2, 3.5, (-0.7, 0.7, 0)),
+    Wind(4, 2.0, (0, 1, 0)), Wind(6, 4.0, (0.6, 0.8, 0)),
+    Wind(8, 2.5, (-0.2, 1, 0)), Wind(10, 3.0, (0, 1, 0)))
 V2 = Build(BRICKS, (PIT,))
 FULL = Build(BRICKS + (FAN, TUYERE, bed_box(FULL_ZONE)), FULL_REGIONS, E2_HOLE)
 SCENE = Build(
@@ -971,10 +998,15 @@ class Lattice:
             self.scale_ms = Config.REFERENCE_MS
         self._domain(cell_mm)
         self._clock()
-        if shell is None:
-            self.scan_mask = None
+        if len(shell) == 0:
+            self.scan_mask = np.zeros(0, np.uint8)
         else:
             self.scan_mask = voxel_shell(shell[0], shell[1], self.lo_mm, self.dx_mm, self.n)
+        self.raster_s = 0.0
+        self.launch_s = 0.0
+        self.heat_s = 0.0
+        self.copy_s = 0.0
+        self.launched_at = time.perf_counter()
         self.done = wp.Event()
         self.cx, self.cy, self.cz = (wp.array([c[k] for c in C], dtype=int) for k in range(3))
         self.w, self.opp = wp.array(W, dtype=float), wp.array(OPP, dtype=int)
@@ -985,7 +1017,7 @@ class Lattice:
         voids = [
             MATERIALS[PARTS[box.part].material].voidage if PARTS[box.part].shape == "porous" else 0.0
             for box in self.boxes]
-        if self.scan_mask is not None:
+        if self.scan_mask.size:
             mats.append(SURROUNDINGS)
             voids.append(0.0)
         self.ids = np.array([AIR] + mats, np.int32)
@@ -1146,9 +1178,11 @@ class Lattice:
             self.omg[:] = 0.0
             self.uwall.zero_()
             return
+        mark = time.perf_counter()
         owner, inlet, jet = raster(
             self.build, self.pose, self.lo_mm, self.dx_mm, self.n, self.ul, self.blower)
-        if self.scan_mask is not None:
+        self.raster_s = time.perf_counter() - mark
+        if self.scan_mask.size == owner.size:
             owner[(owner == 0) & (self.scan_mask > 0)] = len(self.boxes) + 1
         self.owner_np = owner
         self.owner.assign(owner)
@@ -1195,6 +1229,8 @@ class Lattice:
             self.uwall.zero_()
         node = wp.vec3i(*[int(v) for v in self.n])
         heat = self.thermal
+        started = time.perf_counter()
+        heat_s = 0.0
         for _ in range(steps):
             wp.launch(k_step, self.cells, [
                 node, self.f, self.g, self.solid, self.sfull, self.spres, self.tau0, Config.CS,
@@ -1206,10 +1242,16 @@ class Lattice:
                 None, None, heat.O if self.fire else None, heat.adv if heat else None,
                 heat.outlet if heat else None, heat.gas[0] if heat else 0.0, self.jet, self.enthalpy])
             if heat:
+                mark = time.perf_counter()
                 heat.step()
+                heat_s += time.perf_counter() - mark
             self.f, self.g, self.steps = self.g, self.f, self.steps + 1
+        self.heat_s = heat_s
+        self.launch_s = time.perf_counter() - started - heat_s
+        self.launched_at = time.perf_counter()
         wp.record_event(self.done)
     def fields(self):
+        mark = time.perf_counter()
         nx, ny, nz = (int(v) for v in self.n)
         solid = self.solid.numpy().reshape(nz, ny, nx).astype(bool)
         velocity = self.uu.numpy().reshape(nz, ny, nx, 3)
@@ -1220,6 +1262,7 @@ class Lattice:
             self.matrix_c = self.thermal.Ts.numpy().reshape(solid.shape) - kelvin
             if not np.isfinite(self.temperature).all() or not np.isfinite(self.matrix_c).all():
                 raise FloatingPointError("Nonfinite temperature")
+        self.copy_s = time.perf_counter() - mark
         return velocity, solid, rho
     def region_view(self, entry):
         coords = [self.lo_mm[k] + (np.arange(self.n[k]) + 0.5) * self.dx_mm for k in range(3)]
@@ -1389,6 +1432,26 @@ def skin_material():
     links.new(color.outputs["Color"], bsdf.inputs["Base Color"])
     links.new(color.outputs["Alpha"], bsdf.inputs["Alpha"])
     return material
+def slice_material(image):
+    material = bpy.data.materials.new(image.name)
+    material.use_nodes = True
+    material.surface_render_method = "BLENDED"
+    nodes, links = material.node_tree.nodes, material.node_tree.links
+    bsdf = nodes["Principled BSDF"]
+    tex = nodes.new("ShaderNodeTexImage")
+    tex.image = image
+    links.new(tex.outputs["Color"], bsdf.inputs["Base Color"])
+    links.new(tex.outputs["Alpha"], bsdf.inputs["Alpha"])
+    bsdf.inputs["Emission Strength"].default_value = Config.SLICE_ALPHA
+    return material
+def fluid_color(values):
+    span = max(Config.HEAT_MARK_C * 2.0 - Config.AMBIENT_C, 1.0)
+    tone = np.clip((np.asarray(values, np.float32) - Config.AMBIENT_C) / span, 0.0, 1.0)
+    blue = np.array(Config.FLOW_COLOR[0][:3], np.float32)
+    white = np.ones(3, np.float32)
+    rgb = blue + (white - blue) * tone[..., None]
+    alpha = np.full(tone.shape + (1,), Config.SLICE_ALPHA, np.float32)
+    return np.concatenate((rgb, alpha), axis=-1).astype(np.float32)
 def view_window():
     window = bpy.context.window_manager.windows[0]
     area = next(item for item in window.screen.areas if item.type == "VIEW_3D")
@@ -1461,6 +1524,8 @@ class View:
         self.n = np.ones(3, int)
         self.skin_mat = None
         self.gate = (0.0, 0.0)
+        self.slices = []
+        self.flow = []
     def clear(self):
         for obj in list(bpy.data.objects):
             bpy.data.objects.remove(obj, do_unlink=True)
@@ -1593,70 +1658,102 @@ class View:
         attr = obj.data.color_attributes["Col"]
         attr.data.foreach_set("color", np.ascontiguousarray(rgba, np.float32).reshape(-1))
         obj.data.update()
-    def markers(self, velocity_m, solid, celsius, lo, dx, n, draw_flow):
-        self.heat_pos = np.zeros((0, 3), np.float32)
-        self.heat_color = np.zeros((0, 4), np.float32)
-        self.arrow_pos = np.zeros((0, 3), np.float32)
-        flat_solid = np.asarray(solid, bool).ravel()
+    def markers(self, velocity_m, solid, celsius, matrix, lo, dx, n, draw_flow):
+        self._slices(np.maximum(celsius, matrix), lo, dx, n)
+        self.flow = []
+        if draw_flow:
+            self._flow(velocity_m, solid, lo, dx)
         flat_c = np.asarray(celsius, np.float32).ravel()
+        flat_solid = np.asarray(solid, bool).ravel()
         idx = heat_index(flat_c, flat_solid, Config.HEAT_CAP)
-        if idx.size:
-            self.heat_pos = (centres_mm(idx, lo, dx, n) / Config.MM).astype(np.float32)
-            self.heat_color = temperature_color(flat_c[idx], 1.0)
-        if not draw_flow:
-            return self.heat_pos * Config.MM
-        speed = np.linalg.norm(velocity_m, axis=-1)
+        if idx.size == 0:
+            return np.zeros((0, 3), np.float32)
+        return centres_mm(idx, lo, dx, n)
+    def _slices(self, celsius, lo, dx, n):
+        if len(self.slices) == 0:
+            self._make_slices(lo, dx, n)
+        field = np.asarray(celsius, np.float32)
+        for image, k, width, height in self.slices:
+            plane = field[k]
+            ys = np.linspace(0, plane.shape[0] - 1, height).astype(int)
+            xs = np.linspace(0, plane.shape[1] - 1, width).astype(int)
+            sample = plane[ys][:, xs][::-1]
+            image.pixels.foreach_set(fluid_color(sample).ravel())
+            image.update()
+    def _make_slices(self, lo, dx, n):
+        res = Config.SLICE_RES
+        for index, height_mm in enumerate(Config.SLICE_Z_MM):
+            image = bpy.data.images.new(f"slice{index}", res, res, alpha=True, float_buffer=True)
+            mesh = bpy.data.meshes.new(f"slice{index}")
+            k = int(round((height_mm - lo[2]) / dx))
+            k = min(max(k, 0), int(n[2]) - 1)
+            z = (lo[2] + (k + 0.5) * dx) / Config.MM
+            x0, x1 = lo[0] / Config.MM, (lo[0] + n[0] * dx) / Config.MM
+            y0, y1 = lo[1] / Config.MM, (lo[1] + n[1] * dx) / Config.MM
+            mesh.from_pydata(
+                [(x0, y0, z), (x1, y0, z), (x1, y1, z), (x0, y1, z)], [], [(0, 1, 2, 3)])
+            mesh.materials.append(slice_material(image))
+            obj = bpy.data.objects.new(f"slice{index}", mesh)
+            bpy.context.scene.collection.objects.link(obj)
+            self.slices.append((image, k, res, res))
+    def _flow(self, velocity_m, solid, lo, dx):
         nz, ny, nx = solid.shape
+        speed = np.linalg.norm(velocity_m, axis=-1)
         step = Config.ARROW_STRIDE
-        zz, yy, xx = np.mgrid[0:nz:step, 0:ny:step, 0:nx:step]
-        pick = (zz * ny * nx + yy * nx + xx).ravel()
-        fast = (~flat_solid[pick]) & (speed.ravel()[pick] > Config.MARKER_MIN_MS)
-        pick = pick[fast]
-        if pick.size == 0:
-            return self.heat_pos * Config.MM
-        if pick.size > Config.ARROW_CAP:
-            pick = pick[::max(pick.size // Config.ARROW_CAP, 1)][:Config.ARROW_CAP]
-        origin = centres_mm(pick, lo, dx, n) / Config.MM
-        vel = velocity_m.reshape(-1, 3)[pick]
-        mag = np.linalg.norm(vel, axis=1)
-        length = np.minimum(mag * Config.ARROW_SEC, Config.ARROW_MAX_M)
-        dire = vel / (mag[:, None] + Config.ARROW_EPS)
-        tip = origin + dire * length[:, None]
-        head = length * Config.ARROW_HEAD
-        back = tip - dire * head[:, None]
-        up = np.tile(np.array(Config.ARROW_REF, np.float32), (len(pick), 1))
-        up[np.abs(np.sum(dire * up, axis=1)) > Config.ARROW_ALIGN] = Config.ARROW_ALT
-        side = np.cross(dire, up)
-        side /= np.linalg.norm(side, axis=1)[:, None]
-        wing = side * (head * Config.ARROW_WING)[:, None]
-        shaft = np.empty((len(pick) * 6, 3), np.float32)
-        shaft[0::6], shaft[1::6] = origin, tip
-        shaft[2::6], shaft[3::6] = tip, back + wing
-        shaft[4::6], shaft[5::6] = tip, back - wing
-        self.arrow_pos = shaft
-        return self.heat_pos * Config.MM
+        zz, yy, xx = np.mgrid[1:nz - 1:step, 1:ny - 1:step, 1:nx - 1:step]
+        z, y, x = zz.ravel(), yy.ravel(), xx.ravel()
+        fast = (~solid[z, y, x]) & (speed[z, y, x] > Config.MARKER_MIN_MS)
+        z, y, x = z[fast], y[fast], x[fast]
+        if z.size > Config.ARROW_CAP:
+            stride = max(z.size // Config.ARROW_CAP, 1)
+            z, y, x = z[::stride][:Config.ARROW_CAP], y[::stride][:Config.ARROW_CAP], x[::stride][:Config.ARROW_CAP]
+        bands = [[] for _ in range(len(Config.FLOW_COLOR))]
+        for seed in zip(x, y, z):
+            pos = np.array(seed, float)
+            pts = [pos.copy()]
+            peak = 0.0
+            for _ in range(Config.FLOW_STEPS):
+                ix, iy, iz = int(round(pos[0])), int(round(pos[1])), int(round(pos[2]))
+                if ix < 0 or iy < 0 or iz < 0 or ix >= nx or iy >= ny or iz >= nz:
+                    break
+                if solid[iz, iy, ix]:
+                    break
+                vel = velocity_m[iz, iy, ix]
+                mag = float(np.linalg.norm(vel))
+                peak = max(peak, mag)
+                if mag < Config.MARKER_MIN_MS:
+                    break
+                pos = pos + Config.FLOW_CELL * vel / mag
+                pts.append(pos.copy())
+            if len(pts) < 2:
+                continue
+            band = 0
+            for limit in Config.FLOW_SPEED:
+                if peak < limit:
+                    break
+                band += 1
+            arr = np.asarray(pts, np.float32)
+            xyz = (np.asarray(lo, np.float32) + (arr + 0.5) * dx) / Config.MM
+            seg = np.empty(((len(pts) - 1) * 2, 3), np.float32)
+            seg[0::2] = xyz[:-1]
+            seg[1::2] = xyz[1:]
+            bands[band].append(seg)
+        self.flow = []
+        for band, lines in enumerate(bands):
+            if lines:
+                self.flow.append((np.concatenate(lines), Config.FLOW_COLOR[band]))
     def _draw(self):
-        gpu.state.depth_test_set("NONE")
-        gpu.state.blend_set("NONE")
-        self._draw_arrows()
-        self._draw_heat()
-    def _draw_arrows(self):
-        if len(self.arrow_pos) == 0:
+        gpu.state.depth_test_set("LESS_EQUAL")
+        gpu.state.blend_set("ALPHA")
+        if len(self.flow) == 0:
             return
         shader = gpu.shader.from_builtin("POLYLINE_UNIFORM_COLOR")
-        batch = batch_for_shader(shader, "LINES", {"pos": self.arrow_pos})
         shader.bind()
         shader.uniform_float("viewportSize", gpu.state.viewport_get()[2:])
         shader.uniform_float("lineWidth", Config.ARROW_PX)
-        shader.uniform_float("color", Config.ARROW_COLOR)
-        batch.draw(shader)
-    def _draw_heat(self):
-        if len(self.heat_pos) == 0:
-            return
-        gpu.state.point_size_set(Config.HEAT_PX)
-        shader = gpu.shader.from_builtin("POINT_FLAT_COLOR")
-        batch = batch_for_shader(shader, "POINTS", {"pos": self.heat_pos, "color": self.heat_color})
-        batch.draw(shader)
+        for points, color in self.flow:
+            shader.uniform_float("color", color)
+            batch_for_shader(shader, "LINES", {"pos": points}).draw(shader)
     def bodies(self, build):
         scene = bpy.context.scene
         scene.gravity.z = -Config.GRAVITY_MS2
@@ -1696,7 +1793,10 @@ class View:
                 body.use_margin = Config.USE_MARGIN
                 body.collision_margin = 0.0
                 if box.dynamic:
-                    body.mass = MATERIALS[part.material].density * box.dx * box.dy * box.dz / Config.MM ** 3
+                    share = 1.0
+                    if part.shape == "porous":
+                        share = 1.0 - MATERIALS[part.material].voidage
+                    body.mass = MATERIALS[part.material].density * share * box.dx * box.dy * box.dz / Config.MM ** 3
                     body.linear_damping = Config.LINEAR_DAMPING
                     body.angular_damping = Config.ANGULAR_DAMPING
                     body.use_deactivation = Config.USE_DEACTIVATION
@@ -1742,7 +1842,7 @@ class Archive:
             Config.GRAVITY_MS2, Config.REFERENCE_MS, Config.WIND_MS, Config.GROUND_Z_MM,
             Config.LIVE_FPS, Config.HEAT_MARK_C, Config.ERGUN_A, Config.ERGUN_B,
             Config.SCAN_SCALE_MM], np.float64)
-        if lattice.scan_mask is None:
+        if lattice.scan_mask.size == 0:
             mask = np.zeros(1, np.uint8)
         else:
             mask = lattice.scan_mask
@@ -1813,7 +1913,7 @@ class App:
         pose = (Config.SCAN_ROTATION, Config.SCAN_SHIFT_MM, Config.SCAN_SCALE_MM)
         self.viewer.prepare(source, args.scan, pose)
         self._check_gate()
-        shell = None
+        shell = ()
         if args.scan:
             shell = (self.viewer.scan_world, self.viewer.scan_tris)
         build = solved_build(source, args.scan)
@@ -1825,7 +1925,7 @@ class App:
             self.viewer.bodies(self.lattice.build)
         flags = (args.wind, args.blower, args.heat, args.fire, args.gravity, args.cell)
         self.archive = Archive(args.build, flags, self.lattice, pose[0], pose[1])
-        if self.lattice.scan_mask is not None:
+        if self.lattice.scan_mask.size:
             self.say(f"SCAN cells={int(self.lattice.scan_mask.sum())}")
         self.say(f"RUN path={self.archive.dir.as_posix()}")
         self._scene_clock()
@@ -1894,7 +1994,7 @@ class App:
                 f"blender={box_text(blender_box)} mismatch_mm={mis:.4f}")
             if mis > worst:
                 worst, worst_name = mis, box.name
-            span = lat.dx_mm * (2.0 if PARTS[box.part].shape == "tube" else 1.0)
+            span = lat.dx_mm * PARTS[box.part].fit_cells
             if mis > span + Config.AUDIT_SLACK_MM:
                 self.say(f"AUDIT FAIL {box.name}")
                 self.log.close()
@@ -1950,7 +2050,9 @@ class App:
     def apply(self):
         lat = self.lattice
         frame = bpy.context.scene.frame_current
+        self.wait_s = time.perf_counter() - lat.launched_at
         velocity, solid, rho = lat.fields()
+        drawn = time.perf_counter()
         self._paint_live(False)
         regions = lat.measure(velocity, solid)
         fluid = rho[~solid]
@@ -1961,7 +2063,9 @@ class App:
         pool = wp.get_mempool_used_mem_high(lat.device)
         celsius = lat.temperature if lat.thermal else np.full(solid.shape, Config.AMBIENT_C, np.float32)
         heat_mm = self.viewer.markers(
-            velocity * lat.ul, solid, celsius, lat.lo_mm, lat.dx_mm, lat.n, args.wind or args.blower)
+            velocity * lat.ul, solid, celsius, lat.matrix_c if lat.thermal else celsius,
+            lat.lo_mm, lat.dx_mm, lat.n, args.wind or args.blower)
+        self.draw_s = time.perf_counter() - drawn
         metrics = {}
         if lat.thermal:
             metrics["gas_C"] = float(lat.temperature[~solid].max())
@@ -2010,7 +2114,10 @@ class App:
             if "T" in stats:
                 status[f"{name}.T"] = stats["T"]
         mb, save_s = self.archive.write(frame, lat, lat.pose, heat_mm, status)
-        line += f" save_MB={mb:.4f} save_s={save_s:.4f}"
+        line += (
+            f" save_MB={mb:.4f} save_s={save_s:.4f} launch_s={lat.launch_s:.4f} "
+            f"heat_s={lat.heat_s:.4f} raster_s={lat.raster_s:.4f} copy_s={lat.copy_s:.4f} "
+            f"draw_s={self.draw_s:.4f} wait_s={self.wait_s:.4f}")
         self._sidebar(frame, sim_t, regions, metrics)
         self.say(line)
         if args.frames:
@@ -2044,7 +2151,8 @@ class App:
                 continue
             rows.append(
                 f"{box.name}  n {metrics[box.name + '.cells']:.0f}  "
-                f"{metrics[box.name + '.mean_C']:.2f} C  "
+                f"{metrics[box.name + '.mean_C']:.2f} C")
+            rows.append(
                 f"burn {1000 * metrics[box.name + '.burn_kg']:.4f} g  "
                 f"z {metrics.get(box.name + '.z', 0.0):.3f} mm")
         self._label(" | ".join(rows))
@@ -2085,7 +2193,8 @@ class App:
         if self.frame_i == 0:
             self._audit_replay(poses, cells_of)
         heat_mm = self.viewer.markers(
-            np.asarray(pack["U"], np.float32), solid, celsius, self.lo, self.dx, self.n, self.flow_on)
+            np.asarray(pack["U"], np.float32), solid, celsius, matrix,
+            self.lo, self.dx, self.n, self.flow_on)
         saved = np.asarray(pack["heat"], np.float32)
         if heat_mm.size == 0 and saved.size == 0:
             gap = 0.0
@@ -2095,6 +2204,26 @@ class App:
             delta = np.linalg.norm(heat_mm[:, None, :] - saved[None, :, :], axis=2)
             gap = float(max(delta.min(axis=1).max(), delta.min(axis=0).max()))
         self.say(f"REPLAY frame={frame} pose_n={len(poses)} heat_mm={gap:.4f} cells={int(np.prod(self.n))}")
+        means = region_means(self.build, self.lo, self.dx, self.n, matrix, por)
+        keys = [str(item) for item in pack["stat_key"]]
+        saved = {key: float(val) for key, val in zip(keys, pack["stat_val"])}
+        worst_t = 0.0
+        for name, value in means.items():
+            key = name + ".T"
+            if key in saved:
+                worst_t = max(worst_t, abs(value - saved[key]))
+        worst_z = 0.0
+        for i, box in enumerate(self.build.boxes):
+            key = box.name + ".z"
+            if key in saved:
+                worst_z = max(worst_z, abs(poses[i][2] + box.dz / 2.0 - saved[key]))
+        heat_n = int(heat_mm.shape[0]) if heat_mm.ndim == 2 else 0
+        saved_n = int(pack["heat"].shape[0]) if pack["heat"].ndim == 2 else 0
+        self.say(f"CHECK temp_C={worst_t:.4f} z_mm={worst_z:.4f} heat={heat_n}/{saved_n}")
+        if worst_t > 1.0 or worst_z > self.dx or heat_n != saved_n:
+            self.say("CHECK FAIL")
+            self.log.close()
+            os._exit(1)
         if args.frames:
             self.shoot(Path(args.frames) / f"{frame:04d}.png", False)
         self.frame_i += 1
@@ -2201,10 +2330,41 @@ def finish():
         APP.log.close()
         bpy.ops.wm.quit_blender()
     guard(body)
+def panel_value(cls, key):
+    for base in cls.__mro__:
+        if key in base.__dict__:
+            return base.__dict__[key]
+    return ""
+def panel_tree(cls):
+    found = []
+    for child in cls.__subclasses__():
+        found.append(child)
+        found.extend(panel_tree(child))
+    return found
+def hide_item_panels():
+    for cls in panel_tree(bpy.types.Panel):
+        if not cls.__name__.startswith("OBJECT_PT_"):
+            continue
+        if cls.__name__ == "OBJECT_PT_context_object":
+            continue
+        if cls.is_registered:
+            bpy.utils.unregister_class(cls)
+    for cls in panel_tree(bpy.types.Panel):
+        if panel_value(cls, "bl_space_type") != "VIEW_3D":
+            continue
+        if panel_value(cls, "bl_region_type") != "UI":
+            continue
+        if panel_value(cls, "bl_category") != "Item":
+            continue
+        if panel_value(cls, "bl_idname") == "VIEW3D_PT_forgecad_live":
+            continue
+        if cls.is_registered:
+            bpy.utils.unregister_class(cls)
 def begin():
     def body():
         window, area, region = view_window()
         area.spaces.active.show_region_ui = True
+        hide_item_panels()
         with bpy.context.temp_override(window=window, area=area, region=region):
             bpy.ops.forgecad.live_start("INVOKE_DEFAULT")
     guard(body)

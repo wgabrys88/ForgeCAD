@@ -12,6 +12,7 @@ import bpy
 import gpu
 import numpy as np
 import warp as wp
+from bpy_extras.view3d_utils import region_2d_to_location_3d
 from gpu_extras.batch import batch_for_shader
 from mathutils import Matrix, Quaternion, Vector
 class Config:
@@ -28,6 +29,7 @@ class Config:
     LIVE_FPS, LIVE_TIMER_S, SHOT_DELAY_S, START_DELAY_S = 24, 0.02, 0.4, 3.0
     MARKER_MIN_MS = 0.025
     LIVE_VIEW = (0.256, 0.179, 0.22, 0.87789, 0.43240, 0.09092, 0.18460, 1.72264)
+    ORBIT_VIEW = (0.256, 0.179, 0.22, 0.55386, 0.27280, 0.34759, 0.70569, 1.72264)
     SUN_ELEVATION_DEG, SUN_ROTATION_DEG, SUN_STRENGTH = 42.0, -35.0, 0.8
     AMBIENT_C, ENTHALPY_BINS = 20.0, 4096
     CALM_MARGIN_MM = {"up": 200, "down": 200, "side": 200, "top": 450}
@@ -47,8 +49,8 @@ class Config:
     ARROW_HEAD, ARROW_WING, ARROW_ALIGN = 0.3, 0.5, 0.9
     ARROW_EPS, AXIS_EPS, QUAT_EPS = 1e-8, 1e-8, 1e-8
     ARROW_REF, ARROW_ALT = (0.0, 0.0, 1.0), (1.0, 0.0, 0.0)
-    EDGE_NARROW, EDGE_RATIO, EDGE_LEVEL = 0.0005, 2, 8
-    DASH_ON, DASH_OFF, INK_OPACITY = 16, 8, 1.0
+    EDGE_NARROW_PX, EDGE_RATIO, EDGE_LEVEL = 3.0, 2, 8
+    DASH_ON, DASH_OFF, INK_OPACITY = 12, 3, 1.0
     INK_RGBA = (0.0, 0.0, 0.0, 1.0)
     KELVIN, MM, BYTE = 273.15, 1000.0, 255
     HOUR_S, JET_MM, MIB = 3600, 1e6, 1048576
@@ -1336,7 +1338,7 @@ class Viewer:
             obj.location = tuple(c / Config.MM for c in centre_of(box))
             obj.rotation_mode = "QUATERNION"
             obj.rotation_quaternion = box.rotation
-            if part.shape == "box":
+            if part.shape in ("box", "tube"):
                 solids.objects.link(obj)
                 obj.lineart.usage = "INCLUDE"
         for hole in build.holes:
@@ -1357,11 +1359,11 @@ class Viewer:
         ink = bpy.data.materials.new("ink")
         bpy.data.materials.create_gpencil_data(ink)
         ink.grease_pencil.color = Config.INK_RGBA
-        wide = Config.EDGE_NARROW * Config.EDGE_RATIO
-        def strokes(name, level, radius, dashed):
+        def strokes(name, level, dashed):
             data = bpy.data.grease_pencils.new(name)
             obj = bpy.data.objects.new(name, data)
             bpy.context.scene.collection.objects.link(obj)
+            obj.show_in_front = True
             layer = data.layers.new("ink")
             layer.opacity = Config.INK_OPACITY
             layer.frames.new(1)
@@ -1375,17 +1377,15 @@ class Viewer:
             art.use_multiple_levels = True
             art.use_contour = True
             art.use_crease = True
-            art.radius = radius
             if dashed:
                 sample = obj.modifiers.new("Sample", "GREASE_PENCIL_SIMPLIFY")
                 sample.mode = "SAMPLE"
-                sample.length = Config.EDGE_NARROW * 2
                 dash = obj.modifiers.new("Dash", "GREASE_PENCIL_DASH")
                 dash.segments[0].dash = Config.DASH_ON
                 dash.segments[0].gap = Config.DASH_OFF
             return obj
-        strokes("visible", (0, 0), wide, False)
-        strokes("hidden", (1, Config.EDGE_LEVEL), Config.EDGE_NARROW, True)
+        strokes("visible", (0, 0), False)
+        strokes("hidden", (1, Config.EDGE_LEVEL), True)
     def scan(self):
         path = os.path.expandvars(Config.SCAN_OBJ)
         bpy.ops.object.select_all(action="DESELECT")
@@ -1426,10 +1426,32 @@ class Viewer:
                 space.region_3d.view_location = view[:3]
                 space.region_3d.view_rotation = view[3:7]
                 space.region_3d.view_distance = view[7]
-                self._line_camera(space.region_3d.view_matrix.inverted())
+                region = next(item for item in area.regions if item.type == "WINDOW")
+                self._sync_line(space, region)
         scene = bpy.context.scene
         scene.view_settings.view_transform = "AgX"
         scene.view_settings.look = "None"
+    def sync_line(self):
+        window = bpy.context.window_manager.windows[0]
+        area = next(item for item in window.screen.areas if item.type == "VIEW_3D")
+        region = next(item for item in area.regions if item.type == "WINDOW")
+        self._sync_line(area.spaces.active, region)
+    def _sync_line(self, space, region):
+        view = space.region_3d
+        self._line_camera(view.view_matrix.inverted())
+        cam = bpy.data.objects["line"].data
+        cam.lens = space.lens
+        cam.clip_start = space.clip_start
+        cam.clip_end = space.clip_end
+        mid = region.height * 0.5
+        pivot = view.view_location
+        span = region_2d_to_location_3d(region, view, (1.0, mid), pivot)
+        span -= region_2d_to_location_3d(region, view, (0.0, mid), pivot)
+        narrow = Config.EDGE_NARROW_PX * span.length * 0.5
+        bpy.data.objects["visible"].modifiers["Line"].radius = narrow * Config.EDGE_RATIO
+        hidden = bpy.data.objects["hidden"]
+        hidden.modifiers["Line"].radius = narrow
+        hidden.modifiers["Sample"].length = narrow * 2
     def _line_camera(self, matrix):
         if "line" in bpy.data.objects:
             cam = bpy.data.objects["line"]
@@ -1646,6 +1668,7 @@ class App:
         if STATE["stop"]:
             return
         if lattice.steps:
+            self.viewer.sync_line()
             scene = bpy.context.scene
             scene.frame_set(scene.frame_current + 1)
         self.carry += 1.0 / Config.LIVE_FPS
@@ -1720,6 +1743,8 @@ class App:
         due = [Path(path) for frame_s, path in args.shot_at if int(frame_s) == frame]
         if not due:
             return
+        self.viewer.sync_line()
+        bpy.context.view_layer.update()
         with view3d():
             bpy.ops.wm.redraw_timer(type="DRAW_WIN_SWAP", iterations=1)
             for path in due:
@@ -1792,6 +1817,8 @@ def guard(fn):
 def _finish():
     dismiss_splash()
     if args.shot:
+        APP.viewer.sync_line()
+        bpy.context.view_layer.update()
         args.shot.parent.mkdir(parents=True, exist_ok=True)
         bpy.ops.screen.screenshot(filepath=str(args.shot.resolve()), check_existing=False)
     bpy.ops.wm.quit_blender()

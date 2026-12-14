@@ -33,7 +33,7 @@ The viewer draws the scan with its own textures, the JSON parts with materials f
 
 ## GPU route
 
-The solver runs on the GPU through NVIDIA Warp (CUDA). Use the Warp wheel whose CUDA version your GPU supports; older cards such as Pascal (compute capability 6.x) need a CUDA 12 build, not the newest default. Blender's bundled Python imports Warp from a `pip install --target .warp` folder, and a local `.venv` can hold the same wheel for scripts outside Blender. Both folders are git-ignored.
+The solver runs on the GPU through NVIDIA Warp (CUDA). Use the Warp wheel whose CUDA version your GPU supports; older cards such as Pascal (compute capability 6.x) need a CUDA 12 build, not the newest default. The CUDA 12 wheel checked on 14 Dec 2026 is Warp 1.20.1 (Python 3.11+, `py3-none`, so it matches Blender 5.3's Python 3.13): `pip install --target .warp https://github.com/NVIDIA/warp/releases/download/v1.20.1/warp_lang-1.20.1+cu12-py3-none-win_amd64.whl`. CUDA 12 covers compute capability 5.2 and up, which includes Pascal 6.1. Linux and Windows PyPI wheels since Warp 1.18.0 (5 Oct 2026) are CUDA 13.4 and need compute capability 7.5 for CUDA acceleration, so on Pascal they run on the CPU only. Sources: https://nvidia.github.io/warp/stable/user_guide/installation.html and https://nvidia.github.io/warp/stable/user_guide/compatibility.html. Blender's bundled Python imports Warp from that `.warp` folder, and a local `.venv` can hold the same wheel for scripts outside Blender. Both folders are git-ignored.
 
 ## Run
 

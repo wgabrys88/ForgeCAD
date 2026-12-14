@@ -9,6 +9,7 @@ __pycache__/
 # Tracked set
 !.gitignore
 !README.md
+!AGENTS.md
 !examples/*.json
 !forgecad/*.py
 !parts/*.json

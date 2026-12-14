@@ -29,7 +29,6 @@ class Config:
     LIVE_FPS, LIVE_TIMER_S, SHOT_DELAY_S, START_DELAY_S = 24, 0.02, 0.4, 3.0
     MARKER_MIN_MS = 0.025
     LIVE_VIEW = (0.256, 0.179, 0.22, 0.87789, 0.43240, 0.09092, 0.18460, 1.72264)
-    ORBIT_VIEW = (0.256, 0.179, 0.22, 0.55386, 0.27280, 0.34759, 0.70569, 1.72264)
     SUN_ELEVATION_DEG, SUN_ROTATION_DEG, SUN_STRENGTH = 42.0, -35.0, 0.8
     AMBIENT_C, ENTHALPY_BINS = 20.0, 4096
     CALM_MARGIN_MM = {"up": 200, "down": 200, "side": 200, "top": 450}
@@ -42,7 +41,7 @@ class Config:
         (650, 1.0, 0.045, 0.005), (1000, 1.6, 0.32, 0.018),
         (1600, 2.0, 1.3, 0.35), (2600, 2.5, 2.4, 1.8))
     PANEL_SCALE, HEAT_MARK_C = 0.74, 350.0
-    HEAT_CAP, HEAT_PX, ARROW_PX = 2500, 8.0, 3.0
+    HEAT_CAP, HEAT_PX, ARROW_PX = 2500, 6.0, 3.0
     ARROW_COLOR = (0.15, 0.45, 0.95, 1.0)
     BRICK_ALPHA, FLOOR_ALPHA = 0.35, 1.0
     ARROW_STRIDE, ARROW_SEC, ARROW_MAX_M, ARROW_CAP = 4, 0.07, 0.35, 200
@@ -1257,39 +1256,20 @@ def prism(dx, dy, dz, segments, rings):
     return verts, faces
 def placed(verts, box):
     centre = tuple(c / Config.MM for c in centre_of(box))
-    world = []
-    for vert in verts:
-        spun = rotate(box.rotation, vert)
-        world.append(tuple(centre[k] + spun[k] for k in range(3)))
-    return world
+    return [tuple(centre[k] + rotate(box.rotation, v)[k] for k in range(3)) for v in verts]
 def extent(verts):
     cols = list(zip(*verts))
     return tuple(v for pair in zip(map(min, cols), map(max, cols)) for v in pair)
 def separated(a, b):
-    return (
-        a[1] <= b[0] or b[1] <= a[0] or a[3] <= b[2] or b[3] <= a[2]
-        or a[5] <= b[4] or b[5] <= a[4])
-def cone_mesh(dx, dy, dz, segments, top_ratio):
-    count = segments
+    return a[1] <= b[0] or b[1] <= a[0] or a[3] <= b[2] or b[3] <= a[2] or a[5] <= b[4] or b[5] <= a[4]
+def cone_mesh(dx, dy, dz, segments):
     z0, z1 = -dz / (2.0 * Config.MM), dz / (2.0 * Config.MM)
     rx, ry = dx / (2.0 * Config.MM), dy / (2.0 * Config.MM)
-    ring = [
-        (math.cos(math.tau * i / count) * rx, math.sin(math.tau * i / count) * ry)
-        for i in range(count)]
-    base = [(x, y, z0) for x, y in ring]
-    if top_ratio <= 0.0:
-        verts = base + [(0.0, 0.0, z1)]
-        faces = [(i, (i + 1) % count, count) for i in range(count)]
-        faces.append(tuple(reversed(range(count))))
-        return verts, faces
-    top = [(x * top_ratio, y * top_ratio, z1) for x, y in ring]
-    verts = base + top
-    faces = []
-    for i in range(count):
-        j = (i + 1) % count
-        faces.append((i, j, count + j, count + i))
-    faces.append(tuple(reversed(range(count))))
-    faces.append(tuple(range(count, 2 * count)))
+    ring = [(math.cos(math.tau * i / segments) * rx, math.sin(math.tau * i / segments) * ry)
+            for i in range(segments)]
+    verts = [(x, y, z0) for x, y in ring] + [(0.0, 0.0, z1)]
+    faces = [(i, (i + 1) % segments, segments) for i in range(segments)]
+    faces.append(tuple(reversed(range(segments))))
     return verts, faces
 def rgba_material(name, rgba):
     material = bpy.data.materials.new(name)
@@ -1299,10 +1279,13 @@ def rgba_material(name, rgba):
     bsdf.inputs["Base Color"].default_value = (*rgba[:3], 1.0)
     bsdf.inputs["Alpha"].default_value = rgba[3]
     return material
-def view3d():
+def view_window():
     window = bpy.context.window_manager.windows[0]
     area = next(item for item in window.screen.areas if item.type == "VIEW_3D")
     region = next(item for item in area.regions if item.type == "WINDOW")
+    return window, area, region
+def view3d():
+    window, area, region = view_window()
     return bpy.context.temp_override(window=window, area=area, region=region)
 def dismiss_splash():
     prefs = bpy.context.preferences
@@ -1357,6 +1340,10 @@ class Viewer:
         else:
             obj.display_type = "BOUNDS"
         return obj
+    def _pose(self, obj, box):
+        obj.location = tuple(c / Config.MM for c in centre_of(box))
+        obj.rotation_mode = "QUATERNION"
+        obj.rotation_quaternion = box.rotation
     def build(self, build):
         scene = bpy.context.scene
         scene.unit_settings.system = "METRIC"
@@ -1369,11 +1356,9 @@ class Viewer:
             part = PARTS[box.part]
             if part.shape == "cone":
                 obj = self.add_mesh(
-                    box.name, *cone_mesh(box.dx, box.dy, box.dz, part.segments, box.top_ratio),
-                    shaded=True)
-                obj.location = tuple(c / Config.MM for c in centre_of(box))
-                obj.rotation_mode = "QUATERNION"
-                obj.rotation_quaternion = box.rotation
+                    box.name, *cone_mesh(box.dx, box.dy, box.dz, part.segments), shaded=True)
+                self._pose(obj, box)
+                solids.objects.link(obj)
                 obj.lineart.usage = "OCCLUSION_ONLY"
                 self._cut(box, build)
                 continue
@@ -1383,12 +1368,9 @@ class Viewer:
             if part.shape == "tube":
                 rings = ((box.dx, -1), (box.dx, 1), (part.inner_mm, 1), (part.inner_mm, -1))
             obj = self.add_mesh(box.name, *prism(box.dx, box.dy, box.dz, part.segments, rings))
-            obj.location = tuple(c / Config.MM for c in centre_of(box))
-            obj.rotation_mode = "QUATERNION"
-            obj.rotation_quaternion = box.rotation
-            if part.shape in ("box", "tube"):
-                solids.objects.link(obj)
-                obj.lineart.usage = "INCLUDE"
+            self._pose(obj, box)
+            solids.objects.link(obj)
+            obj.lineart.usage = "INCLUDE"
         for hole in build.holes:
             pipe = named[hole.pipe]
             verts, faces = prism(
@@ -1396,7 +1378,6 @@ class Viewer:
                 ((hole.diameter_mm, -1), (hole.diameter_mm, 1)))
             cutter = self.add_mesh(hole.pipe + "_cut", verts, faces)
             cutter.parent = bpy.data.objects[hole.pipe]
-            cutter.hide_render = True
             cutter.hide_set(True)
             mod = bpy.data.objects[hole.host].modifiers.new("Opening", "BOOLEAN")
             mod.operation = "DIFFERENCE"
@@ -1425,20 +1406,15 @@ class Viewer:
                 (region.z + region.dz / 2) / Config.MM)
             parts.append((
                 [tuple(centre[k] + vert[k] for k in range(3)) for vert in grown[0]], grown[1]))
-        if not parts:
-            return
         verts, faces = [], []
         for chunk, chunk_faces in parts:
             base = len(verts)
             verts.extend(chunk)
             faces.extend(tuple(index + base for index in face) for face in chunk_faces)
         cutter = self.add_mesh(mound.name + "_cut", verts, faces)
-        cutter.hide_render = True
         cutter.hide_set(True)
         mod = bpy.data.objects[mound.name].modifiers.new("Clear", "BOOLEAN")
-        mod.operation = "DIFFERENCE"
-        mod.solver = "FLOAT"
-        mod.object = cutter
+        mod.operation, mod.solver, mod.object = "DIFFERENCE", "FLOAT", cutter
     def line_art(self, solids):
         ink = bpy.data.materials.new("ink")
         bpy.data.materials.create_gpencil_data(ink)
@@ -1447,20 +1423,16 @@ class Viewer:
             data = bpy.data.grease_pencils.new(name)
             obj = bpy.data.objects.new(name, data)
             bpy.context.scene.collection.objects.link(obj)
-            obj.show_in_front = True
             layer = data.layers.new("ink")
             layer.opacity = Config.INK_OPACITY
             layer.frames.new(1)
             data.materials.append(ink)
             art = obj.modifiers.new("Line", "LINEART")
-            art.source_type = "COLLECTION"
-            art.source_collection = solids
-            art.target_layer = "ink"
-            art.target_material = ink
+            art.source_type, art.source_collection = "COLLECTION", solids
+            art.target_layer, art.target_material = "ink", ink
             art.level_start, art.level_end = level
-            art.use_multiple_levels = True
-            art.use_contour = True
-            art.use_crease = True
+            art.use_multiple_levels = art.use_contour = art.use_crease = True
+            art.stroke_depth_offset = 0.0
             if dashed:
                 sample = obj.modifiers.new("Sample", "GREASE_PENCIL_SIMPLIFY")
                 sample.mode = "SAMPLE"
@@ -1516,19 +1488,14 @@ class Viewer:
         scene.view_settings.view_transform = "AgX"
         scene.view_settings.look = "None"
     def sync_line(self):
-        window = bpy.context.window_manager.windows[0]
-        area = next(item for item in window.screen.areas if item.type == "VIEW_3D")
-        region = next(item for item in area.regions if item.type == "WINDOW")
+        area, region = view_window()[1:]
         self._sync_line(area.spaces.active, region)
     def _sync_line(self, space, region):
         view = space.region_3d
         self._line_camera(view.view_matrix.inverted())
         cam = bpy.data.objects["line"].data
-        cam.lens = space.lens
-        cam.clip_start = space.clip_start
-        cam.clip_end = space.clip_end
-        mid = region.height * 0.5
-        pivot = view.view_location
+        cam.lens, cam.clip_start, cam.clip_end = space.lens, space.clip_start, space.clip_end
+        mid, pivot = region.height * 0.5, view.view_location
         span = region_2d_to_location_3d(region, view, (1.0, mid), pivot)
         span -= region_2d_to_location_3d(region, view, (0.0, mid), pivot)
         narrow = Config.EDGE_NARROW_PX * span.length * 0.5
@@ -1663,7 +1630,7 @@ class Viewer:
         if len(self.heat_pos) == 0:
             return
         gpu.state.point_size_set(Config.HEAT_PX)
-        shader = gpu.shader.from_builtin("SMOOTH_COLOR")
+        shader = gpu.shader.from_builtin("POINT_FLAT_COLOR")
         batch = batch_for_shader(shader, "POINTS", {"pos": self.heat_pos, "color": self.heat_color})
         batch.draw(shader)
 class App:
@@ -1803,18 +1770,8 @@ class App:
         self.log.flush()
     def shots(self, frame):
         due = [Path(path) for frame_s, path in args.shot_at if int(frame_s) == frame]
-        if not due:
-            return
-        self.viewer.sync_line()
-        bpy.context.view_layer.update()
-        if args.scan and "scan" in bpy.data.objects:
-            bpy.data.objects["scan"].hide_set(False)
-        with view3d():
-            bpy.ops.wm.redraw_timer(type="DRAW_WIN_SWAP", iterations=1)
-            for path in due:
-                path.parent.mkdir(parents=True, exist_ok=True)
-                bpy.ops.screen.screenshot(filepath=str(path.resolve()), check_existing=False)
-                print(f"SHOT frame={frame} path={path.as_posix()}", flush=True)
+        if due:
+            grab(frame, due)
     def bodies(self):
         scene = bpy.context.scene
         scene.gravity.z = -Config.GRAVITY_MS2
@@ -1837,13 +1794,9 @@ class App:
                     body.mesh_source = "FINAL"
                 body.restitution = Config.RESTITUTION
                 body.use_margin = Config.USE_MARGIN
-                volume = box.dx * box.dy * box.dz
-                if shape == "cone":
-                    volume = math.pi * volume / 12.0
-                if box.dynamic or shape == "cone":
-                    body.mass = MATERIALS[PARTS[box.part].material].density * volume
-                    body.mass /= Config.MM ** 3
                 if box.dynamic:
+                    body.mass = MATERIALS[PARTS[box.part].material].density * box.dx * box.dy * box.dz
+                    body.mass /= Config.MM ** 3
                     body.linear_damping = Config.LINEAR_DAMPING
                     body.angular_damping = Config.ANGULAR_DAMPING
                     body.use_deactivation = Config.USE_DEACTIVATION
@@ -1887,17 +1840,21 @@ def guard(fn):
         except Exception:
             _die()
     return wrapped
+def grab(frame, paths):
+    APP.viewer.sync_line()
+    bpy.context.view_layer.update()
+    if args.scan:
+        bpy.data.objects["scan"].hide_set(False)
+    with view3d():
+        bpy.ops.wm.redraw_timer(type="DRAW_WIN_SWAP", iterations=1)
+        for path in paths:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            bpy.ops.screen.screenshot(filepath=str(path.resolve()), check_existing=False)
+            print(f"SHOT frame={frame} path={path.as_posix()}", flush=True)
 def _finish():
     dismiss_splash()
     if args.shot:
-        APP.viewer.sync_line()
-        bpy.context.view_layer.update()
-        if args.scan and "scan" in bpy.data.objects:
-            bpy.data.objects["scan"].hide_set(False)
-        with view3d():
-            bpy.ops.wm.redraw_timer(type="DRAW_WIN_SWAP", iterations=1)
-            args.shot.parent.mkdir(parents=True, exist_ok=True)
-            bpy.ops.screen.screenshot(filepath=str(args.shot.resolve()), check_existing=False)
+        grab(bpy.context.scene.frame_current, [args.shot])
     bpy.ops.wm.quit_blender()
 def finish():
     guard(_finish)()
@@ -1951,9 +1908,7 @@ class Panel(bpy.types.Panel):
         for line in STATE["status"].split(" | "):
             col.label(text=line)
 def _start():
-    window = bpy.context.window_manager.windows[0]
-    area = next(item for item in window.screen.areas if item.type == "VIEW_3D")
-    region = next(item for item in area.regions if item.type == "WINDOW")
+    window, area, region = view_window()
     area.spaces.active.show_region_ui = True
     with bpy.context.temp_override(window=window, area=area, region=region):
         bpy.ops.forgecad.live_start("INVOKE_DEFAULT")

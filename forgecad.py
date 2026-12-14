@@ -47,8 +47,8 @@ class Config:
     ARROW_HEAD, ARROW_WING, ARROW_ALIGN = 0.3, 0.5, 0.9
     ARROW_EPS, AXIS_EPS, QUAT_EPS = 1e-8, 1e-8, 1e-8
     ARROW_REF, ARROW_ALT = (0.0, 0.0, 1.0), (1.0, 0.0, 0.0)
-    EDGE_NARROW, EDGE_RATIO, EDGE_LEVEL = 0.012, 2, 8
-    DASH_ON, DASH_OFF, INK_OPACITY = 12, 3, 1.0
+    EDGE_NARROW, EDGE_RATIO, EDGE_LEVEL = 0.0005, 2, 8
+    DASH_ON, DASH_OFF, INK_OPACITY = 16, 8, 1.0
     INK_RGBA = (0.0, 0.0, 0.0, 1.0)
     KELVIN, MM, BYTE = 273.15, 1000.0, 255
     HOUR_S, JET_MM, MIB = 3600, 1e6, 1048576
@@ -1379,7 +1379,7 @@ class Viewer:
             if dashed:
                 sample = obj.modifiers.new("Sample", "GREASE_PENCIL_SIMPLIFY")
                 sample.mode = "SAMPLE"
-                sample.length = Config.EDGE_NARROW
+                sample.length = Config.EDGE_NARROW * 2
                 dash = obj.modifiers.new("Dash", "GREASE_PENCIL_DASH")
                 dash.segments[0].dash = Config.DASH_ON
                 dash.segments[0].gap = Config.DASH_OFF
@@ -1720,7 +1720,6 @@ class App:
         due = [Path(path) for frame_s, path in args.shot_at if int(frame_s) == frame]
         if not due:
             return
-        line_counts(frame)
         with view3d():
             bpy.ops.wm.redraw_timer(type="DRAW_WIN_SWAP", iterations=1)
             for path in due:
@@ -1790,24 +1789,8 @@ def guard(fn):
         except Exception:
             _die()
     return wrapped
-def line_counts(frame):
-    with view3d():
-        bpy.ops.wm.redraw_timer(type="DRAW_WIN_SWAP", iterations=1)
-    graph = bpy.context.evaluated_depsgraph_get()
-    scene = bpy.context.scene
-    for name in ("visible", "hidden"):
-        obj = bpy.data.objects[name].evaluated_get(graph)
-        layer = obj.data.layers["ink"]
-        drawn = layer.get_frame_at(scene.frame_current) or layer.current_frame()
-        count = len(drawn.drawing.strokes) if drawn else 0
-        text = f"LINEART name={name} frame={frame} strokes={count}"
-        print(text, flush=True)
-        APP.log.write(text + "\n")
-    APP.log.flush()
 def _finish():
     dismiss_splash()
-    frame = bpy.context.scene.frame_current
-    line_counts(frame)
     if args.shot:
         args.shot.parent.mkdir(parents=True, exist_ok=True)
         bpy.ops.screen.screenshot(filepath=str(args.shot.resolve()), check_existing=False)

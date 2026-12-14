@@ -62,6 +62,7 @@ class Config:
     GATE_YAW_DEG = 3.0
     GATE_OFFSET_MM = 40.0
     GATE_YAW_BIAS_DEG = 0.0
+    DROP_ANCHOR = False
     GATE_EDGE_Z0 = 80.0
     GATE_EDGE_Z1 = 40.0
     GATE_EDGE_PAD = 150.0
@@ -261,7 +262,9 @@ MATERIALS = (
     Mat(2085.7170099160945, 1.04, 962, "#e9b48a"),
     Mat(7850, 53.334, 439.8, "#7a8a99", cp_curve=STEEL_CP, k_curve=STEEL_K),
     Mat(980, 1.7, 850, "#302b28", diameter=0.015, drag="ergun",
-        voidage=0.45, lhv=28200000, ignition_c=650, hot_c=1000, rate=100))
+        voidage=0.45, lhv=28200000, ignition_c=650, hot_c=1000, rate=100),
+    Mat(2085.7170099160945, 1.04, 962, "#b9b1a8"))
+SURROUNDINGS = len(MATERIALS) - 1
 MATERIAL_RGB = np.array([rgb_of(item.color) for item in MATERIALS], np.float32)
 PARTS = (
     Part("box", FIREBRICK),
@@ -340,6 +343,66 @@ def edge_yaw(world, loops, lo, hi):
     hist, edges = np.histogram(folded, bins=90, range=(-45, 45))
     peak = int(np.argmax(hist))
     return float(0.5 * (edges[peak] + edges[peak + 1]))
+def solved_build(build, scan):
+    if not scan or not Config.DROP_ANCHOR:
+        return build
+    skip = set(ANCHOR)
+    boxes = tuple(box for box in build.boxes if box.name not in skip)
+    return Build(boxes, build.regions, build.holes, build.wind)
+def voxel_shell(world, tris, lo, dx, n):
+    mask = np.zeros(int(np.prod(n)), np.uint8)
+    floor = np.full((int(n[0]), int(n[1])), np.iinfo(np.int32).max, np.int32)
+    origin = np.asarray(lo, np.float64)
+    step = float(dx)
+    shape = np.asarray(n, np.int32)
+    for start in range(0, len(tris), 200000):
+        tri = world[tris[start:start + 200000]]
+        normal = np.cross(tri[:, 1] - tri[:, 0], tri[:, 2] - tri[:, 0])
+        area = np.linalg.norm(normal, axis=1)
+        nz = np.abs(normal[:, 2]) / np.maximum(area, 1e-12)
+        mins = tri.min(axis=1)
+        maxs = tri.max(axis=1)
+        ilo = np.floor((mins - origin) / step).astype(np.int32)
+        ihi = np.floor((maxs - origin) / step).astype(np.int32)
+        inside = np.all(ihi >= 0, axis=1) & np.all(ilo < shape, axis=1)
+        ilo = np.clip(ilo, 0, shape - 1)
+        ihi = np.clip(ihi, 0, shape - 1)
+        single = inside & np.all(ilo == ihi, axis=1)
+        wall = single & (nz < 0.55) & ((maxs[:, 2] - mins[:, 2]) > step * 0.5)
+        ground = single & ~wall
+        if np.any(wall):
+            cell = ilo[wall]
+            mask[encode(cell[:, 0], cell[:, 1], cell[:, 2], shape)] = 1
+        if np.any(ground):
+            cell = ilo[ground]
+            mask[encode(cell[:, 0], cell[:, 1], cell[:, 2], shape)] = 1
+            flat = cell[:, 0] + int(shape[0]) * cell[:, 1]
+            np.minimum.at(floor.ravel(), flat, cell[:, 2])
+        multi = np.flatnonzero(inside & np.any(ilo != ihi, axis=1))
+        for index in multi:
+            vertical = nz[index] < 0.55 and (maxs[index, 2] - mins[index, 2]) > step * 0.5
+            xs = range(int(ilo[index, 0]), int(ihi[index, 0]) + 1)
+            ys = range(int(ilo[index, 1]), int(ihi[index, 1]) + 1)
+            zs = range(int(ilo[index, 2]), int(ihi[index, 2]) + 1)
+            for x in xs:
+                for y in ys:
+                    for z in zs:
+                        mask[encode(x, y, z, shape)] = 1
+            if not vertical:
+                flat = int(ilo[index, 0]) + int(shape[0]) * int(ilo[index, 1])
+                floor.ravel()[flat] = min(int(floor.ravel()[flat]), int(ilo[index, 2]))
+    valid = floor < np.iinfo(np.int32).max
+    xs, ys = np.nonzero(valid)
+    if len(xs):
+        tops = floor[xs, ys]
+        counts = tops + 1
+        total = int(counts.sum())
+        starts = np.cumsum(counts) - counts
+        xrep = np.repeat(xs, counts)
+        yrep = np.repeat(ys, counts)
+        zrep = np.arange(total) - np.repeat(starts, counts)
+        mask[xrep + int(shape[0]) * (yrep + int(shape[1]) * zrep)] = 1
+    return mask
 PIT = Region("pit", 0, 64, 64, 578, 230, 394)
 INLET = Region("inlet", -160, 159, 100, 20, 40, 40)
 TIP = Region("tip", 60, 159, 100, 20, 40, 40)
@@ -449,7 +512,7 @@ def tube_cells(owner, inlet, jet, build, poses, lo, dx, n, ul, blower):
         inside = (along >= 0.0) & (along < pipe.dz)
         ids = flat_index(grid, n)
         for hole in build.holes:
-            if hole.pipe != pipe.name:
+            if hole.pipe != pipe.name or hole.host not in names:
                 continue
             host = names[hole.host] + 1
             cut = inside & (radius < hole.diameter_mm / 2.0) & (owner[ids] == host)
@@ -886,7 +949,7 @@ def store_temperature(celsius, solid):
         return np.asarray(celsius, np.float32).astype(np.float16), np.float16
     return np.asarray(celsius, np.float32), np.float32
 class Lattice:
-    def __init__(self, build, cell_mm, wind, heat, blower, fire, gravity):
+    def __init__(self, build, cell_mm, wind, heat, blower, fire, gravity, shell):
         self.fire, self.gravity, self.blower, self.wind = fire, gravity, blower, wind
         self.thermal = None
         self.primed = False
@@ -908,16 +971,25 @@ class Lattice:
             self.scale_ms = Config.REFERENCE_MS
         self._domain(cell_mm)
         self._clock()
+        if shell is None:
+            self.scan_mask = None
+        else:
+            self.scan_mask = voxel_shell(shell[0], shell[1], self.lo_mm, self.dx_mm, self.n)
         self.done = wp.Event()
         self.cx, self.cy, self.cz = (wp.array([c[k] for c in C], dtype=int) for k in range(3))
         self.w, self.opp = wp.array(W, dtype=float), wp.array(OPP, dtype=int)
         self.solid = wp.zeros(self.cells, dtype=int)
         self.owner = wp.zeros(self.cells, dtype=int)
         self.mat = wp.zeros(self.cells, dtype=int)
-        self.ids = np.array([AIR] + [PARTS[box.part].material for box in self.boxes], np.int32)
-        self.entry = np.array([1.0] + [
+        mats = [PARTS[box.part].material for box in self.boxes]
+        voids = [
             MATERIALS[PARTS[box.part].material].voidage if PARTS[box.part].shape == "porous" else 0.0
-            for box in self.boxes], np.float32)
+            for box in self.boxes]
+        if self.scan_mask is not None:
+            mats.append(SURROUNDINGS)
+            voids.append(0.0)
+        self.ids = np.array([AIR] + mats, np.int32)
+        self.entry = np.array([1.0] + voids, np.float32)
         self.live_rho = wp.ones(self.cells, dtype=float)
         self.uwall = wp.zeros(self.cells, dtype=wp.vec3)
         self.acc = wp.zeros(self.cells, dtype=wp.vec4)
@@ -1076,6 +1148,8 @@ class Lattice:
             return
         owner, inlet, jet = raster(
             self.build, self.pose, self.lo_mm, self.dx_mm, self.n, self.ul, self.blower)
+        if self.scan_mask is not None:
+            owner[(owner == 0) & (self.scan_mask > 0)] = len(self.boxes) + 1
         self.owner_np = owner
         self.owner.assign(owner)
         self.mat.assign(self.ids[owner])
@@ -1461,6 +1535,12 @@ class View:
             loops.append((int(verts[0]), int(verts[1]), int(verts[2])))
         yaw = edge_yaw(world, loops, lo, hi)
         self.gate = (yaw, offset)
+        mesh = obj.data
+        mesh.calc_loop_triangles()
+        flat = np.empty(len(mesh.loop_triangles) * 3, np.int32)
+        mesh.loop_triangles.foreach_get("vertices", flat)
+        self.scan_world = world
+        self.scan_tris = flat.reshape(-1, 3)
     def look(self, view):
         for screen in bpy.data.screens:
             for area in screen.areas:
@@ -1653,7 +1733,7 @@ def mismatch_of(a, b, c):
 def box_text(bounds):
     return ",".join(f"{v:.3f}" for v in pair_span(bounds))
 class Archive:
-    def __init__(self, build_name, flags, lattice):
+    def __init__(self, build_name, flags, lattice, pose_rot, pose_shift):
         stamp = time.strftime("%Y%m%d-%H%M%S")
         self.dir = ROOT / "out" / "runs" / f"{build_name}-{stamp}"
         self.dir.mkdir(parents=True, exist_ok=True)
@@ -1662,6 +1742,10 @@ class Archive:
             Config.GRAVITY_MS2, Config.REFERENCE_MS, Config.WIND_MS, Config.GROUND_Z_MM,
             Config.LIVE_FPS, Config.HEAT_MARK_C, Config.ERGUN_A, Config.ERGUN_B,
             Config.SCAN_SCALE_MM], np.float64)
+        if lattice.scan_mask is None:
+            mask = np.zeros(1, np.uint8)
+        else:
+            mask = lattice.scan_mask
         np.savez_compressed(
             self.dir / "run.npz",
             build=np.array(build_name),
@@ -1669,8 +1753,9 @@ class Archive:
             fire=np.float64(flags[3]), gravity=np.float64(flags[4]), cell=np.float64(flags[5]),
             lo=np.array(lattice.lo_mm, np.float64), dx=np.float64(lattice.dx_mm),
             shape=np.array(lattice.n, np.int32), cfg=cfg,
-            scan_rot=np.array(Config.SCAN_ROTATION, np.float64),
-            scan_shift=np.array(Config.SCAN_SHIFT_MM, np.float64))
+            scan_rot=np.array(pose_rot, np.float64),
+            scan_shift=np.array(pose_shift, np.float64),
+            scan_mask=mask)
     def write(self, frame, lattice, pose, heat_mm, status):
         velocity, solid, _ = lattice.fields()
         celsius = lattice.temperature
@@ -1724,17 +1809,24 @@ class App:
             self.log.close()
             os._exit(1)
     def _open_live(self):
-        self.lattice = Lattice(
-            BUILDS[args.build], args.cell, args.wind, args.heat, args.blower, args.fire, args.gravity)
+        source = BUILDS[args.build]
         pose = (Config.SCAN_ROTATION, Config.SCAN_SHIFT_MM, Config.SCAN_SCALE_MM)
-        self.viewer.prepare(self.lattice.build, args.scan, pose)
+        self.viewer.prepare(source, args.scan, pose)
         self._check_gate()
+        shell = None
+        if args.scan:
+            shell = (self.viewer.scan_world, self.viewer.scan_tris)
+        build = solved_build(source, args.scan)
+        self.lattice = Lattice(
+            build, args.cell, args.wind, args.heat, args.blower, args.fire, args.gravity, shell)
         self._paint_live(True)
         self._audit()
         if args.gravity:
             self.viewer.bodies(self.lattice.build)
         flags = (args.wind, args.blower, args.heat, args.fire, args.gravity, args.cell)
-        self.archive = Archive(args.build, flags, self.lattice)
+        self.archive = Archive(args.build, flags, self.lattice, pose[0], pose[1])
+        if self.lattice.scan_mask is not None:
+            self.say(f"SCAN cells={int(self.lattice.scan_mask.sum())}")
         self.say(f"RUN path={self.archive.dir.as_posix()}")
         self._scene_clock()
         self.viewer.bind()
@@ -1757,6 +1849,8 @@ class App:
         pose = (run["scan_rot"], run["scan_shift"], float(run["cfg"][-1]))
         self.viewer.prepare(self.build, args.scan, pose)
         self._check_gate()
+        if args.scan:
+            self.say(f"SCAN cells={int(run['scan_mask'].sum())}")
         self._scene_clock()
         self.viewer.bind()
         self.viewer.look(tuple(args.view))

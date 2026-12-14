@@ -1,15 +1,8 @@
-# Whitelist: everything is untracked unless re-included below.
 *
 !*/
-# Heavy runtime folders re-ignored only to keep git from walking them
 .venv/
 .warp/
 out/
 __pycache__/
-# Tracked set
 !.gitignore
-!README.md
-!AGENTS.md
-!examples/*.json
-!parts/*.json
 !forgecad.py

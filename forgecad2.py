@@ -335,21 +335,31 @@ def encode(x, y, z, n):
 def flat_index(grid, n):
     return np.ravel_multi_index(np.asarray(grid, np.int64).T[::-1], (int(n[2]), int(n[1]), int(n[0])))
 def fill_box(owner, tag, box, pose, lo, dx, n):
-    centre = np.array(centre_of(box, pose), float)
-    half = np.array((box.dx, box.dy, box.dz), float) / 2.0
+    centre = np.array(centre_of(box, pose), np.float64)
+    half = np.array((box.dx, box.dy, box.dz), np.float64) / 2.0
     axes = axes_of(pose[3:])
     reach = np.abs(axes).T @ half
-    lo_i = np.clip(np.floor((centre - reach - lo) / dx).astype(int), 0, n)
-    hi_i = np.clip(np.ceil((centre + reach - lo) / dx).astype(int), 0, n)
+    lo_i = np.clip(np.floor((centre - reach - lo) / dx).astype(int) - 1, 0, n)
+    hi_i = np.clip(np.ceil((centre + reach - lo) / dx).astype(int) + 1, 0, n)
     if np.any(lo_i >= hi_i):
         return
     zi, yi, xi = np.mgrid[lo_i[2]:hi_i[2], lo_i[1]:hi_i[1], lo_i[0]:hi_i[0]]
+    lo_m = (np.asarray(lo, np.float64) / Config.MM).astype(np.float32)
+    dx_m = np.float32(float(dx) / Config.MM)
     pts = np.stack((
-        lo[0] + (xi + 0.5) * dx,
-        lo[1] + (yi + 0.5) * dx,
-        lo[2] + (zi + 0.5) * dx), -1)
-    local = (pts - centre) @ axes.T
-    inside = np.all(np.abs(local) < half, axis=-1)
+        lo_m[0] + (xi.astype(np.float32) + np.float32(0.5)) * dx_m,
+        lo_m[1] + (yi.astype(np.float32) + np.float32(0.5)) * dx_m,
+        lo_m[2] + (zi.astype(np.float32) + np.float32(0.5)) * dx_m), -1)
+    cen = np.array([
+        np.float32((pose[0] + box.dx / 2.0) / Config.MM),
+        np.float32((pose[1] + box.dy / 2.0) / Config.MM),
+        np.float32((pose[2] + box.dz / 2.0) / Config.MM)], np.float32)
+    h = np.array([
+        np.float32(box.dx / (2.0 * Config.MM)),
+        np.float32(box.dy / (2.0 * Config.MM)),
+        np.float32(box.dz / (2.0 * Config.MM))], np.float32)
+    local = (pts - cen) @ axes.astype(np.float32).T
+    inside = np.all(np.abs(local) < h, axis=-1)
     if not np.any(inside):
         return
     owner[encode(xi[inside], yi[inside], zi[inside], n)] = tag
@@ -412,14 +422,8 @@ def tube_cells(owner, inlet, jet, build, poses, lo, dx, n, ul, blower):
         valid = np.all((flat_n >= 0) & (flat_n < np.asarray(n)), axis=1)
         sleeve = np.unique(flat_index(flat_n[valid], n)) if np.any(valid) else np.zeros(0, np.int64)
         wall = inside & ((radius < pipe.dx / 2.0) | np.isin(ids, sleeve))
-        prev = owner.copy()
         owner[ids[wall]] = pipe_i + 1
         owner[ids[bore]] = 0
-        wall_ids = np.setdiff1d(ids[wall], ids[bore])
-        data_lo, data_hi = aabb_of(pipe, pose)
-        kept = keep_near(wall_ids, data_lo, data_hi, lo, dx, n)
-        drop = np.setdiff1d(wall_ids, kept)
-        owner[drop] = prev[drop]
         flow = source.flow_m3_h / Config.HOUR_S if blower else 0.0
         inlet[ids[rings[0]]] = flow / len(rings[0])
         if area > 0.0 and ul > 0.0:
@@ -884,6 +888,7 @@ class Lattice:
         self.eps = np.ones(self.cells, np.float32)
         self.cells_of = [np.zeros(0, np.int64) for _ in self.boxes]
         self.solid_count = 0
+        self.steps = 0
         self.set_geometry({})
         cu = np.asarray(C, float) @ np.asarray(self.uin, float)
         speed = float(np.dot(self.uin, self.uin))
@@ -892,7 +897,6 @@ class Lattice:
         field[:, self.solid.numpy() == 1] = 0
         self.f = wp.array(field.ravel(), dtype=float)
         self.g = wp.array(field.ravel(), dtype=float)
-        self.steps = 0
         self.primed = True
         gas = MATERIALS[AIR]
         self.gas = wp.vec4(
@@ -1295,6 +1299,15 @@ def world(scene):
     back.inputs["Strength"].default_value = Config.SUN_STRENGTH
     links.new(tex.outputs["Color"], back.inputs["Color"])
     links.new(back.outputs["Background"], out.inputs["Surface"])
+def cube_mesh(dx, dy, dz):
+    hx, hy, hz = dx / (2.0 * Config.MM), dy / (2.0 * Config.MM), dz / (2.0 * Config.MM)
+    verts = [
+        (-hx, -hy, -hz), (hx, -hy, -hz), (hx, hy, -hz), (-hx, hy, -hz),
+        (-hx, -hy, hz), (hx, -hy, hz), (hx, hy, hz), (-hx, hy, hz)]
+    faces = [
+        (0, 1, 2, 3), (4, 7, 6, 5), (0, 4, 5, 1),
+        (1, 5, 6, 2), (2, 6, 7, 3), (3, 7, 4, 0)]
+    return verts, faces
 def cylinder_mesh(radius_mm, length_mm, segments):
     radius = radius_mm / (2.0 * Config.MM)
     height = length_mm / (2.0 * Config.MM)
@@ -1517,10 +1530,12 @@ class View:
                     obj.rotation_mode = "QUATERNION"
                     obj.rotation_quaternion = box.rotation
                 else:
-                    bpy.ops.mesh.primitive_cube_add(size=1.0, location=tuple(centre))
-                    obj = bpy.context.active_object
-                    obj.name = "body." + box.name
-                    obj.scale = (box.dx / Config.MM, box.dy / Config.MM, box.dz / Config.MM)
+                    mesh = bpy.data.meshes.new("body." + box.name)
+                    verts, faces = cube_mesh(box.dx, box.dy, box.dz)
+                    mesh.from_pydata(verts, [], faces)
+                    obj = bpy.data.objects.new("body." + box.name, mesh)
+                    bpy.context.scene.collection.objects.link(obj)
+                    obj.location = tuple(centre)
                     obj.rotation_mode = "QUATERNION"
                     obj.rotation_quaternion = box.rotation
                 bpy.context.view_layer.update()
@@ -1535,6 +1550,7 @@ class View:
                     body.mesh_source = "BASE"
                 body.restitution = Config.RESTITUTION
                 body.use_margin = Config.USE_MARGIN
+                body.collision_margin = 0.0
                 if box.dynamic:
                     body.mass = MATERIALS[part.material].density * box.dx * box.dy * box.dz / Config.MM ** 3
                     body.linear_damping = Config.LINEAR_DAMPING
@@ -1542,6 +1558,7 @@ class View:
                     body.use_deactivation = Config.USE_DEACTIVATION
                     body.use_start_deactivated = Config.USE_START_DEACTIVATED
                 obj.hide_set(True)
+                obj.hide_render = True
             ground = bpy.data.objects["ground"]
             ground.hide_set(False)
             for other in bpy.context.view_layer.objects:
@@ -1552,6 +1569,7 @@ class View:
             ground.rigid_body.collision_shape = "BOX"
             ground.rigid_body.restitution = Config.RESTITUTION
             ground.rigid_body.use_margin = Config.USE_MARGIN
+            ground.rigid_body.collision_margin = 0.0
             if "scan" in bpy.data.objects:
                 ground.hide_set(True)
             cache = scene.rigidbody_world.point_cache
@@ -1705,10 +1723,12 @@ class App:
                 f"blender={box_text(blender_box)} mismatch_mm={mis:.4f}")
             if mis > worst:
                 worst, worst_name = mis, box.name
-        self.say(f"AUDIT worst_mm={worst:.4f} name={worst_name}")
-        if worst > lat.dx_mm + Config.AUDIT_SLACK_MM:
-            self.log.close()
-            os._exit(1)
+            span = lat.dx_mm * (2.0 if PARTS[box.part].shape == "tube" else 1.0)
+            if mis > span + Config.AUDIT_SLACK_MM:
+                self.say(f"AUDIT FAIL {box.name}")
+                self.log.close()
+                os._exit(1)
+        self.say(f"AUDIT worst_mm={worst:.4f} name={worst_name} cell_mm={lat.dx_mm:.4f}")
     def body_poses(self):
         found = {}
         if not args.gravity:

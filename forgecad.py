@@ -42,6 +42,9 @@ class Config:
     CANOPY_CLEAR_MM, CANOPY_MIN_MM, CANOPY_SUPPORT = 220.0, 40.0, 3
     WALL_CLEAR_MM, WALL_COUNT = 60.0, 12
     YARD_MARGIN_MM = {"up": 300, "down": 300, "side": 300, "top": 550}
+    ARROW_CAP, HEAT_CAP, ARROW_M, ARROW_PX, HEAT_PX = 2500, 2500, 0.35, 3.0, 8.0
+    ARROW_COLOR, BRICK_ALPHA = (0.15, 0.45, 0.95, 1.0), 0.35
+    EDGE_NARROW, EDGE_WIDE = 0.012, 0.024
 IDENTITY = (1.0, 0.0, 0.0, 0.0)
 C = [(0, 0, 0), (1, 0, 0), (-1, 0, 0), (0, 1, 0), (0, -1, 0), (0, 0, 1), (0, 0, -1), (1, 1, 0), (-1, -1, 0), (1, -1, 0), (-1, 1, 0),
      (1, 0, 1), (-1, 0, -1), (1, 0, -1), (-1, 0, 1), (0, 1, 1), (0, -1, -1), (0, 1, -1), (0, -1, 1)]
@@ -1043,6 +1046,10 @@ class Scene:
         L(attr.outputs["Fac"], add.inputs[0]); L(add.outputs["Value"], body.inputs["Temperature"]); L(body.outputs["Color"], emit.inputs["Color"])
         L(attr.outputs["Fac"], span.inputs["Value"]); L(span.outputs["Result"], emit.inputs["Strength"]); L(bsdf.outputs["BSDF"], mix.inputs[0])
         L(emit.outputs["Emission"], mix.inputs[1]); L(mix.outputs["Shader"], out.inputs["Surface"])
+        if entry.part.shape == "box":
+            material.surface_render_method = "BLENDED"
+            material.use_transparency_overlap = True
+            bsdf.inputs["Alpha"].default_value = Config.BRICK_ALPHA
         return material
     def height_mesh(self, entry):
         pitch, rows = entry.part.raw["pitch_mm"] / 1000.0, entry.part.raw["heights_mm"]
@@ -1060,6 +1067,8 @@ class Scene:
     def build(self, build):
         scene = bpy.context.scene
         scene.unit_settings.system, scene.unit_settings.length_unit = "METRIC", "MILLIMETERS"
+        solids = bpy.data.collections.new("solids")
+        scene.collection.children.link(solids)
         for entry in build.boxes:
             if entry.part.shape in ("heightmap", "interval"):
                 obj = self.height_mesh(entry)
@@ -1086,6 +1095,8 @@ class Scene:
             hot = obj.data.attributes.new("celsius", "FLOAT", "POINT")
             hot.data.foreach_set("value", [Config.AMBIENT_C] * len(hot.data))
             obj.data.materials.append(self.material(entry, obj.color))
+            if entry.part.shape == "box":
+                solids.objects.link(obj)
         for entry in build.boxes:
             for pipe, diameter in entry.holes:
                 cutter = self.mesh(pipe, ((diameter, -1), (diameter, 1)))
@@ -1094,6 +1105,26 @@ class Scene:
                 cutter.hide_set(True)
                 mod = bpy.data.objects[entry.name].modifiers.new("Opening", "BOOLEAN")
                 mod.operation, mod.solver, mod.object = "DIFFERENCE", "EXACT", cutter
+def line_art():
+    # ISO 128-2:2022 type 02.1 is dash 12d gap 3d; wide is twice narrow. Type 05.1 is the scan skin, not per-triangle ink.
+    solids = bpy.data.collections.get("solids")
+    def strokes(name, level, radius, dashed):
+        data = bpy.data.grease_pencils.new(name)
+        obj = bpy.data.objects.new(name, data)
+        bpy.context.scene.collection.objects.link(obj)
+        data.layers.new("ink").frames.new(1)
+        art = obj.modifiers.new("Line", "LINEART")
+        art.source_type, art.source_collection = "COLLECTION", solids
+        art.level_start, art.level_end = level
+        art.use_contour = art.use_crease = True
+        art.radius = radius
+        if dashed:
+            dash = obj.modifiers.new("Dash", "GREASE_PENCIL_DASH")
+            dash.segments[0].dash = 12
+            dash.segments[0].gap = 3
+        return obj
+    strokes("visible", (0, 0), Config.EDGE_WIDE, False)
+    strokes("hidden", (1, 8), Config.EDGE_NARROW, True)
 def view3d():
     window = bpy.context.window_manager.windows[0]
     area = next(item for item in window.screen.areas if item.type == "VIEW_3D")
@@ -1275,55 +1306,61 @@ class Viewer:
         scene = bpy.context.scene
         scene.view_settings.view_transform, scene.view_settings.look = "AgX", "None"
     def make_field(self):
-        cap = Config.FIELD_CAP
-        corners = np.array([[x, y, z] for x in (-1.0, 1.0) for y in (-1.0, 1.0) for z in (-1.0, 1.0)], np.float32)
-        quads = ((0, 1, 3, 2), (4, 6, 7, 5), (0, 4, 5, 1), (2, 3, 7, 6), (0, 2, 6, 4), (1, 5, 7, 3))
-        faces = [tuple(i * 8 + v for v in quad) for i in range(cap) for quad in quads]
-        mesh = bpy.data.meshes.new("field")
-        mesh.from_pydata([(0.0, 0.0, 0.0)] * (cap * 8), [], faces)
-        mesh.color_attributes.new("surface", "FLOAT_COLOR", "POINT")
-        obj = bpy.data.objects.new("field", mesh)
-        bpy.context.scene.collection.objects.link(obj)
-        material = bpy.data.materials.new("field")
-        material.use_nodes = True
-        nodes, links = material.node_tree.nodes, material.node_tree.links
-        color, bsdf = nodes.new("ShaderNodeVertexColor"), nodes["Principled BSDF"]
-        color.layer_name = "surface"
-        links.new(color.outputs["Color"], bsdf.inputs["Base Color"])
-        links.new(color.outputs["Color"], bsdf.inputs["Emission Color"])
-        links.new(color.outputs["Alpha"], bsdf.inputs["Emission Strength"])
-        obj.data.materials.append(material)
-        obj.show_in_front = True
-        self.field, self.field_corners = obj, corners
-    def draw_field(self, w, u, solid):
-        started, speed = time.perf_counter(), np.linalg.norm(u, axis=-1)
-        if w.thermal:
-            show = (~solid) & (w.temperature > Config.HEAT_MARK_C)
-            score = np.where(show, w.temperature, -1.0)
-        else:
-            show = (~solid) & (speed * w.ul > Config.MARKER_MIN_MS)
-            score = np.where(show, speed, -1.0)
+        import gpu
+        from gpu_extras.batch import batch_for_shader
+        self.gpu, self.batch_for = gpu, batch_for_shader
+        self.arrows, self.heat, self.heat_color, self.arrow_log = [], [], [], ""
+        bpy.types.SpaceView3D.draw_handler_add(self._draw_gpu, (), "WINDOW", "POST_VIEW")
+    def _draw_gpu(self):
+        gpu, batch_for = self.gpu, self.batch_for
+        gpu.state.depth_test_set("LESS_EQUAL")
+        if self.arrows:
+            shader = gpu.shader.from_builtin("POLYLINE_UNIFORM_COLOR")
+            batch = batch_for(shader, "LINES", {"pos": self.arrows})
+            shader.bind()
+            shader.uniform_float("viewportSize", gpu.state.viewport_get()[2:])
+            shader.uniform_float("lineWidth", Config.ARROW_PX)
+            shader.uniform_float("color", Config.ARROW_COLOR)
+            batch.draw(shader)
+        if self.heat:
+            shader = gpu.shader.from_builtin("SMOOTH_COLOR")
+            batch = batch_for(shader, "POINTS", {"pos": self.heat, "color": self.heat_color})
+            gpu.state.point_size_set(Config.HEAT_PX)
+            batch.draw(shader)
+        gpu.state.depth_test_set("NONE")
+    def _pick(self, score, cap):
         flat = np.asarray(score).ravel()
         idx = np.flatnonzero(flat >= 0)
-        if len(idx) > Config.FIELD_CAP:
-            idx = idx[np.argpartition(flat[idx], -Config.FIELD_CAP)[-Config.FIELD_CAP:]]
-        self.field_count = int(len(idx))
-        centres, colors = np.zeros((Config.FIELD_CAP, 3), np.float32), np.zeros((Config.FIELD_CAP, 4), np.float32)
-        if len(idx):
-            zz, yy, xx = np.unravel_index(idx, solid.shape)
-            centres[:len(idx), 0] = (xx + 0.5) * w.dx_mm + w.lo_mm[0]
-            centres[:len(idx), 1] = (yy + 0.5) * w.dx_mm + w.lo_mm[1]
-            centres[:len(idx), 2] = (zz + 0.5) * w.dx_mm + w.lo_mm[2]
-            centres /= 1000.0
-            values = w.temperature.ravel()[idx] if w.thermal else speed.ravel()[idx] / Config.U_LB
-            colors[:len(idx)] = temperature_color(values) if w.thermal else cmap(values)
-            if w.thermal:
-                self.field_max_C = float(values.max())
-        corners = centres[:, None, :] + self.field_corners[None, :, :] * (Config.FIELD_HALF * w.dx)
-        mesh = self.field.data
-        mesh.vertices.foreach_set("co", np.ascontiguousarray(corners, np.float32).ravel())
-        mesh.color_attributes["surface"].data.foreach_set("color", np.repeat(colors, 8, axis=0).ravel())
-        mesh.update()
+        if len(idx) > cap:
+            idx = idx[np.argpartition(flat[idx], -cap)[-cap:]]
+        return idx
+    def _centres(self, w, idx, shape):
+        zz, yy, xx = np.unravel_index(idx, shape)
+        return np.stack(((xx + 0.5) * w.dx_mm + w.lo_mm[0], (yy + 0.5) * w.dx_mm + w.lo_mm[1], (zz + 0.5) * w.dx_mm + w.lo_mm[2]), 1) / 1000.0
+    def draw_field(self, w, u, solid):
+        started, speed = time.perf_counter(), np.linalg.norm(u, axis=-1)
+        self.arrows, self.heat, self.heat_color, self.arrow_log = [], [], [], ""
+        if args.wind or args.blower:
+            show = (~solid) & (speed * w.ul > Config.MARKER_MIN_MS)
+            idx = self._pick(np.where(show, speed, -1.0), Config.ARROW_CAP)
+            if len(idx):
+                origin = self._centres(w, idx, solid.shape)
+                vel = u.reshape(-1, 3)[idx] * w.ul
+                length = np.linalg.norm(vel, axis=1)
+                step = vel / (length[:, None] + 1e-8) * Config.ARROW_M
+                pairs = np.empty((len(idx) * 2, 3), np.float32)
+                pairs[0::2], pairs[1::2] = origin, origin + step
+                self.arrows = pairs.reshape(-1, 3).tolist()
+                best = int(np.argmax(length))
+                self.arrow_log = f"ARROW cell={int(idx[best])} u_ms={vel[best][0]:.4f},{vel[best][1]:.4f},{vel[best][2]:.4f}"
+        if w.thermal and (args.heat or args.fire):
+            show = (~solid) & (w.temperature > Config.HEAT_MARK_C)
+            idx = self._pick(np.where(show, w.temperature, -1.0), Config.HEAT_CAP)
+            if len(idx):
+                self.heat = self._centres(w, idx, solid.shape).tolist()
+                self.heat_color = temperature_color(w.temperature.ravel()[idx]).tolist()
+                self.field_max_C = float(w.temperature.ravel()[idx].max())
+        self.field_count = len(self.arrows) // 2 + len(self.heat)
         self.field_ms = (time.perf_counter() - started) * 1000
     def paint(self, w, u, solid):
         if w.thermal:
@@ -1350,7 +1387,7 @@ class App:
         self.physics = [name.capitalize() for name, on in (("wind", args.wind), ("blower", args.blower), ("heat", args.heat), ("fire", args.fire), ("gravity", args.gravity)) if on]
         self.lattice = Lattice(args.build.resolve(), args.cell, args.wind, args.heat, args.blower, args.fire, args.gravity)
         self.viewer = Viewer()
-        scene = Scene(); scene.clear(); scene.build(self.lattice.build); attach(self.lattice.build)
+        scene = Scene(); scene.clear(); scene.build(self.lattice.build); line_art(); attach(self.lattice.build)
         bpy.context.view_layer.objects.active = bpy.data.objects[self.lattice.build.boxes[0].name]
         blend = bpy.context.scene
         blend.frame_start, blend.frame_end, blend.render.fps = 1, Config.FRAME_END, Config.LIVE_FPS
@@ -1457,6 +1494,9 @@ class App:
         map_line = f"MAP ms={ms:.3f} wall={self.wall:.4f} field_ms={self.viewer.field_ms:.3f}"
         print(line, flush=True); print(map_line, flush=True)
         self.log.write(line + "\n" + map_line + "\n")
+        if self.viewer.arrow_log:
+            print(self.viewer.arrow_log, flush=True)
+            self.log.write(self.viewer.arrow_log + "\n")
         if args.gravity and self.dyn:
             scene, sub = bpy.context.scene, bpy.context.scene.rigidbody_world.substeps_per_frame
             g, dtb, nsub = abs(scene.gravity.z) * 1000.0, 1.0 / (scene.render.fps * sub), (frame - 1) * sub

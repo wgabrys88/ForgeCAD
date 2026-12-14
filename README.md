@@ -76,4 +76,13 @@ out/         run output (not tracked)
 .warp/       the CUDA 12 Warp wheel (not tracked)
 ```
 
+The full yard is the scanned ground, the masonry the scan holds up, and a porous crown the wind can pass through. Rebuild those parts from the stored scan fit, then run every switch except the blower:
+
+```powershell
+& "<path-to>\blender.exe" --window-geometry 553 0 1371 1031 --python-exit-code 1 --python forgecad.py -- examples/forge_demo.json --yard
+& "<path-to>\blender.exe" --window-geometry 553 0 1371 1031 --python-exit-code 1 --python forgecad.py -- examples/forge_yard.json --wind --heat --fire --gravity --start --cell 40 --shot-at 24 out/shots/yard_1s.png --shot-at 120 out/shots/yard_5s.png --stop-at 240 --shot out/shots/yard_10s.png
+```
+
+On this 6 GB Pascal card that cell is about 1.8 million cells and about 9 s a frame. The crown uses canopy drag (`cd` 0.15, leaf area 1 m²/m³; Shaw and Schumann 1992, https://elib.dlr.de/31629/1/bl-47-1992.pdf).
+
 The `.gitignore` is a whitelist. A new file is tracked only if it matches a line starting with `!`.

@@ -42,7 +42,7 @@ class Config:
     PANEL_SCALE, HEAT_MARK_C = 0.74, 350.0
     HEAT_CAP, HEAT_PX, ARROW_PX = 2500, 8.0, 3.0
     ARROW_COLOR = (0.15, 0.45, 0.95, 1.0)
-    BRICK_ALPHA, HIDDEN_ALPHA, FLOOR_ALPHA = 0.35, 0.0, 1.0
+    BRICK_ALPHA, FLOOR_ALPHA = 0.35, 1.0
     ARROW_STRIDE, ARROW_SEC, ARROW_MAX_M = 4, 0.07, 0.35
     ARROW_HEAD, ARROW_WING, ARROW_ALIGN = 0.3, 0.5, 0.9
     ARROW_EPS, AXIS_EPS, QUAT_EPS = 1e-8, 1e-8, 1e-8
@@ -1253,13 +1253,10 @@ def prism(dx, dy, dz, segments, rings):
         faces.append(tuple(reversed(range(count))))
         faces.append(tuple(range(count, 2 * count)))
     return verts, faces
-def rgba_material(name, rgba, blend):
+def rgba_material(name, rgba):
     material = bpy.data.materials.new(name)
     material.diffuse_color = rgba
     material.use_nodes = True
-    if blend:
-        material.surface_render_method = "BLENDED"
-        material.use_transparency_overlap = True
     bsdf = material.node_tree.nodes["Principled BSDF"]
     bsdf.inputs["Base Color"].default_value = (*rgba[:3], 1.0)
     bsdf.inputs["Alpha"].default_value = rgba[3]
@@ -1319,7 +1316,7 @@ class Viewer:
         data.update()
         obj = bpy.data.objects.new(name, data)
         bpy.context.scene.collection.objects.link(obj)
-        data.materials.append(self.hidden)
+        obj.display_type = "BOUNDS"
         return obj
     def build(self, build):
         scene = bpy.context.scene
@@ -1327,7 +1324,6 @@ class Viewer:
         scene.unit_settings.length_unit = "MILLIMETERS"
         solids = bpy.data.collections.new("solids")
         scene.collection.children.link(solids)
-        self.hidden = rgba_material("hidden", (1.0, 1.0, 1.0, Config.HIDDEN_ALPHA), True)
         named = {box.name: box for box in build.boxes}
         for box in build.boxes:
             part = PARTS[box.part]
@@ -1407,7 +1403,7 @@ class Viewer:
             bpy.context.view_layer.objects.active = obj
             bpy.ops.object.modifier_apply(modifier=mod.name)
         obj.data.materials.clear()
-        obj.data.materials.append(rgba_material("scan", Config.SCAN_RGBA, False))
+        obj.data.materials.append(rgba_material("scan", Config.SCAN_RGBA))
         scale = Config.SCAN_SCALE_MM / Config.MM
         obj.matrix_world = Matrix.LocRotScale(
             Vector(Config.SCAN_SHIFT_MM) / Config.MM,
@@ -1759,13 +1755,11 @@ class App:
             ground.name = "ground"
             ground.dimensions = ((x1 - x0) / Config.MM, (y1 - y0) / Config.MM, thick / Config.MM)
             bpy.context.view_layer.update()
-            ground.data.materials.clear()
-            ground.data.materials.append(self.viewer.hidden)
             bpy.ops.rigidbody.object_add(type="PASSIVE")
             ground.rigid_body.collision_shape = "BOX"
             ground.rigid_body.restitution = Config.RESTITUTION
             ground.rigid_body.use_margin = Config.USE_MARGIN
-            ground.hide_set(True)
+            ground.display_type = "BOUNDS"
             cache = scene.rigidbody_world.point_cache
             cache.frame_start, cache.frame_end = scene.frame_start, scene.frame_end
 def _die():

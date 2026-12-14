@@ -37,6 +37,11 @@ class Config:
     SCAN_INLIER_MM, SCAN_GROUND_MM, SCAN_TALL_MM, SCAN_BIN_MM = 50.0, 40.0, 150.0, 20.0
     SCAN_INLIER_FRAC, SCAN_COVERAGE, SCAN_RMS_MAX_MM = 0.5, 0.8, 40.0
     SCAN_RANSAC, SCAN_SAMPLES, SCAN_MARGIN_MM = 40, 6000, 400.0
+    YARD_PITCH_MM, GROUND_QUANTILE, GROUND_CAP_MM = 40.0, 0.2, 150.0
+    SMOOTH_PASSES, SPIKE_MM, HOLE_NEIGHBORS = 2, 80.0, 5
+    CANOPY_CLEAR_MM, CANOPY_MIN_MM, CANOPY_SUPPORT = 220.0, 40.0, 3
+    WALL_CLEAR_MM, WALL_COUNT = 60.0, 12
+    YARD_MARGIN_MM = {"up": 300, "down": 300, "side": 300, "top": 550}
 IDENTITY = (1.0, 0.0, 0.0, 0.0)
 C = [(0, 0, 0), (1, 0, 0), (-1, 0, 0), (0, 1, 0), (0, -1, 0), (0, 0, 1), (0, 0, -1), (1, 1, 0), (-1, -1, 0), (1, -1, 0), (-1, 1, 0),
      (1, 0, 1), (-1, 0, -1), (1, 0, -1), (-1, 0, 1), (0, 1, 1), (0, -1, -1), (0, 1, -1), (0, -1, 1)]
@@ -391,7 +396,10 @@ class Build:
                 self.scan = data["scan"]
             groups.update(data.get("groups", {}))
             for name, changes in data.get("overrides", {}).items():
-                entries[name][0].update(changes)
+                raw, source = entries[name]
+                raw.update(changes)
+                if "part" in changes and source != "":
+                    entries[name] = raw, base / changes["part"]
             for collection in ("boxes", "regions"):
                 for raw in data.get(collection, []):
                     name = raw["name"]
@@ -445,7 +453,7 @@ class Cells:
         v3 = lambda rows: wp.array(rows, dtype=wp.vec3)
         wp.launch(k_voxel, self.cells, [wp.vec3i(*self.n), wp.vec3(*(self.lo_mm / 1000)), self.dx, len(b),
             v3([[c / 1000 for c in e.centre] for e in b]), v3([a[0] for a in axes]), v3([a[1] for a in axes]), v3([a[2] for a in axes]),
-            v3([[e.dx / 2000, e.dy / 2000, e.dz / 2000] if e.part.shape not in ("tube", "heightmap") else [0, 0, 0] for e in b]),
+            v3([[e.dx / 2000, e.dy / 2000, e.dz / 2000] if e.part.shape not in ("tube", "heightmap", "interval") else [0, 0, 0] for e in b]),
             self.solid, v3(self.vlin), v3(self.omg), self.ul, self.uwall, self.ids, self.owner, self.mat])
         new = self.solid.numpy()
         if self.tubes:
@@ -513,7 +521,7 @@ class Cells:
         self.owner.assign(owner)
         self.mat.assign(self.ids.numpy()[owner])
     def _heightmaps(self):
-        maps = [(i, e) for i, e in enumerate(self.build.boxes, 1) if e.part.shape == "heightmap"]
+        maps = [(i, e) for i, e in enumerate(self.build.boxes, 1) if e.part.shape in ("heightmap", "interval")]
         if not maps:
             return
         owner = self.owner.numpy()
@@ -535,11 +543,19 @@ class Cells:
             h00, h10 = field[np.ix_(jj, ii)], field[np.ix_(jj, ii + 1)]
             h01, h11 = field[np.ix_(jj + 1, ii)], field[np.ix_(jj + 1, ii + 1)]
             height = ((1 - ty)[:, None] * ((1 - tx) * h00 + tx * h10) + ty[:, None] * ((1 - tx) * h01 + tx * h11))
+            floor = np.zeros_like(height)
+            if entry.part.shape == "interval":
+                base = np.asarray(entry.part.raw["base_mm"], np.float32)
+                b00, b10 = base[np.ix_(jj, ii)], base[np.ix_(jj, ii + 1)]
+                b01, b11 = base[np.ix_(jj + 1, ii)], base[np.ix_(jj + 1, ii + 1)]
+                floor = ((1 - ty)[:, None] * ((1 - tx) * b00 + tx * b10) + ty[:, None] * ((1 - tx) * b01 + tx * b11))
             xs, ys = np.flatnonzero(valid_x), np.flatnonzero(valid_y)
             for ky, y in enumerate(ys):
                 for kx, x in enumerate(xs):
-                    top = entry.z + float(height[ky, kx])
+                    lo, top = entry.z + float(floor[ky, kx]), entry.z + float(height[ky, kx])
                     for z, centre in enumerate(cz):
+                        if centre < lo:
+                            continue
                         if centre >= top:
                             break
                         flat = x + nx * (y + ny * z)
@@ -618,6 +634,8 @@ class Lattice(Cells, Clock):
         radii = [np.abs([rotate(e.rotation, row) for row in np.eye(3)]).T @ [e.dx / 2, e.dy / 2, e.dz / 2] for e in b]
         self.blo, self.bhi = (centres - radii).min(0), (centres + radii).max(0)
         m, s, dx = Config.MARGIN_MM, Config.SPONGE_MM, cell_mm
+        if spec and "margin_mm" in spec:
+            m = spec["margin_mm"]
         if not wind:
             m, s = Config.CALM_MARGIN_MM.copy(), Config.CALM_SPONGE_MM
             top = max(e.z + e.dz for e in self.build.boxes)
@@ -646,11 +664,16 @@ class Lattice(Cells, Clock):
         self.f = self.poses = self.vox_key = None
         self.primed = False
         self.porosity = wp.zeros(self.cells, dtype=float)
-        self.void = np.array([1.0] + [e.part.material.raw["voidage"] if e.part.shape == "porous" else 0.0 for e in self.build.boxes], np.float32)
+        self.void = np.array([1.0] + [e.part.material.raw["voidage"] if e.part.shape in ("porous", "interval") else 0.0 for e in self.build.boxes], np.float32)
         drag = np.zeros((len(self.build.materials), 2))
         for item in self.build.materials.values():
-            if "voidage" in item.raw:
-                eps, diam = item.raw["voidage"], item.raw["diameter"]
+            raw = item.raw
+            if "voidage" not in raw:
+                continue
+            if "drag" in raw and raw["drag"] == "canopy":
+                drag[item.id] = (0.0, raw["cd"] * raw["leaf_area"] * self.dx)
+            else:
+                eps, diam = raw["voidage"], raw["diameter"]
                 ratio = (1 - eps) / diam
                 drag[item.id] = (Config.ERGUN_A * Config.NU_AIR * ratio ** 2 * self.dt / eps ** 3, Config.ERGUN_B * ratio * self.dx / eps ** 3)
         self.resistance = wp.array(drag, dtype=wp.vec2)
@@ -824,7 +847,7 @@ def transport(n: wp.vec3i, dx: float, dt: float, capacity: float, ambient: float
 
         gas_delta = q * dt / dx + adv[i][0]
     solid_delta = qs * dt / dx
-    if p > 0.0 and p < 1.0:
+    if p > 0.0 and p < 1.0 and bed[mat[i]][0] > 0.0:
         # Wakao packed-bed heat transfer, particle area per bulk volume = 6(1-epsilon)/diameter.
         diameter = bed[mat[i]][0]
         ratio = T[i] / fluid[2]
@@ -1038,7 +1061,7 @@ class Scene:
         scene = bpy.context.scene
         scene.unit_settings.system, scene.unit_settings.length_unit = "METRIC", "MILLIMETERS"
         for entry in build.boxes:
-            if entry.part.shape == "heightmap":
+            if entry.part.shape in ("heightmap", "interval"):
                 obj = self.height_mesh(entry)
             else:
                 rings = ()
@@ -1076,9 +1099,9 @@ def view3d():
     area = next(item for item in window.screen.areas if item.type == "VIEW_3D")
     region = next(item for item in area.regions if item.type == "WINDOW")
     return bpy.context.temp_override(window=window, area=area, region=region)
-def cache_path(mesh_path):
+def cache_path(mesh_path, tag):
     stat = mesh_path.stat()
-    key = f"{stat.st_size}_{stat.st_mtime_ns}_{Config.SCAN_DECIMATE}"
+    key = f"{stat.st_size}_{stat.st_mtime_ns}_{Config.SCAN_DECIMATE}_{tag}"
     return Path(os.path.expandvars("%LOCALAPPDATA%")) / "ForgeCAD" / "scan-cache" / key / "cropped.obj"
 def import_obj(path):
     bpy.ops.object.select_all(action="DESELECT")
@@ -1190,7 +1213,8 @@ def attach(build):
     stored = spec.get("transform") or {}
     if float(stored.get("scale_mm") or 0.0) <= 0.0:
         return None
-    cache = cache_path(mesh_path)
+    low, high = bounds(build)
+    cache = cache_path(mesh_path, f"{low[0]:.0f}_{low[1]:.0f}_{high[0]:.0f}_{high[1]:.0f}")
     if cache.exists():
         obj = import_obj(cache)
         relink(obj, mesh_path.parent)
@@ -1467,7 +1491,7 @@ class App:
         region = next(r for r in area.regions if r.type == "WINDOW")
         with bpy.context.temp_override(window=win, area=area, region=region):
             for e in self.lattice.build.boxes:
-                if e.part.shape in ("porous", "heightmap"):
+                if e.part.shape in ("porous", "heightmap", "interval"):
                     continue
                 obj = bpy.data.objects[e.name]
                 for other in bpy.context.view_layer.objects:
@@ -1567,6 +1591,104 @@ def _start():
             bpy.ops.forgecad.live_start("INVOKE_DEFAULT")
     except Exception:
         _die()
+def obj_vertices(path):
+    vs = []
+    with path.open(encoding="utf-8", errors="ignore") as handle:
+        for line in handle:
+            if line.startswith("v "):
+                vs.append([float(x) for x in line.split()[1:4]])
+    return np.asarray(vs, np.float64)
+def column_quantile(col, z, n, q):
+    order = np.lexsort((z, col))
+    col, z = col[order], z[order]
+    cuts = np.flatnonzero(np.diff(col)) + 1
+    starts, ends = np.r_[0, cuts], np.r_[cuts, col.size]
+    out = np.zeros(n, np.float32)
+    out[col[starts]] = z[starts + ((ends - starts - 1) * q).astype(int)]
+    return out
+def blur(field, passes):
+    acc, h, w = field.copy(), *field.shape
+    for _ in range(passes):
+        pad = np.pad(acc, 1, mode="edge")
+        acc = sum(pad[i:i + h, j:j + w] for i in range(3) for j in range(3)) / 9.0
+    return acc
+def ground_field(field):
+    field = np.minimum(blur(field, Config.SMOOTH_PASSES), Config.GROUND_CAP_MM)
+    near = blur(field, 1)
+    field = field.copy()
+    hot = field - near > Config.SPIKE_MM
+    field[hot] = near[hot]
+    hole, h, w = field == 0, *field.shape
+    pad = np.pad(field, 1, mode="edge")
+    total = sum(pad[i:i + h, j:j + w] for i in range(3) for j in range(3))
+    count = sum((pad[i:i + h, j:j + w] > 0) for i in range(3) for j in range(3))
+    take = hole & (count >= Config.HOLE_NEIGHBORS)
+    field[take] = total[take] / count[take]
+    return field
+def zero_static(field, origin, pitch, build):
+    for entry in build.boxes:
+        if entry.dynamic or entry.part.shape in ("heightmap", "interval"):
+            continue
+        x0, y0 = int((entry.x - origin[0]) / pitch), int((entry.y - origin[1]) / pitch)
+        x1 = int(np.ceil((entry.x + entry.dx - origin[0]) / pitch))
+        y1 = int(np.ceil((entry.y + entry.dy - origin[1]) / pitch))
+        field[max(y0, 0):y1, max(x0, 0):x1] = 0
+    return field
+def crown(col, z, ground, n, ny, nx):
+    keep = z > ground[col] + Config.CANOPY_CLEAR_MM
+    base, top = np.zeros(n, np.float32), np.zeros(n, np.float32)
+    if keep.any():
+        base[:] = np.inf
+        np.minimum.at(base, col[keep], z[keep])
+        np.maximum.at(top, col[keep], z[keep])
+        base[~np.isfinite(base)] = 0
+    thin = (top - base) < Config.CANOPY_MIN_MM
+    base[thin], top[thin] = 0, 0
+    mask = (top > base).reshape(ny, nx)
+    pad = np.pad(mask, 1)
+    near = sum(pad[i:i + ny, j:j + nx] for i in range(3) for j in range(3))
+    drop = ~(mask & (near >= Config.CANOPY_SUPPORT)).ravel()
+    base[drop], top[drop] = 0, 0
+    return base.reshape(ny, nx), top.reshape(ny, nx)
+def wall_field(col, z, ground, n, ny, nx):
+    band = (z > ground[col] + Config.WALL_CLEAR_MM) & (z < ground[col] + Config.CANOPY_CLEAR_MM)
+    count, height = np.bincount(col[band], minlength=n), np.zeros(n, np.float32)
+    if band.any():
+        np.maximum.at(height, col[band], z[band])
+    height[count < Config.WALL_COUNT] = 0
+    return height.reshape(ny, nx)
+def dump_part(path, name, shape, material, pitch, heights, base):
+    raw = {"name": name, "shape": shape, "material": material, "pitch_mm": pitch, "heights_mm": np.round(heights, 1).tolist()}
+    if base.size:
+        raw["base_mm"] = np.round(base, 1).tolist()
+    path.write_text(json.dumps(raw) + "\n", encoding="utf-8")
+def write_yard(path):
+    build = Build(Path(path))
+    scan, mesh = build.scan, Path(os.path.expandvars(build.scan["mesh"]))
+    quat = tuple(scan["transform"]["rotation"])
+    pts = scan["transform"]["scale_mm"] * turn(quat, obj_vertices(mesh)) + np.array(scan["transform"]["translation_mm"])
+    pitch = Config.YARD_PITCH_MM
+    lo2, hi2 = np.floor(pts[:, :2].min(0) / pitch) * pitch, np.ceil(pts[:, :2].max(0) / pitch) * pitch
+    nx, ny = int((hi2[0] - lo2[0]) / pitch), int((hi2[1] - lo2[1]) / pitch)
+    ix = np.clip(((pts[:, 0] - lo2[0]) / pitch).astype(int), 0, nx - 1)
+    iy = np.clip(((pts[:, 1] - lo2[1]) / pitch).astype(int), 0, ny - 1)
+    col, z, n = iy * nx + ix, pts[:, 2], nx * ny
+    ground = zero_static(ground_field(column_quantile(col, z, n, Config.GROUND_QUANTILE).reshape(ny, nx)), lo2, pitch, build)
+    base, top = crown(col, z, ground.ravel(), n, ny, nx)
+    walls = wall_field(col, z, ground.ravel(), n, ny, nx)
+    parts = Path(path).resolve().parent.parent / "parts"
+    dump_part(parts / "yard_ground.json", "yard_ground", "heightmap", "soil", pitch, ground, np.zeros(0))
+    dump_part(parts / "yard_canopy.json", "yard_canopy", "interval", "canopy", pitch, top, base)
+    dump_part(parts / "yard_walls.json", "yard_walls", "heightmap", "masonry", pitch, walls, np.zeros(0))
+    wind = read_json(Path(path).resolve().parent / "forge_demo.json")["wind"]
+    wind["margin_mm"] = Config.YARD_MARGIN_MM
+    box = {"x": float(lo2[0]), "y": float(lo2[1]), "z": 0.0, "dx": float(nx * pitch), "dy": float(ny * pitch)}
+    data = {"include": "forge_demo.json", "wind": wind, "overrides": {"ground": {"part": "../parts/yard_ground.json", **box, "dz": float(max(ground.max(), pitch))}},
+            "boxes": [{"name": "canopy", "part": "../parts/yard_canopy.json", **box, "dz": float(max(top.max(), pitch))},
+                      {"name": "walls", "part": "../parts/yard_walls.json", **box, "dz": float(max(walls.max(), pitch))}]}
+    out = Path(path).resolve().parent / "forge_yard.json"
+    out.write_text(json.dumps(data, indent=1) + "\n", encoding="utf-8")
+    print(f"YARD nx={nx} ny={ny} ground_mm={float(ground.max()):.1f} wall_mm={float(walls.max()):.1f} canopy_mm={float(top.max()):.1f} path={out.name}", flush=True)
 parser = argparse.ArgumentParser(prog="ForgeCAD")
 parser.add_argument("build", type=Path)
 for option in ("wind", "blower", "heat", "fire", "gravity", "start"):
@@ -1576,11 +1698,16 @@ parser.add_argument("--view", type=float, nargs=8, default=Config.LIVE_VIEW)
 parser.add_argument("--stop-at", type=int)
 parser.add_argument("--shot", type=Path)
 parser.add_argument("--shot-at", nargs=2, action="append", default=[], metavar=("FRAME", "PATH"))
+parser.add_argument("--yard", action="store_true")
 args = parser.parse_args(sys.argv[sys.argv.index("--") + 1:])
 STATE = {"stop": False, "quit": False, "status": "idle"}
-dismiss_splash()
-APP = App()
-for cls in (OpStart, OpStop, Panel):
-    bpy.utils.register_class(cls)
-if args.start:
-    bpy.app.timers.register(_start, first_interval=Config.START_DELAY_S)
+if args.yard:
+    write_yard(args.build)
+    bpy.ops.wm.quit_blender()
+else:
+    dismiss_splash()
+    APP = App()
+    for cls in (OpStart, OpStop, Panel):
+        bpy.utils.register_class(cls)
+    if args.start:
+        bpy.app.timers.register(_start, first_interval=Config.START_DELAY_S)

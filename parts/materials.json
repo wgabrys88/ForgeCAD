@@ -91,6 +91,7 @@
     "lump_mm": 4.0,
     "max_C": null,
     "diameter": 0.015,
+    "drag": "ergun",
     "voidage": 0.45,
     "LHV": 28200000,
     "ignition_C": 650,
@@ -129,6 +130,50 @@
       "roughness": "Loose yard surface, diffuse.",
       "metallic": "Dielectric mineral soil.",
       "max_C": "Not a structural material. The height map is the ground around the build."
+    }
+  },
+  "masonry": {
+    "density": 1920,
+    "k": 0.72,
+    "cp": 835,
+    "emissivity": 0.93,
+    "roughness": 0.9,
+    "metallic": 0.0,
+    "max_C": null,
+    "comment": {
+      "density": "kg/m³, common brick. Engineering Toolbox solids density, brick common red. https://www.engineeringtoolbox.com/density-solids-d_1265.html",
+      "k": "W/(m K), common brick. Engineering Toolbox thermal conductivity. https://www.engineeringtoolbox.com/thermal-conductivity-d_429.html",
+      "cp": "J/(kg K), common brick. Engineering Toolbox specific heat of solids. https://www.engineeringtoolbox.com/specific-heat-solids-d_154.html",
+      "emissivity": "Red brick, about 0.93. Engineering Toolbox emissivity coefficients. https://www.engineeringtoolbox.com/emissivity-coefficients-d_447.html",
+      "roughness": "Matte masonry.",
+      "metallic": "Dielectric ceramic.",
+      "max_C": "Not a rated refractory. The height map is scanned wall mass."
+    }
+  },
+  "canopy": {
+    "density": 800,
+    "k": 0.2,
+    "cp": 1500,
+    "emissivity": 0.95,
+    "roughness": 0.8,
+    "metallic": 0.0,
+    "max_C": null,
+    "voidage": 0.99,
+    "drag": "canopy",
+    "cd": 0.15,
+    "leaf_area": 1.0,
+    "comment": {
+      "density": "kg/m³ of leaf tissue. Only 1 percent of the cell is solid because voidage is 0.99, so the solid heat store stays small.",
+      "k": "W/(m K), a weak leaf-tissue conductivity so the 1 percent solid does not act as a packed bed.",
+      "cp": "J/(kg K), order of moist plant tissue.",
+      "emissivity": "Vegetation, about 0.95. Engineering Toolbox emissivity coefficients. https://www.engineeringtoolbox.com/emissivity-coefficients-d_447.html",
+      "roughness": "Diffuse foliage.",
+      "metallic": "Dielectric.",
+      "max_C": "Not a fuel. No rate, so the cell does not burn.",
+      "voidage": "The crown is almost all air. Wakao exchange is skipped because this material has no particle diameter.",
+      "drag": "Quadratic canopy drag, not the Ergun packed-bed law.",
+      "cd": "Shaw and Schumann 1992, deciduous forest, Cd = 0.15. https://elib.dlr.de/31629/1/bl-47-1992.pdf",
+      "leaf_area": "m²/m³, a constant leaf-area density of 1. Shaw and Schumann used LAI 2 and 5; a constant profile is acceptable for a coarse cell (GASCANS, https://www.tandfonline.com/doi/full/10.1080/19942060.2022.2132420)."
     }
   }
 }

@@ -1233,6 +1233,7 @@ def skin_material():
 def grey_colors(indices):
     rgba = np.ones((len(indices), 4), np.float32)
     rgba[:, :3] = Config.SCAN_RGBA[0]
+    rgba[:, 3] = 0.08
     return rgba
 def fog_material():
     material, material.use_nodes = bpy.data.materials.new("fog"), True
@@ -1300,8 +1301,6 @@ class View:
         rgba_material("grey", Config.SCAN_RGBA)
         static = [box for box in build.boxes if not box.dynamic]
         self._frame(static)
-        basin, pad = basin_region(build.regions), Config.FOG_PAD_MM
-        self.fog_box = np.array((basin.x - pad, basin.y - pad, basin.z, basin.x + basin.dx + pad, basin.y + basin.dy + pad, basin.z + basin.dz + pad), np.float32)
         self._ground(static, scan)
         if scan:
             self.scan(build, pose)
@@ -1359,6 +1358,7 @@ class View:
         flat = np.empty(len(mesh.loop_triangles) * 3, np.int32)
         mesh.loop_triangles.foreach_get("vertices", flat)
         self.scan_world, self.scan_tris = world, flat.reshape(-1, 3)
+        obj.hide_set(True)
     def look(self, view):
         for screen in bpy.data.screens:
             for area in screen.areas:
@@ -1415,7 +1415,7 @@ class View:
     def _fog_build(self, lo, dx, n, res):
         full_lo = np.asarray(lo, np.float32)
         full_hi = full_lo + np.asarray(n, np.float32) * np.float32(dx)
-        self.fog_lo, self.fog_hi = np.maximum(full_lo, self.fog_box[:3]), np.minimum(full_hi, self.fog_box[3:])
+        self.fog_lo, self.fog_hi = full_lo, full_hi
         count, pc = res ** 3, bpy.data.pointclouds.new("fogpts")
         pc.resize(count)
         holder = bpy.data.objects.new("fogpts", pc)
@@ -1485,7 +1485,7 @@ class View:
         density = np.clip(speed / Config.FOG_SPEED + rise / Config.FOG_RISE, 0.0, 1.0).astype(np.float32)
         density[blocked] = 0.0
         self.fog_density.data.foreach_set("value", density)
-        self.fog_temp.data.foreach_set("value", (Config.KELVIN + rise * 2.0).astype(np.float32))
+        self.fog_temp.data.foreach_set("value", (Config.KELVIN + np.minimum(rise, 220.0) * 4.0).astype(np.float32))
         self.fog_pc.update_tag()
     def _scan_skin(self, lo, dx, n):
         if "scanvox" in self.skins:
@@ -1718,19 +1718,18 @@ def arrow_frac(arrows, region, rv3d, scale, flip, zero):
         good += int(angle_deg(np.array(p1) - np.array(p0), np.array(pv) - np.array(p0)) <= Config.GATE_ANGLE)
     return good / float(seen) if seen else 0.0
 def fluid_samples(region, lo, dx, n, solid, celsius, velocity):
-    pad = Config.FOG_PAD_MM
-    lows = (region.x - pad, region.y - pad, region.z)
-    highs = (region.x + region.dx + pad, region.y + region.dy + pad, region.z + region.dz + pad)
+    lows = (region.x, region.y, region.z)
+    highs = (region.x + region.dx, region.y + region.dy, region.z + region.dz)
     ijk0 = [max(0, int(math.floor((lows[a] - lo[a]) / dx))) for a in range(3)]
     ijk1 = [min(int(n[a]), int(math.ceil((highs[a] - lo[a]) / dx))) for a in range(3)]
     sl = (slice(ijk0[2], ijk1[2]), slice(ijk0[1], ijk1[1]), slice(ijk0[0], ijk1[0]))
     temp = np.asarray(celsius[sl], np.float32)
-    speed = np.linalg.norm(np.asarray(velocity[sl], np.float32), axis=-1)
     kk, jj, ii = np.nonzero(~np.asarray(solid[sl], bool))
     if len(ii) == 0:
         return [], []
-    hot, fast = np.argsort(temp[kk, jj, ii]), np.argsort(speed[kk, jj, ii])
-    pick = np.unique(np.concatenate((hot[-16:], fast[-16:], hot[:16])))
+    order = np.argsort(temp[kk, jj, ii])
+    stride = np.arange(0, len(ii), max(len(ii) // 40, 1))
+    pick = np.unique(np.concatenate((order[-8:], stride)))[:48]
     pts = [(lo[0] + (int(ii[s]) + ijk0[0] + 0.5) * dx, lo[1] + (int(jj[s]) + ijk0[1] + 0.5) * dx, lo[2] + (int(kk[s]) + ijk0[2] + 0.5) * dx) for s in pick]
     return pts, [float(temp[kk[s], jj[s], ii[s]]) for s in pick]
 def fog_pair(crop, region, rv3d, scale, pts, temps, bg):
@@ -2267,7 +2266,7 @@ class App:
         path = Path(path)
         path.parent.mkdir(parents=True, exist_ok=True)
         if "scan" in bpy.data.objects:
-            bpy.data.objects["scan"].hide_set(False)
+            bpy.data.objects["scan"].hide_set(True)
         clear_selection()
         self._png(path)
         if ortho:

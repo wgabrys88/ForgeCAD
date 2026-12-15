@@ -1239,8 +1239,8 @@ def fog_material():
     nt = material.node_tree
     nt.nodes.clear()
     vol, out = nt.nodes.new("ShaderNodeVolumePrincipled"), nt.nodes.new("ShaderNodeOutputMaterial")
-    vol.inputs["Density"].default_value, vol.inputs["Density Attribute"].default_value = 20.0, "density"
-    vol.inputs["Temperature Attribute"].default_value, vol.inputs["Blackbody Intensity"].default_value = "temperature", 8.0
+    vol.inputs["Density"].default_value, vol.inputs["Density Attribute"].default_value = 3.0, "density"
+    vol.inputs["Temperature Attribute"].default_value, vol.inputs["Blackbody Intensity"].default_value = "temperature", 2.0
     nt.links.new(vol.outputs["Volume"], out.inputs["Volume"])
     return material
 def view_window():
@@ -1288,7 +1288,7 @@ class View:
         self.focus, self.span, self.lo = (0.0, 0.0, 0.0), 2.0, np.zeros(3)
         self.dx, self.n, self.skin_mat = 1.0, np.ones(3, int), None
         self.gate, self.slices, self.flow, self.arrows, self.scan_mask = (0.0, 0.0), [], [], [], np.zeros(0, np.uint8)
-        self.fog_ready, self.fog_pts, self.fog_temps = False, [], []
+        self.fog_ready = False
     def clear(self):
         for obj in list(bpy.data.objects):
             bpy.data.objects.remove(obj, do_unlink=True)
@@ -1484,7 +1484,7 @@ class View:
         density = np.clip(speed / Config.FOG_SPEED + rise / Config.FOG_RISE, 0.0, 1.0).astype(np.float32)
         density[blocked] = 0.0
         self.fog_density.data.foreach_set("value", density)
-        self.fog_temp.data.foreach_set("value", (Config.KELVIN + np.minimum(rise, 220.0) * 4.0).astype(np.float32))
+        self.fog_temp.data.foreach_set("value", (Config.KELVIN + rise).astype(np.float32))
         self.fog_pc.update_tag()
     def _scan_skin(self, lo, dx, n):
         if "scanvox" in self.skins:
@@ -2240,7 +2240,6 @@ class App:
             self.log.close()
             os._exit(1)
         if args.scan and frame in PROOF:
-            self._label(" | ".join(["Wind, Blower, Heat, Fire, Gravity"] * 8))
             self._proof_replay(frame, pack, poses, solid, celsius, saved)
         if args.frames:
             self.shoot(Path(args.frames) / f"{frame:04d}.png", False)
@@ -2389,7 +2388,7 @@ if args.fire and not args.heat and not args.replay:
 if not args.replay and not args.build:
     sys.stderr.write("build required\n")
     os._exit(2)
-STATE = {"stop": False, "quit": False, "status": "idle", "drawn": False}
+STATE = {"stop": False, "quit": False, "status": "idle"}
 dismiss_splash()
 APP = App()
 for cls in (OpStart, OpStop, Panel):

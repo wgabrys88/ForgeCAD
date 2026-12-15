@@ -54,7 +54,7 @@ class Config:
     SCAN_SHIFT_MM, GATE_YAW_DEG, GATE_OFFSET_MM, GATE_YAW_BIAS_DEG = (337.4381072432, 145.5509710861, -124.3386556551), 3.0, 40.0, 0.0
     GATE_GAP_TOL, GATE_ANGLE = 0.25, 25.0
     GATE_PILE_MIN, GATE_TAPER = 4.0, 0.75
-    GATE_FOG, GATE_CORR, GATE_ARROW, FOG_PAD_MM, FOG_SPEED, FOG_RISE = 0.22, 0.40, 0.70, 360.0, 3.0, 80.0
+    GATE_FOG, GATE_CORR, GATE_ARROW, FOG_PAD_MM, FOG_SPEED, FOG_RISE = 0.22, 0.40, 0.70, 360.0, 18.0, 40.0
     GATE_REPLAY_MM, GATE_REPLAY_FRAC = 8.0, 0.08
     LIVE_TAB, GATE_EDGE_Z0, GATE_EDGE_Z1, GATE_EDGE_PAD = "ForgeCAD Live", 80.0, 40.0, 150.0
     SCAN_OBJ = (
@@ -1239,8 +1239,8 @@ def fog_material():
     nt = material.node_tree
     nt.nodes.clear()
     vol, out = nt.nodes.new("ShaderNodeVolumePrincipled"), nt.nodes.new("ShaderNodeOutputMaterial")
-    vol.inputs["Density"].default_value, vol.inputs["Density Attribute"].default_value = 3.0, "density"
-    vol.inputs["Temperature Attribute"].default_value, vol.inputs["Blackbody Intensity"].default_value = "temperature", 2.0
+    vol.inputs["Density"].default_value, vol.inputs["Density Attribute"].default_value = 4.0, "density"
+    vol.inputs["Temperature Attribute"].default_value, vol.inputs["Blackbody Intensity"].default_value = "temperature", 3.0
     nt.links.new(vol.outputs["Volume"], out.inputs["Volume"])
     return material
 def view_window():
@@ -1484,7 +1484,7 @@ class View:
         density = np.clip(speed / Config.FOG_SPEED + rise / Config.FOG_RISE, 0.0, 1.0).astype(np.float32)
         density[blocked] = 0.0
         self.fog_density.data.foreach_set("value", density)
-        self.fog_temp.data.foreach_set("value", (Config.KELVIN + rise).astype(np.float32))
+        self.fog_temp.data.foreach_set("value", (Config.KELVIN + rise * 1.5).astype(np.float32))
         self.fog_pc.update_tag()
     def _scan_skin(self, lo, dx, n):
         if "scanvox" in self.skins:

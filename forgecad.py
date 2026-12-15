@@ -1232,17 +1232,15 @@ def skin_material():
     return material
 def grey_colors(indices):
     rgba = np.ones((len(indices), 4), np.float32)
-    rgba[:, :3] = Config.SCAN_RGBA[0]
-    rgba[:, 3] = 0.08
+    rgba[:, :3], rgba[:, 3] = Config.SCAN_RGBA[0], 0.08
     return rgba
 def fog_material():
     material, material.use_nodes = bpy.data.materials.new("fog"), True
     nt = material.node_tree
     nt.nodes.clear()
     vol, out = nt.nodes.new("ShaderNodeVolumePrincipled"), nt.nodes.new("ShaderNodeOutputMaterial")
-    vol.inputs["Density Attribute"].default_value = "density"
-    vol.inputs["Temperature Attribute"].default_value = "temperature"
-    vol.inputs["Blackbody Intensity"].default_value = 1.0
+    vol.inputs["Density"].default_value, vol.inputs["Density Attribute"].default_value = 20.0, "density"
+    vol.inputs["Temperature Attribute"].default_value, vol.inputs["Blackbody Intensity"].default_value = "temperature", 8.0
     nt.links.new(vol.outputs["Volume"], out.inputs["Volume"])
     return material
 def view_window():
@@ -1290,7 +1288,7 @@ class View:
         self.focus, self.span, self.lo = (0.0, 0.0, 0.0), 2.0, np.zeros(3)
         self.dx, self.n, self.skin_mat = 1.0, np.ones(3, int), None
         self.gate, self.slices, self.flow, self.arrows, self.scan_mask = (0.0, 0.0), [], [], [], np.zeros(0, np.uint8)
-        self.fog_ready = False
+        self.fog_ready, self.fog_pts, self.fog_temps = False, [], []
     def clear(self):
         for obj in list(bpy.data.objects):
             bpy.data.objects.remove(obj, do_unlink=True)
@@ -1413,9 +1411,6 @@ class View:
             return np.zeros((0, 3), np.float32)
         return centres_mm(idx, lo, dx, n)
     def _fog_build(self, lo, dx, n, res):
-        full_lo = np.asarray(lo, np.float32)
-        full_hi = full_lo + np.asarray(n, np.float32) * np.float32(dx)
-        self.fog_lo, self.fog_hi = full_lo, full_hi
         count, pc = res ** 3, bpy.data.pointclouds.new("fogpts")
         pc.resize(count)
         holder = bpy.data.objects.new("fogpts", pc)
@@ -1426,8 +1421,8 @@ class View:
         pts = np.stack((self.fog_lo[0] + (gx + 0.5) / res * span[0], self.fog_lo[1] + (gy + 0.5) / res * span[1], self.fog_lo[2] + (gz + 0.5) / res * span[2]), 1)
         pc.attributes["position"].data.foreach_set("vector", np.ravel(pts / Config.MM))
         self.fog_density, self.fog_temp = pc.attributes.new("density", "FLOAT", "POINT"), pc.attributes.new("temperature", "FLOAT", "POINT")
-        self.fog_pc, mesh = pc, bpy.data.meshes.new("fog")
-        fog = bpy.data.objects.new("fog", mesh)
+        self.fog_pc = pc
+        fog = bpy.data.objects.new("fog", bpy.data.volumes.new("fog"))
         bpy.context.scene.collection.objects.link(fog)
         tree = bpy.data.node_groups.new("fog", "GeometryNodeTree")
         tree.interface.new_socket(name="Geometry", in_out="INPUT", socket_type="NodeSocketGeometry")
@@ -1450,23 +1445,27 @@ class View:
         links.new(add_y.outputs["Value"], mul_x.inputs[0])
         links.new(vidx.outputs["X"], add_x.inputs[0])
         links.new(mul_x.outputs["Value"], add_x.inputs[1])
-        volume = gin.outputs["Geometry"]
+        cube = nodes.new("GeometryNodeVolumeCube")
+        cube.inputs["Density"].default_value, cube.inputs["Min"].default_value, cube.inputs["Max"].default_value = 0.0, tuple((self.fog_lo / Config.MM).tolist()), tuple((self.fog_hi / Config.MM).tolist())
+        cube.inputs["Resolution X"].default_value, cube.inputs["Resolution Y"].default_value, cube.inputs["Resolution Z"].default_value = res, res, res
+        volume = cube.outputs["Volume"]
         for name in ("density", "temperature"):
             named, sample, field, store = nodes.new("GeometryNodeInputNamedAttribute"), nodes.new("GeometryNodeSampleIndex"), nodes.new("GeometryNodeFieldToGrid"), nodes.new("GeometryNodeStoreNamedGrid")
             named.data_type, sample.data_type, sample.domain, store.data_type = "FLOAT", "FLOAT", "POINT", "FLOAT"
             named.inputs["Name"].default_value, store.inputs["Name"].default_value = name, name
+            field.grid_items.new("FLOAT", name)
             links.new(info.outputs["Geometry"], sample.inputs["Geometry"])
             links.new(named.outputs["Attribute"], sample.inputs["Value"])
             links.new(add_x.outputs["Value"], sample.inputs["Index"])
             links.new(voxelize.outputs["Grid"], field.inputs["Topology"])
-            links.new(sample.outputs["Value"], field.inputs[-1])
+            links.new(sample.outputs["Value"], field.inputs[name])
             links.new(volume, store.inputs["Volume"])
-            links.new(field.outputs[0], store.inputs["Grid"])
+            links.new(field.outputs[name], store.inputs["Grid"])
             volume = store.outputs["Volume"]
         links.new(volume, gout.inputs["Geometry"])
         mod, mod.node_group = fog.modifiers.new("fog", "NODES"), tree
         fog.data.materials.append(fog_material())
-        bpy.context.scene.eevee.volumetric_samples, bpy.context.scene.eevee.use_volumetric_shadows = 32, False
+        bpy.context.scene.eevee.volumetric_samples, bpy.context.scene.eevee.use_volumetric_shadows, bpy.context.scene.eevee.use_volume_custom_range, bpy.context.scene.eevee.volumetric_start, bpy.context.scene.eevee.volumetric_end = 32, False, True, 0.01, 20.0
     def _fog(self, velocity, celsius, solid, lo, dx, n):
         res = 24
         if not self.fog_ready:
@@ -1599,6 +1598,9 @@ ORTHO = {
 PROOF = (1, 48, 120)
 def by_role(boxes, role):
     return [box for box in boxes if box.role == role]
+def fog_window(regions):
+    basin, pad = basin_region(regions), Config.FOG_PAD_MM
+    return np.array((basin.x - pad, basin.y - pad, basin.z), np.float32), np.array((basin.x + basin.dx + pad, basin.y + basin.dy + pad, basin.z + basin.dz + pad), np.float32)
 def basin_region(regions):
     found = [region for region in regions if region.role == "basin"]
     return found[0] if found else regions[0]
@@ -1718,8 +1720,7 @@ def arrow_frac(arrows, region, rv3d, scale, flip, zero):
         good += int(angle_deg(np.array(p1) - np.array(p0), np.array(pv) - np.array(p0)) <= Config.GATE_ANGLE)
     return good / float(seen) if seen else 0.0
 def fluid_samples(region, lo, dx, n, solid, celsius, velocity):
-    lows = (region.x, region.y, region.z)
-    highs = (region.x + region.dx, region.y + region.dy, region.z + region.dz)
+    lows, highs = (region.x, region.y, region.z), (region.x + region.dx, region.y + region.dy, region.z + region.dz)
     ijk0 = [max(0, int(math.floor((lows[a] - lo[a]) / dx))) for a in range(3)]
     ijk1 = [min(int(n[a]), int(math.ceil((highs[a] - lo[a]) / dx))) for a in range(3)]
     sl = (slice(ijk0[2], ijk1[2]), slice(ijk0[1], ijk1[1]), slice(ijk0[0], ijk1[0]))
@@ -1727,8 +1728,7 @@ def fluid_samples(region, lo, dx, n, solid, celsius, velocity):
     kk, jj, ii = np.nonzero(~np.asarray(solid[sl], bool))
     if len(ii) == 0:
         return [], []
-    order = np.argsort(temp[kk, jj, ii])
-    stride = np.arange(0, len(ii), max(len(ii) // 40, 1))
+    order, stride = np.argsort(temp[kk, jj, ii]), np.arange(0, len(ii), max(len(ii) // 40, 1))
     pick = np.unique(np.concatenate((order[-8:], stride)))[:48]
     pts = [(lo[0] + (int(ii[s]) + ijk0[0] + 0.5) * dx, lo[1] + (int(jj[s]) + ijk0[1] + 0.5) * dx, lo[2] + (int(kk[s]) + ijk0[2] + 0.5) * dx) for s in pick]
     return pts, [float(temp[kk[s], jj[s], ii[s]]) for s in pick]
@@ -1990,6 +1990,7 @@ class App:
         self.archive = Archive(args.build, flags, self.lattice, pose[0], pose[1])
         if self.lattice.scan_mask.size:
             self.say(f"SCAN cells={int(self.lattice.scan_mask.sum())}")
+        self.viewer.fog_lo, self.viewer.fog_hi = fog_window(self.lattice.build.regions)
         self.say(f"RUN path={self.archive.dir.as_posix()}")
         self._scene_clock()
         self.viewer.bind()
@@ -2012,6 +2013,7 @@ class App:
         self.viewer.bind()
         self.viewer.look(tuple(args.view))
         world(bpy.context.scene)
+        self.viewer.fog_lo, self.viewer.fog_hi = fog_window(self.build.regions)
         self.say(f"REPLAY path={folder.as_posix()} frames={len(self.frames)}")
     def _scene_clock(self):
         scene, scene.frame_start, scene.frame_end, scene.render.fps = bpy.context.scene, 1, Config.FRAME_END, Config.LIVE_FPS
@@ -2238,6 +2240,7 @@ class App:
             self.log.close()
             os._exit(1)
         if args.scan and frame in PROOF:
+            self._label(" | ".join(["Wind, Blower, Heat, Fire, Gravity"] * 8))
             self._proof_replay(frame, pack, poses, solid, celsius, saved)
         if args.frames:
             self.shoot(Path(args.frames) / f"{frame:04d}.png", False)
@@ -2386,7 +2389,7 @@ if args.fire and not args.heat and not args.replay:
 if not args.replay and not args.build:
     sys.stderr.write("build required\n")
     os._exit(2)
-STATE = {"stop": False, "quit": False, "status": "idle"}
+STATE = {"stop": False, "quit": False, "status": "idle", "drawn": False}
 dismiss_splash()
 APP = App()
 for cls in (OpStart, OpStop, Panel):

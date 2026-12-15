@@ -409,21 +409,25 @@ E2_HOLE = (Hole("E2", "tuyere", 36),)
 def bed_box(zone):
     return Box("bed", 20, 64, 64, 280, 230, 120, P_BED, zones=(zone,), role="rest")
 LUMP = Box("lump", 266, 156, 1100, 46, 46, 46, P_LUMP, dynamic=True)
+SCENE_FAN = Box("blower", 249, 588, 500, 80, 120, 120, P_FAN, outlet=(289, 588, 560), flow_m3_h=10, role="blower")
+SCENE_TUBE = tube_box("feed", "blower", (289, 200, 500), P_TUBE, SCENE_FAN)
+REST = (
+    Box("r0", 40, 80, 64, 110, 90, 70, P_BED, role="rest"), Box("r1", 160, 80, 64, 110, 90, 70, P_BED, role="rest"),
+    Box("r2", 50, 180, 64, 90, 80, 70, P_BED, role="rest"), Box("r3", 160, 175, 64, 90, 80, 70, P_BED, role="rest"),
+    Box("r4", 80, 110, 134, 80, 70, 60, P_BED, role="rest"), Box("r5", 155, 130, 134, 70, 60, 55, P_BED, role="rest"),
+    Box("r6", 115, 140, 194, 55, 50, 40, P_BED, zones=(Zone(115, 140, 194, 55, 50, 40, 900),), role="rest"))
 PIECES = (
-    Box("p0", 80, 70, 620, 96, 96, 96, P_BED, dynamic=True, zones=(Zone(80, 70, 620, 96, 96, 96, 800),), role="fall"),
-    Box("p1", 180, 70, 820, 96, 96, 96, P_BED, dynamic=True, role="fall"),
-    Box("p2", 80, 180, 980, 96, 96, 96, P_BED, dynamic=True, role="fall"),
-    Box("p3", 200, 160, 700, 96, 96, 96, P_BED, dynamic=True, zones=(Zone(200, 160, 700, 96, 96, 96, 900),), role="fall"),
-    Box("p4", 100, 180, 1100, 96, 96, 96, P_BED, dynamic=True, role="fall"),
-    Box("p5", 220, 80, 900, 96, 96, 96, P_BED, dynamic=True, role="fall"))
+    Box("p0", 70, 100, 520, 80, 80, 80, P_BED, dynamic=True, zones=(Zone(70, 100, 520, 80, 80, 80, 800),), role="fall"),
+    Box("p1", 160, 100, 520, 80, 80, 80, P_BED, dynamic=True, role="fall"), Box("p2", 110, 180, 520, 80, 80, 80, P_BED, dynamic=True, role="fall"),
+    Box("p3", 100, 130, 600, 80, 80, 80, P_BED, dynamic=True, zones=(Zone(100, 130, 600, 80, 80, 80, 900),), role="fall"),
+    Box("p4", 150, 150, 600, 70, 70, 70, P_BED, dynamic=True, role="fall"), Box("p5", 120, 140, 680, 60, 60, 60, P_BED, dynamic=True, role="fall"))
 DEMO_WIND = (
     Wind(0, 2.5, (-1, 0, 0)), Wind(2, 3.5, (-0.7, 0.7, 0)),
     Wind(4, 2.0, (0, 1, 0)), Wind(6, 4.0, (0.6, 0.8, 0)),
     Wind(8, 2.5, (-0.2, 1, 0)), Wind(10, 3.0, (0, 1, 0)))
 V2 = Build(BRICKS, (PIT,))
 FULL = Build(BRICKS + (FAN, TUYERE, bed_box(FULL_ZONE)), FULL_REGIONS, E2_HOLE)
-SCENE = Build(
-    BRICKS + (FAN, TUYERE, bed_box(DEMO_ZONE)) + PIECES, FULL_REGIONS, E2_HOLE, DEMO_WIND)
+SCENE = Build(BRICKS + (SCENE_FAN, SCENE_TUBE) + REST + PIECES, FULL_REGIONS, (), DEMO_WIND)
 DROP = Build(BRICKS + (LUMP,), (PIT,))
 BUILDS = {"v2": V2, "full": FULL, "scene": SCENE, "drop": DROP}
 FACES = np.array([
@@ -1824,14 +1828,10 @@ def grade_view(app, view, frame, spec):
         ("blower_dist", gap, brick, dist_ok, 0), ("blower_side", side, 0.0, side > 0.0, 0), ("blower_flow", angle, Config.GATE_ANGLE, angle <= Config.GATE_ANGLE, 0),
         ("blower_drawn", drawn, 0.04, drawn >= 0.04, 0), ("blower_side", (near[axis] - face) * sign, 0.0, (near[axis] - face) * sign > 0.0, 1), ("blower_dist", 0.0, brick, False, 1),
         ("blower_flow", 180.0, Config.GATE_ANGLE, False, 1), ("pile_count", float(len(rests)), Config.GATE_PILE_MIN, len(rests) >= Config.GATE_PILE_MIN, 0), ("pile_taper", taper, Config.GATE_TAPER, taper < Config.GATE_TAPER, 0),
-        ("pile_inside", frac, 0.9, frac >= 0.9, 0), ("pile_inside", 0.0, 0.9, False, 1), ("fall_z", fall_z, app.fall0 if frame > 1 else pit_top, fall_ok, 0),
-        ("fall_z", frozen, app.fall0, frozen < app.fall0 - 5.0, 1), ("fall_drawn", fall_vis, 0.04, fall_vis >= 0.04, 0), ("fall_drawn", 0.0, 0.04, False, 1),
-        ("fog_cover", cover if slices == 0.0 else 0.0, Config.GATE_FOG, slices == 0.0 and cover >= Config.GATE_FOG, 0), ("fog_corr", corr, Config.GATE_CORR, corr >= Config.GATE_CORR, 0), ("slice_count", slices, 0.0, slices == 0.0, 0),
+        ("pile_inside", frac, 0.9, frac >= 0.9, 0), ("pile_inside", 0.0, 0.9, False, 1), ("fall_z", fall_z, app.fall0 if frame > 1 else pit_top, fall_ok, 0), ("fall_z", frozen, app.fall0, frozen < app.fall0 - 5.0, 1), ("fall_drawn", fall_vis, 0.04, fall_vis >= 0.04, 0), ("fall_drawn", 0.0, 0.04, False, 1), ("fog_cover", cover if slices == 0.0 else 0.0, Config.GATE_FOG, slices == 0.0 and cover >= Config.GATE_FOG, 0), ("fog_corr", corr, Config.GATE_CORR, corr >= Config.GATE_CORR, 0), ("slice_count", slices, 0.0, slices == 0.0, 0),
         ("fog_cover", cover_off, Config.GATE_FOG, cover_off >= Config.GATE_FOG, 1), ("fog_corr", flat, Config.GATE_CORR, flat >= Config.GATE_CORR, 1), ("arrow_match", match, Config.GATE_ARROW, match >= Config.GATE_ARROW, 0),
-        ("arrow_match", flipped, Config.GATE_ARROW, flipped >= Config.GATE_ARROW, 1),
-        ("arrow_match", zeroed, Config.GATE_ARROW, zeroed >= Config.GATE_ARROW, 1), ("panel_tab", tab_v, 1.0, tab_v >= 1.0, 0),
-        ("panel_clip", clips, 0.0, clips == 0.0, 0), ("panel_clip", narrow, 0.0, narrow == 0.0, 1),
-        ("panel_list", outlines, 0.0, outlines == 0.0, 0), ("panel_xform", xform, 0.0, xform == 0.0, 1),
+        ("arrow_match", flipped, Config.GATE_ARROW, flipped >= Config.GATE_ARROW, 1), ("arrow_match", zeroed, Config.GATE_ARROW, zeroed >= Config.GATE_ARROW, 1), ("panel_tab", tab_v, 1.0, tab_v >= 1.0, 0),
+        ("panel_clip", clips, 0.0, clips == 0.0, 0), ("panel_clip", narrow, 0.0, narrow == 0.0, 1), ("panel_list", outlines, 0.0, outlines == 0.0, 0), ("panel_xform", xform, 0.0, xform == 0.0, 1),
         ("scan_drawn", drawn_scan, 1.0, drawn_scan >= 1.0, 0), ("scan_drawn", 0.0, 1.0, False, 1), ("scan_gap", app.scan_gap, spec["dx"], app.scan_gap <= spec["dx"], 0), ("scan_gap", app.scan_shift, spec["dx"], app.scan_shift <= spec["dx"], 1)]
     store = {}
     emit(app, view, frame, rows, store)

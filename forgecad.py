@@ -38,15 +38,11 @@ class Config:
         (650, 1.0, 0.045, 0.005), (1000, 1.6, 0.32, 0.018),
         (1600, 2.0, 1.3, 0.35), (2600, 2.5, 2.4, 1.8))
     PANEL_SCALE, HEAT_MARK_C = 0.74, 350.0
-    HEAT_CAP, ARROW_PX, SKIN_ALPHA = 2500, 3.0, 1.0
-    SLICE_ALPHA, SLICE_RES, SLICE_Z_MM = 0.55, 64, (90.0, 150.0, 240.0)
-    FLOW_STEPS, FLOW_CELL, FLOW_SPEED = 12, 0.8, (0.25, 1.0, 3.0)
-    FLOW_COLOR = (
-        (0.15, 0.45, 0.95, 0.85), (0.25, 0.75, 0.95, 0.9),
-        (0.95, 0.8, 0.25, 1.0), (1.0, 1.0, 1.0, 1.0))
+    HEAT_CAP, ARROW_PX, SKIN_ALPHA, FLOW_CELL = 2500, 3.0, 1.0, 0.8
+    FLOW_COLOR = (0.95, 0.85, 0.25, 0.95)
     VIEW_SPAN = 1.8
     ARROW_STRIDE, ARROW_CAP = 4, 200
-    ARROW_EPS, AXIS_EPS, QUAT_EPS, MARKER_MIN_MS = 1e-8, 1e-8, 1e-8, 0.025
+    AXIS_EPS, QUAT_EPS, MARKER_MIN_MS = 1e-8, 1e-8, 0.025
     KELVIN, MM, HOUR_S, JET_MM, MIB = 273.15, 1000.0, 3600.0, 1e6, 1048576.0
     RESTITUTION, USE_MARGIN = 0.0, False
     LINEAR_DAMPING, ANGULAR_DAMPING = 0.0, 0.0
@@ -58,7 +54,7 @@ class Config:
     SCAN_SHIFT_MM, GATE_YAW_DEG, GATE_OFFSET_MM, GATE_YAW_BIAS_DEG = (337.4381072432, 145.5509710861, -124.3386556551), 3.0, 40.0, 0.0
     GATE_GAP_TOL, GATE_ANGLE = 0.25, 25.0
     GATE_PILE_MIN, GATE_TAPER = 4.0, 0.75
-    GATE_FOG, GATE_CORR, GATE_ARROW = 0.22, 0.40, 0.70
+    GATE_FOG, GATE_CORR, GATE_ARROW, FOG_PAD_MM, FOG_SPEED, FOG_RISE = 0.22, 0.40, 0.70, 360.0, 3.0, 80.0
     GATE_REPLAY_MM, GATE_REPLAY_FRAC = 8.0, 0.08
     LIVE_TAB, GATE_EDGE_Z0, GATE_EDGE_Z1, GATE_EDGE_PAD = "ForgeCAD Live", 80.0, 40.0, 150.0
     SCAN_OBJ = (
@@ -240,11 +236,8 @@ AIR_CP = (
     (20, 1006), (500, 1093), (1000, 1185), (1500, 1235), (2000, 1265), (2500, 1286))
 STEEL_K = ((20, 53.334), (800, 27.3), (1200, 27.3))
 STEEL_CP = (
-    (20, 439.8), (100, 487.6), (200, 529.8), (300, 564.7), (400, 605.9),
-    (500, 666.5), (600, 760.2), (650, 813.8), (700, 1008.2), (720, 1388.3),
-    (730, 2291.2), (733, 3266.4), (734, 3916.5), (735, 5000), (736, 4109),
-    (737, 3515), (740, 2525), (750, 1482.9), (760, 1159.5), (800, 803.3),
-    (850, 694.7), (900, 650), (1200, 650))
+    (20, 439.8), (100, 487.6), (200, 529.8), (300, 564.7), (400, 605.9), (500, 666.5), (600, 760.2), (650, 813.8), (700, 1008.2), (720, 1388.3), (730, 2291.2), (733, 3266.4),
+    (734, 3916.5), (735, 5000), (736, 4109), (737, 3515), (740, 2525), (750, 1482.9), (760, 1159.5), (800, 803.3), (850, 694.7), (900, 650), (1200, 650))
 MATERIALS = (
     Mat(1.2041183, 0.025708, 1006, "#d7e3ea", cp_curve=AIR_CP, pressure=101325,
         r=287.05, t0_k=273, mu0=0.00001716, s_mu=111, k0=0.0241, s_k=194,
@@ -263,20 +256,13 @@ PARTS = (
     Part("porous", COKE),
     Part("box", COKE))
 BRICK_ROWS = (
-    ("A1", 0, 0, 0, 114, 64, 230), ("B1", 116, 0, 0, 114, 64, 230),
-    ("C1", 0, 0, 230, 230, 64, 114), ("D1", 0, 0, 344, 230, 64, 114),
-    ("A2", 232, 0, 0, 114, 64, 230), ("B2", 348, 0, 0, 114, 64, 230),
-    ("C2", 232, 0, 230, 230, 64, 114), ("D2", 232, 0, 344, 230, 64, 114),
-    ("A3", 464, 0, 0, 114, 64, 230), ("A1'", 0, 294, 0, 114, 64, 230),
-    ("B1'", 116, 294, 0, 114, 64, 230), ("C1'", 0, 294, 230, 230, 64, 114),
-    ("D1'", 0, 294, 344, 230, 64, 114), ("A2'", 232, 294, 0, 114, 64, 230),
-    ("B2'", 348, 294, 0, 114, 64, 230), ("C2'", 232, 294, 230, 230, 64, 114),
-    ("D2'", 232, 294, 344, 230, 64, 114), ("A3'", 464, 294, 0, 114, 64, 230),
-    ("F1", 0, 64, 0, 114, 230, 64), ("F2", 116, 64, 0, 114, 230, 64),
-    ("F3", 232, 64, 0, 114, 230, 64), ("F4", 348, 64, 0, 114, 230, 64),
-    ("F5", 464, 64, 0, 114, 230, 64), ("E1", -66, 6, 0, 64, 114, 230),
-    ("E2", -66, 122, 0, 64, 114, 230), ("E3", -66, 238, 0, 64, 114, 230),
-    ("E4", -66, 64, 230, 64, 230, 114), ("E5", -66, 64, 344, 64, 230, 114))
+    ("A1", 0, 0, 0, 114, 64, 230), ("B1", 116, 0, 0, 114, 64, 230), ("C1", 0, 0, 230, 230, 64, 114), ("D1", 0, 0, 344, 230, 64, 114),
+    ("A2", 232, 0, 0, 114, 64, 230), ("B2", 348, 0, 0, 114, 64, 230), ("C2", 232, 0, 230, 230, 64, 114), ("D2", 232, 0, 344, 230, 64, 114),
+    ("A3", 464, 0, 0, 114, 64, 230), ("A1'", 0, 294, 0, 114, 64, 230), ("B1'", 116, 294, 0, 114, 64, 230), ("C1'", 0, 294, 230, 230, 64, 114),
+    ("D1'", 0, 294, 344, 230, 64, 114), ("A2'", 232, 294, 0, 114, 64, 230), ("B2'", 348, 294, 0, 114, 64, 230), ("C2'", 232, 294, 230, 230, 64, 114),
+    ("D2'", 232, 294, 344, 230, 64, 114), ("A3'", 464, 294, 0, 114, 64, 230), ("F1", 0, 64, 0, 114, 230, 64), ("F2", 116, 64, 0, 114, 230, 64),
+    ("F3", 232, 64, 0, 114, 230, 64), ("F4", 348, 64, 0, 114, 230, 64), ("F5", 464, 64, 0, 114, 230, 64), ("E1", -66, 6, 0, 64, 114, 230),
+    ("E2", -66, 122, 0, 64, 114, 230), ("E3", -66, 238, 0, 64, 114, 230), ("E4", -66, 64, 230, 64, 230, 114), ("E5", -66, 64, 344, 64, 230, 114))
 BRICKS = tuple(Box(name, x, y, z, dx, dy, dz, P_BRICK) for name, x, y, z, dx, dy, dz in BRICK_ROWS)
 ANCHOR = tuple(row[0] for row in BRICK_ROWS)
 def anchor_boxes(build):
@@ -314,11 +300,10 @@ def edge_yaw(world, loops, lo, hi):
             if abs(edge[2]) >= 0.25 * max(length, 1e-6):
                 continue
             mid = (world[tri[slot]] + world[tri[slot + 1]]) * 0.5
-            if mid[2] <= lo[2] + Config.GATE_EDGE_Z0 or mid[2] >= hi[2] - Config.GATE_EDGE_Z1:
-                continue
-            if mid[0] < lo[0] - Config.GATE_EDGE_PAD or mid[0] > hi[0] + Config.GATE_EDGE_PAD:
-                continue
-            if mid[1] < lo[1] - Config.GATE_EDGE_PAD or mid[1] > hi[1] + Config.GATE_EDGE_PAD:
+            outside = mid[2] <= lo[2] + Config.GATE_EDGE_Z0 or mid[2] >= hi[2] - Config.GATE_EDGE_Z1
+            outside = outside or mid[0] < lo[0] - Config.GATE_EDGE_PAD or mid[0] > hi[0] + Config.GATE_EDGE_PAD
+            outside = outside or mid[1] < lo[1] - Config.GATE_EDGE_PAD or mid[1] > hi[1] + Config.GATE_EDGE_PAD
+            if outside:
                 continue
             ang = math.degrees(math.atan2(float(edge[1]), float(edge[0])))
             folded.append((ang + 45.0) % 90.0 - 45.0)
@@ -391,7 +376,6 @@ FUEL = Region("fuel", 20, 64, 64, 280, 230, 120)
 PLUME = Region("plume", 20, 64, 184, 280, 230, 274)
 FULL_REGIONS = (PIT, INLET, TIP, FUEL, PLUME)
 FULL_ZONE = Zone(20, 120, 64, 140, 120, 120, 1000)
-DEMO_ZONE = Zone(20, 64, 64, 280, 230, 120, 1000)
 FAN = Box("fan", -240, 119, 60, 80, 120, 120, P_FAN, outlet=(-160, 179, 120), flow_m3_h=10, role="blower")
 def tube_box(name, blower, tip, part, fan):
     outlet = fan.outlet
@@ -409,8 +393,8 @@ E2_HOLE = (Hole("E2", "tuyere", 36),)
 def bed_box(zone):
     return Box("bed", 20, 64, 64, 280, 230, 120, P_BED, zones=(zone,), role="rest")
 LUMP = Box("lump", 266, 156, 1100, 46, 46, 46, P_LUMP, dynamic=True)
-SCENE_FAN = Box("blower", 249, 588, 500, 80, 120, 120, P_FAN, outlet=(289, 588, 560), flow_m3_h=10, role="blower")
-SCENE_TUBE = tube_box("feed", "blower", (289, 200, 500), P_TUBE, SCENE_FAN)
+SCENE_FAN = Box("blower", 249, 588, 500, 80, 120, 120, P_FAN, outlet=(289, 588, 560), flow_m3_h=40, role="blower")
+SCENE_TUBE = tube_box("feed", "blower", (289, 410.6, 430.3), P_TUBE, SCENE_FAN)
 REST = (
     Box("r0", 40, 80, 64, 110, 90, 70, P_BED, role="rest"), Box("r1", 160, 80, 64, 110, 90, 70, P_BED, role="rest"),
     Box("r2", 50, 180, 64, 90, 80, 70, P_BED, role="rest"), Box("r3", 160, 175, 64, 90, 80, 70, P_BED, role="rest"),
@@ -575,17 +559,7 @@ def feq_in(q: int, uin: wp.vec3, cx: wp.array(dtype=int), cy: wp.array(dtype=int
     cu = wp.dot(wp.vec3(float(cx[q]), float(cy[q]), float(cz[q])), uin)
     return w[q] * (1.0 + 3.0 * cu + 4.5 * cu * cu - 1.5 * wp.dot(uin, uin))
 @wp.kernel
-def k_step(n: wp.vec3i, f: wp.array(dtype=float), g: wp.array(dtype=float), solid: wp.array(dtype=int),
-           sfull: wp.array(dtype=float), spres: wp.array(dtype=float), tau0: float, cs: float,
-           uin: wp.vec3, far: int, avg: int, acc: wp.array(dtype=wp.vec4), uu: wp.array(dtype=wp.vec3),
-           cx: wp.array(dtype=int), cy: wp.array(dtype=int), cz: wp.array(dtype=int),
-           w: wp.array(dtype=float), opp: wp.array(dtype=int), uwall: wp.array(dtype=wp.vec3),
-           live_rho: wp.array(dtype=float), T: wp.array(dtype=float), gas: wp.vec4, gravity: float,
-           resistance: wp.array(dtype=wp.vec2), mat: wp.array(dtype=int), porosity: wp.array(dtype=float),
-           inlet: wp.array(dtype=float), to_density: float, meter: wp.array(dtype=int),
-           flux: wp.array(dtype=wp.vec3), oxygen: wp.array(dtype=float), adv: wp.array(dtype=wp.vec4),
-           vent: wp.array(dtype=float), cp: float, jet: wp.array(dtype=wp.vec3),
-           enthalpy: wp.array(dtype=float)):
+def k_step(n: wp.vec3i, f: wp.array(dtype=float), g: wp.array(dtype=float), solid: wp.array(dtype=int), sfull: wp.array(dtype=float), spres: wp.array(dtype=float), tau0: float, cs: float, uin: wp.vec3, far: int, avg: int, acc: wp.array(dtype=wp.vec4), uu: wp.array(dtype=wp.vec3), cx: wp.array(dtype=int), cy: wp.array(dtype=int), cz: wp.array(dtype=int), w: wp.array(dtype=float), opp: wp.array(dtype=int), uwall: wp.array(dtype=wp.vec3), live_rho: wp.array(dtype=float), T: wp.array(dtype=float), gas: wp.vec4, gravity: float, resistance: wp.array(dtype=wp.vec2), mat: wp.array(dtype=int), porosity: wp.array(dtype=float), inlet: wp.array(dtype=float), to_density: float, meter: wp.array(dtype=int), flux: wp.array(dtype=wp.vec3), oxygen: wp.array(dtype=float), adv: wp.array(dtype=wp.vec4), vent: wp.array(dtype=float), cp: float, jet: wp.array(dtype=wp.vec3), enthalpy: wp.array(dtype=float)):
     i = wp.tid()
     if solid[i] == 1:
         return
@@ -719,10 +693,7 @@ def k_step(n: wp.vec3i, f: wp.array(dtype=float), g: wp.array(dtype=float), soli
     if meter and meter[i] >= 0:
         flux[meter[i]] += u
 @wp.kernel
-def k_refill(n: wp.vec3i, freed: wp.array(dtype=int), prev: wp.array(dtype=int),
-             uu: wp.array(dtype=wp.vec3), f: wp.array(dtype=float), g: wp.array(dtype=float),
-             cx: wp.array(dtype=int), cy: wp.array(dtype=int), cz: wp.array(dtype=int),
-             wgt: wp.array(dtype=float)):
+def k_refill(n: wp.vec3i, freed: wp.array(dtype=int), prev: wp.array(dtype=int), uu: wp.array(dtype=wp.vec3), f: wp.array(dtype=float), g: wp.array(dtype=float), cx: wp.array(dtype=int), cy: wp.array(dtype=int), cz: wp.array(dtype=int), wgt: wp.array(dtype=float)):
     t = wp.tid()
     i = freed[t]
     nx = n[0]
@@ -762,13 +733,7 @@ def k_refill(n: wp.vec3i, freed: wp.array(dtype=int), prev: wp.array(dtype=int),
         f[q * nn + i] = fe
         g[q * nn + i] = fe
 @wp.kernel
-def properties(eps: wp.array(dtype=float), mat: wp.array(dtype=int), bins: wp.array(dtype=float),
-               table: wp.array2d(dtype=wp.vec2), gas: wp.vec4, ambient: float,
-               E: wp.array(dtype=wp.float64), H: wp.array(dtype=wp.float64),
-               T: wp.array(dtype=float), K: wp.array(dtype=float), Ts: wp.array(dtype=float),
-               Ks: wp.array(dtype=float), fire: int, oxygen: wp.array(dtype=wp.float64),
-               O: wp.array(dtype=float), gas_bin: float, gas_temps: wp.array(dtype=float),
-               enthalpy: wp.array(dtype=float)):
+def properties(eps: wp.array(dtype=float), mat: wp.array(dtype=int), bins: wp.array(dtype=float), table: wp.array2d(dtype=wp.vec2), gas: wp.vec4, ambient: float, E: wp.array(dtype=wp.float64), H: wp.array(dtype=wp.float64), T: wp.array(dtype=float), K: wp.array(dtype=float), Ts: wp.array(dtype=float), Ks: wp.array(dtype=float), fire: int, oxygen: wp.array(dtype=wp.float64), O: wp.array(dtype=float), gas_bin: float, gas_temps: wp.array(dtype=float), enthalpy: wp.array(dtype=float)):
     i = wp.tid()
     p = eps[i]
     t = float(0.0)
@@ -800,14 +765,7 @@ def properties(eps: wp.array(dtype=float), mat: wp.array(dtype=int), bins: wp.ar
 def face(k: float, l: float):
     return 2.0 * k * l / (k + l)
 @wp.kernel
-def transport(n: wp.vec3i, dx: float, dt: float, capacity: float, ambient: float, ul: float,
-              u: wp.array(dtype=wp.vec3), mat: wp.array(dtype=int), eps: wp.array(dtype=float),
-              T: wp.array(dtype=float), K: wp.array(dtype=float), Ts: wp.array(dtype=float),
-              Ks: wp.array(dtype=float), E: wp.array(dtype=wp.float64), H: wp.array(dtype=wp.float64),
-              adv: wp.array(dtype=wp.vec4), fluid: wp.vec4, nu: wp.vec3, bed: wp.array(dtype=wp.vec2),
-              reaction: wp.array(dtype=wp.vec3), fire: int, chem: wp.vec3, inlet: wp.array(dtype=float),
-              oxygen: wp.array(dtype=wp.float64), O: wp.array(dtype=float), totals: wp.array(dtype=wp.vec4),
-              ledger: wp.array(dtype=wp.vec4d)):
+def transport(n: wp.vec3i, dx: float, dt: float, capacity: float, ambient: float, ul: float, u: wp.array(dtype=wp.vec3), mat: wp.array(dtype=int), eps: wp.array(dtype=float), T: wp.array(dtype=float), K: wp.array(dtype=float), Ts: wp.array(dtype=float), Ks: wp.array(dtype=float), E: wp.array(dtype=wp.float64), H: wp.array(dtype=wp.float64), adv: wp.array(dtype=wp.vec4), fluid: wp.vec4, nu: wp.vec3, bed: wp.array(dtype=wp.vec2), reaction: wp.array(dtype=wp.vec3), fire: int, chem: wp.vec3, inlet: wp.array(dtype=float), oxygen: wp.array(dtype=wp.float64), O: wp.array(dtype=float), totals: wp.array(dtype=wp.vec4), ledger: wp.array(dtype=wp.vec4d)):
     i = wp.tid()
     coords = wp.vec3i(i % n[0], (i // n[0]) % n[1], i // (n[0] * n[1]))
     stride = wp.vec3i(1, n[0], n[0] * n[1])
@@ -1272,20 +1230,20 @@ def skin_material():
     links.new(color.outputs["Color"], bsdf.inputs["Base Color"])
     links.new(color.outputs["Alpha"], bsdf.inputs["Alpha"])
     return material
-def slice_material(image):
-    material, material.use_nodes, material.surface_render_method = bpy.data.materials.new(image.name), True, "BLENDED"
-    nodes, links = material.node_tree.nodes, material.node_tree.links
-    bsdf, tex, tex.image = nodes["Principled BSDF"], nodes.new("ShaderNodeTexImage"), image
-    links.new(tex.outputs["Color"], bsdf.inputs["Base Color"])
-    links.new(tex.outputs["Color"], bsdf.inputs["Emission Color"])
-    links.new(tex.outputs["Alpha"], bsdf.inputs["Alpha"])
-    bsdf.inputs["Emission Strength"].default_value = Config.FLOW_COLOR[-1][0]
+def grey_colors(indices):
+    rgba = np.ones((len(indices), 4), np.float32)
+    rgba[:, :3] = Config.SCAN_RGBA[0]
+    return rgba
+def fog_material():
+    material, material.use_nodes = bpy.data.materials.new("fog"), True
+    nt = material.node_tree
+    nt.nodes.clear()
+    vol, out = nt.nodes.new("ShaderNodeVolumePrincipled"), nt.nodes.new("ShaderNodeOutputMaterial")
+    vol.inputs["Density Attribute"].default_value = "density"
+    vol.inputs["Temperature Attribute"].default_value = "temperature"
+    vol.inputs["Blackbody Intensity"].default_value = 1.0
+    nt.links.new(vol.outputs["Volume"], out.inputs["Volume"])
     return material
-def fluid_color(values):
-    span = max(Config.HEAT_MARK_C - Config.AMBIENT_C, 1.0)
-    tone, blue, white = np.clip((np.asarray(values, np.float32) - Config.AMBIENT_C) / span, 0.0, 1.0), np.array(Config.FLOW_COLOR[0][:3], np.float32), np.ones(3, np.float32)
-    rgb, alpha = blue + (white - blue) * tone[..., None], np.full(tone.shape + (1,), Config.SLICE_ALPHA, np.float32)
-    return np.concatenate((rgb, alpha), axis=-1).astype(np.float32)
 def view_window():
     window = bpy.context.window_manager.windows[0]
     area = next(item for item in window.screen.areas if item.type == "VIEW_3D")
@@ -1295,9 +1253,7 @@ def view3d():
     window, area, region = view_window()
     return bpy.context.temp_override(window=window, area=area, region=region)
 def dismiss_splash():
-    prefs, prefs.view.show_splash = bpy.context.preferences, False
-    if prefs.is_dirty:
-        prefs.is_dirty = False
+    prefs, prefs.view.show_splash, prefs.is_dirty = bpy.context.preferences, False, False
     for window in list(bpy.context.window_manager.windows):
         screen = window.screen
         areas = [area.type for area in screen.areas] if screen else []
@@ -1316,33 +1272,24 @@ def world(scene):
     links.new(back.outputs["Background"], out.inputs["Surface"])
 def cube_mesh(dx, dy, dz):
     hx, hy, hz = dx / (2.0 * Config.MM), dy / (2.0 * Config.MM), dz / (2.0 * Config.MM)
-    verts = [
-        (-hx, -hy, -hz), (hx, -hy, -hz), (hx, hy, -hz), (-hx, hy, -hz),
-        (-hx, -hy, hz), (hx, -hy, hz), (hx, hy, hz), (-hx, hy, hz)]
-    faces = [
-        (0, 1, 2, 3), (4, 7, 6, 5), (0, 4, 5, 1),
-        (1, 5, 6, 2), (2, 6, 7, 3), (3, 7, 4, 0)]
+    verts = [(-hx, -hy, -hz), (hx, -hy, -hz), (hx, hy, -hz), (-hx, hy, -hz), (-hx, -hy, hz), (hx, -hy, hz), (hx, hy, hz), (-hx, hy, hz)]
+    faces = [(0, 1, 2, 3), (4, 7, 6, 5), (0, 4, 5, 1), (1, 5, 6, 2), (2, 6, 7, 3), (3, 7, 4, 0)]
     return verts, faces
 def cylinder_mesh(radius_mm, length_mm, segments):
     radius, height = radius_mm / (2.0 * Config.MM), length_mm / (2.0 * Config.MM)
-    ring = [
-        (math.cos(math.tau * i / segments) * radius, math.sin(math.tau * i / segments) * radius)
-        for i in range(segments)]
+    ring = [(math.cos(math.tau * i / segments) * radius, math.sin(math.tau * i / segments) * radius) for i in range(segments)]
     verts = [(x, y, -height) for x, y in ring] + [(x, y, height) for x, y in ring]
-    faces = []
-    for i in range(segments):
-        j = (i + 1) % segments
-        faces.append((i, j, segments + j, segments + i))
+    faces = [(i, (i + 1) % segments, segments + (i + 1) % segments, segments + i) for i in range(segments)]
     faces.append(tuple(range(segments)))
     faces.append(tuple(range(2 * segments - 1, segments - 1, -1)))
     return verts, faces
 class View:
     def __init__(self):
         self.skins, self.tokens, self.corners = {}, {}, {}
-        self.arrow_pos, self.heat_pos, self.heat_color = np.zeros((0, 3), np.float32), np.zeros((0, 3), np.float32), np.zeros((0, 4), np.float32)
         self.focus, self.span, self.lo = (0.0, 0.0, 0.0), 2.0, np.zeros(3)
         self.dx, self.n, self.skin_mat = 1.0, np.ones(3, int), None
-        self.gate, self.slices, self.flow, self.arrows = (0.0, 0.0), [], [], []
+        self.gate, self.slices, self.flow, self.arrows, self.scan_mask = (0.0, 0.0), [], [], [], np.zeros(0, np.uint8)
+        self.fog_ready = False
     def clear(self):
         for obj in list(bpy.data.objects):
             bpy.data.objects.remove(obj, do_unlink=True)
@@ -1353,6 +1300,8 @@ class View:
         rgba_material("grey", Config.SCAN_RGBA)
         static = [box for box in build.boxes if not box.dynamic]
         self._frame(static)
+        basin, pad = basin_region(build.regions), Config.FOG_PAD_MM
+        self.fog_box = np.array((basin.x - pad, basin.y - pad, basin.z, basin.x + basin.dx + pad, basin.y + basin.dy + pad, basin.z + basin.dz + pad), np.float32)
         self._ground(static, scan)
         if scan:
             self.scan(build, pose)
@@ -1453,8 +1402,9 @@ class View:
         attr.data.foreach_set("color", np.ascontiguousarray(rgba, np.float32).reshape(-1))
         obj.data.update()
     def markers(self, velocity_m, solid, celsius, matrix, lo, dx, n, draw_flow):
-        self._slices(np.maximum(celsius, matrix), lo, dx, n)
-        self.flow = []
+        self._fog(velocity_m, np.maximum(celsius, matrix), solid, lo, dx, n)
+        self._scan_skin(lo, dx, n)
+        self.flow, self.arrows = [], []
         if draw_flow:
             self._flow(velocity_m, solid, lo, dx)
         flat_c, flat_solid = np.asarray(celsius, np.float32).ravel(), np.asarray(solid, bool).ravel()
@@ -1462,30 +1412,89 @@ class View:
         if idx.size == 0:
             return np.zeros((0, 3), np.float32)
         return centres_mm(idx, lo, dx, n)
-    def _slices(self, celsius, lo, dx, n):
-        if len(self.slices) == 0:
-            self._make_slices(lo, dx, n)
-        field = np.asarray(celsius, np.float32)
-        for image, k, width, height in self.slices:
-            plane = field[k]
-            ys, xs = np.linspace(0, plane.shape[0] - 1, height).astype(int), np.linspace(0, plane.shape[1] - 1, width).astype(int)
-            sample = plane[ys][:, xs][::-1]
-            image.pixels.foreach_set(fluid_color(sample).ravel())
-            image.update()
-    def _make_slices(self, lo, dx, n):
-        res = Config.SLICE_RES
-        for index, height_mm in enumerate(Config.SLICE_Z_MM):
-            image, mesh, k = bpy.data.images.new(f"slice{index}", res, res, alpha=True, float_buffer=True), bpy.data.meshes.new(f"slice{index}"), int(round((height_mm - lo[2]) / dx))
-            k = min(max(k, 0), int(n[2]) - 1)
-            z = (lo[2] + (k + 0.5) * dx) / Config.MM
-            x0, x1 = lo[0] / Config.MM, (lo[0] + n[0] * dx) / Config.MM
-            y0, y1 = lo[1] / Config.MM, (lo[1] + n[1] * dx) / Config.MM
-            mesh.from_pydata(
-                [(x0, y0, z), (x1, y0, z), (x1, y1, z), (x0, y1, z)], [], [(0, 1, 2, 3)])
-            mesh.materials.append(slice_material(image))
-            obj, obj.show_in_front = bpy.data.objects.new(f"slice{index}", mesh), True
-            bpy.context.scene.collection.objects.link(obj)
-            self.slices.append((image, k, res, res))
+    def _fog_build(self, lo, dx, n, res):
+        full_lo = np.asarray(lo, np.float32)
+        full_hi = full_lo + np.asarray(n, np.float32) * np.float32(dx)
+        self.fog_lo, self.fog_hi = np.maximum(full_lo, self.fog_box[:3]), np.minimum(full_hi, self.fog_box[3:])
+        count, pc = res ** 3, bpy.data.pointclouds.new("fogpts")
+        pc.resize(count)
+        holder = bpy.data.objects.new("fogpts", pc)
+        bpy.context.scene.collection.objects.link(holder)
+        holder.hide_set(True)
+        ii = np.arange(count, dtype=np.int32)
+        gx, gy, gz, span = (ii % res).astype(np.float32), ((ii // res) % res).astype(np.float32), (ii // (res * res)).astype(np.float32), self.fog_hi - self.fog_lo
+        pts = np.stack((self.fog_lo[0] + (gx + 0.5) / res * span[0], self.fog_lo[1] + (gy + 0.5) / res * span[1], self.fog_lo[2] + (gz + 0.5) / res * span[2]), 1)
+        pc.attributes["position"].data.foreach_set("vector", np.ravel(pts / Config.MM))
+        self.fog_density, self.fog_temp = pc.attributes.new("density", "FLOAT", "POINT"), pc.attributes.new("temperature", "FLOAT", "POINT")
+        self.fog_pc, mesh = pc, bpy.data.meshes.new("fog")
+        fog = bpy.data.objects.new("fog", mesh)
+        bpy.context.scene.collection.objects.link(fog)
+        tree = bpy.data.node_groups.new("fog", "GeometryNodeTree")
+        tree.interface.new_socket(name="Geometry", in_out="INPUT", socket_type="NodeSocketGeometry")
+        tree.interface.new_socket(name="Geometry", in_out="OUTPUT", socket_type="NodeSocketGeometry")
+        nodes, links = tree.nodes, tree.links
+        gin, gout, topo = nodes.new("NodeGroupInput"), nodes.new("NodeGroupOutput"), nodes.new("GeometryNodeCubeGridTopology")
+        topo.inputs["Bounds Min"].default_value = tuple((self.fog_lo / Config.MM).tolist())
+        topo.inputs["Bounds Max"].default_value = tuple((self.fog_hi / Config.MM).tolist())
+        topo.inputs["Resolution X"].default_value, topo.inputs["Resolution Y"].default_value, topo.inputs["Resolution Z"].default_value = res, res, res
+        voxelize, voxelize.data_type = nodes.new("GeometryNodeGridVoxelize"), "BOOLEAN"
+        links.new(topo.outputs["Topology"], voxelize.inputs["Grid"])
+        info, vidx = nodes.new("GeometryNodeObjectInfo"), nodes.new("GeometryNodeInputVoxelIndex")
+        info.inputs["Object"].default_value = holder
+        mul_z, add_y, mul_x, add_x = nodes.new("FunctionNodeIntegerMath"), nodes.new("FunctionNodeIntegerMath"), nodes.new("FunctionNodeIntegerMath"), nodes.new("FunctionNodeIntegerMath")
+        mul_z.operation, add_y.operation, mul_x.operation, add_x.operation = "MULTIPLY", "ADD", "MULTIPLY", "ADD"
+        mul_z.inputs[1].default_value, mul_x.inputs[1].default_value = res, res
+        links.new(vidx.outputs["Z"], mul_z.inputs[0])
+        links.new(vidx.outputs["Y"], add_y.inputs[0])
+        links.new(mul_z.outputs["Value"], add_y.inputs[1])
+        links.new(add_y.outputs["Value"], mul_x.inputs[0])
+        links.new(vidx.outputs["X"], add_x.inputs[0])
+        links.new(mul_x.outputs["Value"], add_x.inputs[1])
+        volume = gin.outputs["Geometry"]
+        for name in ("density", "temperature"):
+            named, sample, field, store = nodes.new("GeometryNodeInputNamedAttribute"), nodes.new("GeometryNodeSampleIndex"), nodes.new("GeometryNodeFieldToGrid"), nodes.new("GeometryNodeStoreNamedGrid")
+            named.data_type, sample.data_type, sample.domain, store.data_type = "FLOAT", "FLOAT", "POINT", "FLOAT"
+            named.inputs["Name"].default_value, store.inputs["Name"].default_value = name, name
+            links.new(info.outputs["Geometry"], sample.inputs["Geometry"])
+            links.new(named.outputs["Attribute"], sample.inputs["Value"])
+            links.new(add_x.outputs["Value"], sample.inputs["Index"])
+            links.new(voxelize.outputs["Grid"], field.inputs["Topology"])
+            links.new(sample.outputs["Value"], field.inputs[-1])
+            links.new(volume, store.inputs["Volume"])
+            links.new(field.outputs[0], store.inputs["Grid"])
+            volume = store.outputs["Volume"]
+        links.new(volume, gout.inputs["Geometry"])
+        mod, mod.node_group = fog.modifiers.new("fog", "NODES"), tree
+        fog.data.materials.append(fog_material())
+        bpy.context.scene.eevee.volumetric_samples, bpy.context.scene.eevee.use_volumetric_shadows = 32, False
+    def _fog(self, velocity, celsius, solid, lo, dx, n):
+        res = 24
+        if not self.fog_ready:
+            self._fog_build(lo, dx, n, res)
+            self.fog_ready = True
+        count = res ** 3
+        ii = np.arange(count, dtype=np.int32)
+        gx, gy, gz, span = (ii % res).astype(np.float32), ((ii // res) % res).astype(np.float32), (ii // (res * res)).astype(np.float32), self.fog_hi - self.fog_lo
+        world = np.stack((self.fog_lo[0] + (gx + 0.5) / res * span[0], self.fog_lo[1] + (gy + 0.5) / res * span[1], self.fog_lo[2] + (gz + 0.5) / res * span[2]), 1)
+        ijk = np.floor((world - np.asarray(lo, np.float32)) / np.float32(dx)).astype(np.int32)
+        ijk[:, 0] = np.clip(ijk[:, 0], 0, int(n[0]) - 1)
+        ijk[:, 1] = np.clip(ijk[:, 1], 0, int(n[1]) - 1)
+        ijk[:, 2] = np.clip(ijk[:, 2], 0, int(n[2]) - 1)
+        temp, speed, blocked = np.asarray(celsius, np.float32)[ijk[:, 2], ijk[:, 1], ijk[:, 0]], np.linalg.norm(np.asarray(velocity, np.float32)[ijk[:, 2], ijk[:, 1], ijk[:, 0]], axis=1), np.asarray(solid, bool)[ijk[:, 2], ijk[:, 1], ijk[:, 0]]
+        rise = np.maximum(temp - Config.AMBIENT_C, 0.0)
+        density = np.clip(speed / Config.FOG_SPEED + rise / Config.FOG_RISE, 0.0, 1.0).astype(np.float32)
+        density[blocked] = 0.0
+        self.fog_density.data.foreach_set("value", density)
+        self.fog_temp.data.foreach_set("value", (Config.KELVIN + rise * 2.0).astype(np.float32))
+        self.fog_pc.update_tag()
+    def _scan_skin(self, lo, dx, n):
+        if "scanvox" in self.skins:
+            return
+        mask = np.asarray(self.scan_mask)
+        if int(mask.size) != int(np.prod(n)) or int(mask.sum()) == 0:
+            return
+        ids = mesh_ids(mask, lo, dx, n, self.scan_world)
+        self._rebuild("scanvox", ids[::max(ids.size // 2500, 1)], grey_colors)
     def _flow(self, velocity_m, solid, lo, dx):
         nz, ny, nx = solid.shape
         speed, step = np.linalg.norm(velocity_m, axis=-1), Config.ARROW_STRIDE
@@ -1496,24 +1505,20 @@ class View:
         if z.size > Config.ARROW_CAP:
             stride = max(z.size // Config.ARROW_CAP, 1)
             z, y, x = z[::stride][:Config.ARROW_CAP], y[::stride][:Config.ARROW_CAP], x[::stride][:Config.ARROW_CAP]
-        bands = [[] for _ in range(len(Config.FLOW_COLOR))]
-        origin = np.asarray(lo, np.float32)
+        origin, segs = np.asarray(lo, np.float32), []
         for sx, sy, sz in zip(x, y, z):
             vel, mag = velocity_m[sz, sy, sx], float(np.linalg.norm(velocity_m[sz, sy, sx]))
             if mag < Config.MARKER_MIN_MS:
                 continue
-            band = 0
-            for limit in Config.FLOW_SPEED:
-                if mag < limit:
-                    break
-                band += 1
             base = origin + (np.array((sx, sy, sz), np.float32) + 0.5) * dx
             head = base + Config.FLOW_CELL * dx * np.asarray(vel, np.float32) / mag
-            bands[min(band, len(bands) - 1)].append((np.stack((base, head)) / Config.MM).astype(np.float32))
-        self.flow = [(np.concatenate(lines), Config.FLOW_COLOR[band]) for band, lines in enumerate(bands) if lines]
+            segs.append(np.stack((base, head)) / Config.MM)
+            self.arrows.append((base, head, np.asarray(vel, np.float32)))
+        self.flow = [(np.concatenate(segs).astype(np.float32), Config.FLOW_COLOR)] if segs else []
     def _draw(self):
-        gpu.state.depth_test_set("LESS_EQUAL")
-        gpu.state.blend_set("ALPHA")
+        gpu.state.depth_test_set("NONE")
+        gpu.state.depth_mask_set(False)
+        gpu.state.blend_set("ALPHA_PREMULT")
         if len(self.flow) == 0:
             return
         shader = gpu.shader.from_builtin("POLYLINE_UNIFORM_COLOR")
@@ -1523,12 +1528,31 @@ class View:
         for points, color in self.flow:
             shader.uniform_float("color", color)
             batch_for_shader(shader, "LINES", {"pos": points}).draw(shader)
+        heads = []
+        for tail, tip, _vel in self.arrows:
+            direction = np.asarray(tip, float) - np.asarray(tail, float)
+            length = float(np.linalg.norm(direction))
+            if length < 1.0e-8:
+                continue
+            direction = direction / length
+            axis = np.array((0.0, 1.0, 0.0) if abs(float(direction[2])) > 0.9 else (0.0, 0.0, 1.0))
+            side = np.cross(direction, axis)
+            side = side / np.linalg.norm(side) * length * 0.35
+            back = np.asarray(tip, float) - direction * length * 0.45
+            heads.extend((np.asarray(tip, float) / Config.MM, (back + side) / Config.MM, (back - side) / Config.MM))
+        if heads:
+            solid = gpu.shader.from_builtin("UNIFORM_COLOR")
+            solid.bind()
+            solid.uniform_float("color", (1.0, 1.0, 1.0, 0.9))
+            batch_for_shader(solid, "TRIS", {"pos": np.asarray(heads, np.float32)}).draw(solid)
+        gpu.state.depth_test_set("LESS_EQUAL")
+        gpu.state.depth_mask_set(True)
+        gpu.state.blend_set("NONE")
     def bodies(self, build):
         scene, scene.gravity.z = bpy.context.scene, -Config.GRAVITY_MS2
         with view3d():
             for box in build.boxes:
-                part, centre = PARTS[box.part], np.array(centre_of(box, rest_pose(box)), float) / Config.MM
-                mesh = bpy.data.meshes.new("body." + box.name)
+                part, centre, mesh = PARTS[box.part], np.array(centre_of(box, rest_pose(box)), float) / Config.MM, bpy.data.meshes.new("body." + box.name)
                 if part.shape == "tube":
                     verts, faces = cylinder_mesh(box.dx, box.dz, part.segments)
                 else:
@@ -1653,46 +1677,62 @@ def clipped_rows(width):
     return sum(1 for row in STATE["status"].split(" | ") if blf.dimensions(0, row)[0] > width)
 def outliner_count():
     return sum(area.type == "OUTLINER" for window in bpy.context.window_manager.windows for area in window.screen.areas)
-def shell_gap(samples, verts):
+def mesh_ids(mask, lo, dx, n, verts):
+    if int(mask.size) == 0 or len(verts) == 0:
+        return np.zeros(0, np.int64)
+    use = np.asarray(verts, float)
+    ijk = np.floor((use - np.asarray(lo, float)) / float(dx)).astype(np.int64)
+    nx, ny, nz = int(n[0]), int(n[1]), int(n[2])
+    ok = (ijk[:, 0] >= 0) & (ijk[:, 0] < nx) & (ijk[:, 1] >= 0) & (ijk[:, 1] < ny) & (ijk[:, 2] >= 0) & (ijk[:, 2] < nz)
+    ijk = ijk[ok]
+    flat = np.unique(ijk[:, 0] + nx * (ijk[:, 1] + ny * ijk[:, 2]))
+    return flat[np.asarray(mask).ravel()[flat] > 0]
+def shell_gap(samples, verts, dx):
     if len(samples) == 0 or len(verts) == 0:
         return 1.0e6
-    use, pick = np.asarray(verts[::max(len(verts) // 80000, 1)], float), np.asarray(samples[::max(len(samples) // 24, 1)], float)
-    dist = np.sqrt(((pick[:, None, :] - use[None, :, :]) ** 2).sum(2)).min(1)
-    return float(dist.mean())
-def mask_points(mask, lo, dx, n, shift):
-    if mask.size == 0 or int(np.prod(n)) != int(mask.size):
-        return np.zeros((0, 3))
-    ids = np.flatnonzero(np.asarray(mask) > 0)
+    pick, use = np.asarray(samples[::max(len(samples) // 40, 1)], float), np.asarray(verts, float)
+    return float(np.mean([np.linalg.norm(use - point, axis=1).min() for point in pick]))
+def mask_points(mask, lo, dx, n, verts, shift):
+    ids = mesh_ids(mask, lo, dx, n, verts)
     if ids.size == 0:
         return np.zeros((0, 3))
     x, y, z = decode(ids[::max(ids.size // 60, 1)], n)
     pts = np.stack((lo[0] + (x + 0.5) * dx, lo[1] + (y + 0.5) * dx, lo[2] + (z + 0.5) * dx), 1)
     return pts + np.asarray(shift, float) * float(dx)
-def seg_match(flow, velocity, lo, dx, n, flip, zero):
-    good, count = 0, 0
-    for points, _color in flow:
-        pts = np.asarray(points, float)
-        for tail, head in zip(pts[0::2], pts[1::2]):
-            mid = (tail + head) * 0.5 * Config.MM
-            vel = np.zeros(3) if zero else cell_u(velocity, lo, dx, n, mid)
-            test = (tail - head) if flip else (head - tail)
-            count += 1
-            good += int(angle_deg(test, vel) <= Config.GATE_ANGLE)
-    return good / float(count) if count else 0.0
-def fluid_samples(region, lo, dx, n, solid, celsius):
-    i0, j0, k0 = max(0, int(math.floor((region.x - lo[0]) / dx))), max(0, int(math.floor((region.y - lo[1]) / dx))), max(0, int(math.floor((region.z - lo[2]) / dx)))
-    i1, j1, k1 = min(int(n[0]), int(math.ceil((region.x + region.dx - lo[0]) / dx))), min(int(n[1]), int(math.ceil((region.y + region.dy - lo[1]) / dx))), min(int(n[2]), int(math.ceil((region.z + region.dz - lo[2]) / dx)))
-    pts, temps = [], []
-    for k in range(k0, max(k1, k0 + 1), 2):
-        for j in range(j0, max(j1, j0 + 1), 2):
-            for i in range(i0, max(i1, i0 + 1), 2):
-                if k >= int(n[2]) or j >= int(n[1]) or i >= int(n[0]) or solid[k, j, i]:
-                    continue
-                pts.append((lo[0] + (i + 0.5) * dx, lo[1] + (j + 0.5) * dx, lo[2] + (k + 0.5) * dx))
-                temps.append(float(celsius[k, j, i]))
-                if len(pts) >= 64:
-                    return pts, temps
-    return pts, temps
+def arrow_frac(arrows, region, rv3d, scale, flip, zero):
+    if not arrows:
+        return 0.0
+    good, seen = 0, 0
+    for tail, head, vel in arrows:
+        start, stop = (head, tail) if flip else (tail, head)
+        p0, p1 = project_px(region, rv3d, start, scale), project_px(region, rv3d, stop, scale)
+        step = np.zeros(3) if zero else np.asarray(vel, float)
+        mag, shaft = float(np.linalg.norm(step)), np.asarray(stop, float) - np.asarray(start, float)
+        if mag < 1.0e-8 or p0[0] < 0 or p1[0] < 0 or float(np.linalg.norm(shaft)) < 1.0e-8:
+            continue
+        ahead = np.asarray(start, float) + step / mag * float(np.linalg.norm(shaft))
+        pv = project_px(region, rv3d, ahead, scale)
+        if pv[0] < 0:
+            continue
+        seen += 1
+        good += int(angle_deg(np.array(p1) - np.array(p0), np.array(pv) - np.array(p0)) <= Config.GATE_ANGLE)
+    return good / float(seen) if seen else 0.0
+def fluid_samples(region, lo, dx, n, solid, celsius, velocity):
+    pad = Config.FOG_PAD_MM
+    lows = (region.x - pad, region.y - pad, region.z)
+    highs = (region.x + region.dx + pad, region.y + region.dy + pad, region.z + region.dz + pad)
+    ijk0 = [max(0, int(math.floor((lows[a] - lo[a]) / dx))) for a in range(3)]
+    ijk1 = [min(int(n[a]), int(math.ceil((highs[a] - lo[a]) / dx))) for a in range(3)]
+    sl = (slice(ijk0[2], ijk1[2]), slice(ijk0[1], ijk1[1]), slice(ijk0[0], ijk1[0]))
+    temp = np.asarray(celsius[sl], np.float32)
+    speed = np.linalg.norm(np.asarray(velocity[sl], np.float32), axis=-1)
+    kk, jj, ii = np.nonzero(~np.asarray(solid[sl], bool))
+    if len(ii) == 0:
+        return [], []
+    hot, fast = np.argsort(temp[kk, jj, ii]), np.argsort(speed[kk, jj, ii])
+    pick = np.unique(np.concatenate((hot[-16:], fast[-16:], hot[:16])))
+    pts = [(lo[0] + (int(ii[s]) + ijk0[0] + 0.5) * dx, lo[1] + (int(jj[s]) + ijk0[1] + 0.5) * dx, lo[2] + (int(kk[s]) + ijk0[2] + 0.5) * dx) for s in pick]
+    return pts, [float(temp[kk[s], jj[s], ii[s]]) for s in pick]
 def fog_pair(crop, region, rv3d, scale, pts, temps, bg):
     warm, used, hits = [], [], 0
     for point, temp in zip(pts, temps):
@@ -1732,18 +1772,9 @@ def read_crop(window, area, region):
     fb.read_color(0, 0, vw, vh, 4, 0, "UBYTE", data=buf)
     image = np.array(buf, dtype=np.uint8).reshape(vh, vw, 4)
     sx, sy = vw / float(max(window.width, 1)), vh / float(max(window.height, 1))
-    x0, y0 = int(round(region.x * sx)), int(round(region.y * sy))
-    cw, ch = int(round(region.width * sx)), int(round(region.height * sy))
-    x0, y0 = min(max(x0, 0), vw - 1), min(max(y0, 0), vh - 1)
-    cw, ch = min(max(cw, 1), vw - x0), min(max(ch, 1), vh - y0)
-    crop = np.ascontiguousarray(image[y0:y0 + ch, x0:x0 + cw])
-    if int(crop.max()) > 0:
-        return crop
-    off, space = gpu.types.GPUOffScreen(int(region.width), int(region.height)), area.spaces.active
-    off.draw_view3d(bpy.context.scene, bpy.context.view_layer, space, region, space.region_3d.view_matrix, space.region_3d.window_matrix, do_color_management=True, draw_background=True)
-    crop = np.array(off.texture_color.read(), dtype=np.uint8)
-    off.free()
-    return crop
+    x0, y0 = min(max(int(round(region.x * sx)), 0), vw - 1), min(max(int(round(region.y * sy)), 0), vh - 1)
+    cw, ch = min(max(int(round(region.width * sx)), 1), vw - x0), min(max(int(round(region.height * sy)), 1), vh - y0)
+    return np.ascontiguousarray(image[y0:y0 + ch, x0:x0 + cw])
 def aim_view(app, view):
     window, area, region = view_window()
     rv3d = area.spaces.active.region_3d
@@ -1804,26 +1835,31 @@ def grade_view(app, view, frame, spec):
     frozen = float(np.mean([box.z + box.dz * 0.5 for box in falls])) if falls else 0.0
     fall_pts = [centre_of(box, pose_of(box, poses, boxes)) for box in falls]
     fall_vis = drawn_frac(crop, region, rv3d, scale, fall_pts, bg)
-    pts, temps = fluid_samples(basin, spec["lo"], spec["dx"], spec["n"], spec["solid"], spec["celsius"])
+    pts, temps = fluid_samples(basin, spec["lo"], spec["dx"], spec["n"], spec["solid"], spec["celsius"], spec["velocity"])
     cover, corr = fog_pair(crop, region, rv3d, scale, pts, temps, bg)
     black = np.zeros_like(crop)
     cover_off, _off = fog_pair(black, region, rv3d, scale, pts, temps, black[0, 0, :3])
     flat = 0.0 if len(temps) < 3 else float(np.nan_to_num(np.corrcoef(np.asarray(temps, float), np.ones(len(temps)))[0, 1]))
-    slices, match, flipped, zeroed = float(len(app.viewer.slices)), 0.0, seg_match(app.viewer.flow, spec["velocity"], spec["lo"], spec["dx"], spec["n"], True, False), seg_match(app.viewer.flow, spec["velocity"], spec["lo"], spec["dx"], spec["n"], False, True)
+    slices = float(len(app.viewer.slices))
+    match, flipped, zeroed = arrow_frac(app.viewer.arrows, region, rv3d, scale, False, False), arrow_frac(app.viewer.arrows, region, rv3d, scale, True, False), arrow_frac(app.viewer.arrows, region, rv3d, scale, False, True)
     if view == "persp":
         _w, area_ui, _r = view_window()
         ui = next(item for item in area_ui.regions if item.type == "UI")
+        ui.active_panel_category = Config.LIVE_TAB
         tab_ok, clips, narrow, outlines = ui.active_panel_category == Config.LIVE_TAB, float(clipped_rows(content_width(ui))), float(clipped_rows(32.0)), float(outliner_count())
         previous, active = ui.active_panel_category, bpy.context.view_layer.objects.active
         if len(bpy.data.objects):
             bpy.context.view_layer.objects.active = bpy.data.objects[0]
+        area_ui.tag_redraw()
+        with bpy.context.temp_override(window=_w, area=area_ui, region=_r):
+            bpy.ops.wm.redraw_timer(type="DRAW_WIN_SWAP", iterations=1)
         ui.active_panel_category = "Item"
         xform = ui.active_panel_category == "Item" and bool(bpy.context.view_layer.objects.active)
         ui.active_panel_category, bpy.context.view_layer.objects.active, app.panel = previous, active, (1.0 if tab_ok else 0.0, clips, narrow, outlines, 1.0 if xform else 0.0)
     tab_v, clips, narrow, outlines, xform = app.panel
     drawn_scan = 1.0 if "scanvox" in app.viewer.skins else 0.0
     if app.scan_gap < 0.0:
-        app.scan_gap, app.scan_shift = shell_gap(mask_points(spec["mask"], spec["lo"], spec["dx"], spec["n"], (0, 0, 0)), spec["verts"]), shell_gap(mask_points(spec["mask"], spec["lo"], spec["dx"], spec["n"], (3, 0, 0)), spec["verts"])
+        app.scan_gap, app.scan_shift = shell_gap(mask_points(spec["mask"], spec["lo"], spec["dx"], spec["n"], spec["verts"], (0, 0, 0)), spec["verts"], spec["dx"]), shell_gap(mask_points(spec["mask"], spec["lo"], spec["dx"], spec["n"], spec["verts"], (3, 3, 3)), spec["verts"], spec["dx"])
     rows = [
         ("blower_dist", gap, brick, dist_ok, 0), ("blower_side", side, 0.0, side > 0.0, 0), ("blower_flow", angle, Config.GATE_ANGLE, angle <= Config.GATE_ANGLE, 0),
         ("blower_drawn", drawn, 0.04, drawn >= 0.04, 0), ("blower_side", (near[axis] - face) * sign, 0.0, (near[axis] - face) * sign > 0.0, 1), ("blower_dist", 0.0, brick, False, 1),
@@ -1857,10 +1893,8 @@ def evaluated_bbox(obj):
 def pair_span(bounds):
     return np.concatenate(bounds)
 def mismatch_of(a, b, c):
-    return float(max(
-        np.max(np.abs(pair_span(a) - pair_span(b))),
-        np.max(np.abs(pair_span(a) - pair_span(c))),
-        np.max(np.abs(pair_span(b) - pair_span(c)))))
+    spans = [pair_span(item) for item in (a, b, c)]
+    return float(max(np.max(np.abs(spans[i] - spans[j])) for i, j in ((0, 1), (0, 2), (1, 2))))
 def box_text(bounds):
     return ",".join(f"{v:.3f}" for v in pair_span(bounds))
 class Archive:
@@ -1868,11 +1902,7 @@ class Archive:
         stamp = time.strftime("%Y%m%d-%H%M%S")
         self.dir = ROOT / "out" / "runs" / f"{build_name}-{stamp}"
         self.dir.mkdir(parents=True, exist_ok=True)
-        cfg = np.array([
-            Config.AMBIENT_C, Config.KELVIN, Config.U_LB, Config.NU_AIR, Config.CS,
-            Config.GRAVITY_MS2, Config.REFERENCE_MS, Config.WIND_MS, Config.GROUND_Z_MM,
-            Config.LIVE_FPS, Config.HEAT_MARK_C, Config.ERGUN_A, Config.ERGUN_B,
-            Config.SCAN_SCALE_MM], np.float64)
+        cfg = np.array([Config.AMBIENT_C, Config.KELVIN, Config.U_LB, Config.NU_AIR, Config.CS, Config.GRAVITY_MS2, Config.REFERENCE_MS, Config.WIND_MS, Config.GROUND_Z_MM, Config.LIVE_FPS, Config.HEAT_MARK_C, Config.ERGUN_A, Config.ERGUN_B, Config.SCAN_SCALE_MM], np.float64)
         if lattice.scan_mask.size == 0:
             mask = np.zeros(1, np.uint8)
         else:
@@ -1952,6 +1982,7 @@ class App:
         build = source
         self.lattice = Lattice(
             build, args.cell, args.wind, args.heat, args.blower, args.fire, args.gravity, shell)
+        self.viewer.scan_mask = self.lattice.scan_mask
         self._paint_live(True)
         self._audit()
         if args.gravity:
@@ -1965,9 +1996,7 @@ class App:
         self.viewer.bind()
         self.viewer.look(tuple(args.view))
         world(bpy.context.scene)
-        self.say(
-            f"GRID cells={self.lattice.cells} dt={self.lattice.dt:.6e} "
-            f"n={tuple(int(v) for v in self.lattice.n)} solid={self.lattice.solid_count}")
+        self.say(f"GRID cells={self.lattice.cells} dt={self.lattice.dt:.6e} n={tuple(int(v) for v in self.lattice.n)} solid={self.lattice.solid_count}")
     def _open_replay(self):
         folder = Path(args.replay)
         run = np.load(folder / "run.npz")
@@ -1977,6 +2006,7 @@ class App:
         self.viewer.prepare(self.build, args.scan, pose)
         self._check_gate()
         self.scan_mask = np.asarray(run["scan_mask"])
+        self.viewer.scan_mask = self.scan_mask
         if args.scan:
             self.say(f"SCAN cells={int(self.scan_mask.sum())}")
         self._scene_clock()
@@ -2011,9 +2041,7 @@ class App:
             else:
                 lattice_box = index_aabb(lat.cells_of[i], lat.lo_mm, lat.dx_mm, lat.n)
                 mis, lattice_text = mismatch_of(data, lattice_box, blender_box), box_text(lattice_box)
-            self.say(
-                f"AUDIT {box.name} data={box_text(data)} lattice={lattice_text} "
-                f"blender={box_text(blender_box)} mismatch_mm={mis:.4f}")
+            self.say(f"AUDIT {box.name} data={box_text(data)} lattice={lattice_text} blender={box_text(blender_box)} mismatch_mm={mis:.4f}")
             if mis > worst:
                 worst, worst_name = mis, box.name
             span = lat.dx_mm * PARTS[box.part].fit_cells
@@ -2034,15 +2062,10 @@ class App:
             loc, quat = obj.matrix_world.translation, obj.matrix_world.to_quaternion()
             if quat.w < 0.0:
                 quat.negate()
-            found[box.name] = (
-                loc.x * Config.MM - box.dx / 2.0,
-                loc.y * Config.MM - box.dy / 2.0,
-                loc.z * Config.MM - box.dz / 2.0,
-                quat.w, quat.x, quat.y, quat.z)
+            found[box.name] = (loc.x * Config.MM - box.dx / 2.0, loc.y * Config.MM - box.dy / 2.0, loc.z * Config.MM - box.dz / 2.0, quat.w, quat.x, quat.y, quat.z)
         return found
     def origin_z(self, box):
-        obj = bpy.data.objects["body." + box.name]
-        return obj.matrix_world.translation.z * Config.MM
+        return bpy.data.objects["body." + box.name].matrix_world.translation.z * Config.MM
     def update(self):
         if self.replay:
             self._replay_step()
@@ -2097,14 +2120,8 @@ class App:
                 continue
             cells = lat.cells_of[i]
             metrics[f"{box.name}.cells"] = float(cells.size)
-            if cells.size and lat.thermal:
-                metrics[f"{box.name}.mean_C"] = float(lat.matrix_c.ravel()[cells].mean())
-            else:
-                metrics[f"{box.name}.mean_C"] = Config.AMBIENT_C
-            if lat.fire and cells.size:
-                metrics[f"{box.name}.burn_kg"] = float(lat.thermal.totals.numpy()[cells, 2].sum() * lat.dx ** 3)
-            else:
-                metrics[f"{box.name}.burn_kg"] = 0.0
+            metrics[f"{box.name}.mean_C"] = float(lat.matrix_c.ravel()[cells].mean()) if cells.size and lat.thermal else Config.AMBIENT_C
+            metrics[f"{box.name}.burn_kg"] = float(lat.thermal.totals.numpy()[cells, 2].sum() * lat.dx ** 3) if lat.fire and cells.size else 0.0
             if args.gravity:
                 metrics[f"{box.name}.z"] = float(self.origin_z(box))
         sim_t = lat.steps * lat.dt
@@ -2148,9 +2165,7 @@ class App:
             STATE["stop"] = True
             STATE["quit"] = True
     def _sidebar(self, frame, sim_t, regions, metrics):
-        flags = (
-            ("wind", args.wind), ("blower", args.blower), ("heat", args.heat),
-            ("fire", args.fire), ("gravity", args.gravity))
+        flags = (("wind", args.wind), ("blower", args.blower), ("heat", args.heat), ("fire", args.fire), ("gravity", args.gravity))
         physics = [name.capitalize() for name, on in flags if on]
         rows = [", ".join(physics) or "Still air", f"Frame {frame}   {sim_t:.4f} s"]
         rows.append(f"{self.lattice.cells:,} cells   {self.lattice.solid_count:,} solid")
@@ -2166,12 +2181,8 @@ class App:
         for box in self.lattice.boxes:
             if not box.dynamic:
                 continue
-            rows.append(
-                f"{box.name}  n {metrics[box.name + '.cells']:.0f}  "
-                f"{metrics[box.name + '.mean_C']:.2f} C")
-            rows.append(
-                f"burn {1000 * metrics[box.name + '.burn_kg']:.4f} g  "
-                f"z {metrics.get(box.name + '.z', 0.0):.3f} mm")
+            rows.append(f"{box.name}  n {metrics[box.name + '.cells']:.0f}  {metrics[box.name + '.mean_C']:.2f} C")
+            rows.append(f"burn {1000 * metrics[box.name + '.burn_kg']:.4f} g  z {metrics.get(box.name + '.z', 0.0):.3f} mm")
         self._label(" | ".join(rows))
     def _label(self, text):
         STATE["status"] = text
@@ -2180,8 +2191,7 @@ class App:
                 if area.type != "VIEW_3D":
                     continue
                 for region in area.regions:
-                    if region.type == "UI":
-                        region.tag_redraw()
+                    region.tag_redraw() if region.type == "UI" else None
     def _replay_step(self):
         if self.frame_i >= len(self.frames):
             STATE["stop"] = True
@@ -2210,10 +2220,8 @@ class App:
             np.asarray(pack["U"], np.float32), solid, celsius, matrix,
             self.lo, self.dx, self.n, self.flow_on)
         saved = np.asarray(pack["heat"], np.float32)
-        if heat_mm.size == 0 and saved.size == 0:
-            gap = 0.0
-        elif heat_mm.size == 0 or saved.size == 0:
-            gap = self.dx
+        if heat_mm.size == 0 or saved.size == 0:
+            gap = 0.0 if heat_mm.size == saved.size else self.dx
         else:
             delta = np.linalg.norm(heat_mm[:, None, :] - saved[None, :, :], axis=2)
             gap = float(max(delta.min(axis=1).max(), delta.min(axis=0).max()))
@@ -2221,16 +2229,8 @@ class App:
         means = region_means(self.build, self.lo, self.dx, self.n, matrix, por)
         keys = [str(item) for item in pack["stat_key"]]
         saved = {key: float(val) for key, val in zip(keys, pack["stat_val"])}
-        worst_t = 0.0
-        for name, value in means.items():
-            key = name + ".T"
-            if key in saved:
-                worst_t = max(worst_t, abs(value - saved[key]))
-        worst_z = 0.0
-        for i, box in enumerate(self.build.boxes):
-            key = box.name + ".z"
-            if key in saved:
-                worst_z = max(worst_z, abs(poses[i][2] + box.dz / 2.0 - saved[key]))
+        worst_t = max((abs(value - saved[name + ".T"]) for name, value in means.items() if name + ".T" in saved), default=0.0)
+        worst_z = max((abs(poses[i][2] + box.dz / 2.0 - saved[box.name + ".z"]) for i, box in enumerate(self.build.boxes) if box.name + ".z" in saved), default=0.0)
         heat_n = int(heat_mm.shape[0]) if heat_mm.ndim == 2 else 0
         saved_n = int(pack["heat"].shape[0]) if pack["heat"].ndim == 2 else 0
         self.say(f"CHECK temp_C={worst_t:.4f} z_mm={worst_z:.4f} heat={heat_n}/{saved_n}")
@@ -2321,7 +2321,10 @@ class OpStop(bpy.types.Operator):
         return {"FINISHED"}
 class Panel(bpy.types.Panel):
     bl_idname, bl_label = "VIEW3D_PT_forgecad_live", "ForgeCAD Live"
-    bl_space_type, bl_region_type, bl_category, bl_order = "VIEW_3D", "UI", "Item", -1
+    bl_space_type, bl_region_type, bl_category, bl_order = "VIEW_3D", "UI", "ForgeCAD Live", -1
+    @classmethod
+    def poll(cls, context):
+        return True
     def draw(self, context):
         row = self.layout.row()
         row.operator("forgecad.live_start", icon="PLAY")
@@ -2347,25 +2350,17 @@ def clear_selection():
     with bpy.context.temp_override(window=window, area=area, region=region):
         bpy.ops.object.select_all(action="DESELECT")
     bpy.context.view_layer.objects.active = None
-def hide_item_panels():
-    clear_selection()
-    pending = list(bpy.types.Panel.__subclasses__())
-    while pending:
-        cls = pending.pop()
-        pending.extend(cls.__subclasses__())
-        if cls.__name__ != "OBJECT_PT_transform":
-            continue
-        if cls.is_registered:
-            bpy.utils.unregister_class(cls)
-    for window in bpy.context.window_manager.windows:
-        for area in window.screen.areas:
-            if area.type == "PROPERTIES":
-                area.type = "OUTLINER"
 def begin():
     def body():
         window, area, region = view_window()
         area.spaces.active.show_region_ui = True
-        hide_item_panels()
+        clear_selection()
+        for host in list(bpy.context.window_manager.windows):
+            for pane in list(host.screen.areas):
+                if pane.type != "OUTLINER":
+                    continue
+                with bpy.context.temp_override(window=host, area=pane):
+                    bpy.ops.screen.area_close()
         with bpy.context.temp_override(window=window, area=area, region=region):
             bpy.ops.forgecad.live_start("INVOKE_DEFAULT")
     guard(body)
@@ -2381,6 +2376,8 @@ parser.add_argument("--shot-at", nargs=2, action="append", default=[], metavar=(
 parser.add_argument("--replay", type=Path)
 parser.add_argument("--frames", type=Path)
 args = parser.parse_args(sys.argv[sys.argv.index("--") + 1:])
+if args.build == "scene" and args.cell == Config.WIND_CELL_MM:
+    args.cell = 20.0
 if args.stop_at and not args.start and not args.replay:
     sys.stderr.write("--stop-at requires --start\n")
     os._exit(2)

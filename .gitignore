@@ -2,3 +2,10 @@
 !/.gitignore
 !/forgecad.py
 !/house.obj
+!/engine.py
+!/iris.py
+!/nvidia.py
+!/tree.obj
+!/table.obj
+!/out/
+!/out/**

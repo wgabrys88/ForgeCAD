@@ -110,25 +110,23 @@ AIR_ARROW_INTERIOR = 18
 AIR_ARROW_WIDTH = 3.
 AIR_ARROW_ALPHA = 0.95
 AIR_ARROW_COLOR: XYZ = (1., 0.86, 0.18)
-AIR_STILL: XYZ = (0.03, 0.09, 0.22)
 AIR_ALPHA_STILL = 0.045
 AIR_ALPHA_FAST = 0.55
 AIR_ALPHA_CAP = 0.35
 AIR_QUIET = 0.15
 AIR_FRACTION_FLOOR = 0.08
-AIR_HUE_LIFT = 0.15
-TEMPERATURE_RAMP: tuple[XYZ, ...] = (
-    (0.04, 0.10, 0.42),
-    (0.05, 0.48, 0.62),
-    (0.92, 0.78, 0.12),
-    (0.72, 0.07, 0.04),
+# OpenFOAM rainbow, HSV between the stops. Fire is the black-body table, RGB.
+RAINBOW: tuple[tuple[float, XYZ], ...] = (
+    (0., (0., 0., 1.)),
+    (0.5, (0., 1., 0.)),
+    (1., (1., 0., 0.)),
 )
-PRESSURE_RAMP: tuple[XYZ, ...] = ((0.04, 0.14, 0.38), (0.86, 0.72, 0.18))
-VAPOR_COLOR: XYZ = (0.80, 0.85, 0.88)
-OXYGEN_COLOR: XYZ = (0.25, 0.78, 0.42)
-HEAT_COLOR: XYZ = (0.95, 0.32, 0.06)
-AIR_BLUE_HUE = 0.61
-TURBULENCE_HUE = 0.42
+FIRE: tuple[tuple[float, XYZ], ...] = (
+    (0., (0., 0., 0.)),
+    (0.4, (0.901961, 0., 0.)),
+    (0.8, (0.901961, 0.901961, 0.)),
+    (1., (1., 1., 1.)),
+)
 AIR_MAPS = (
     ("speed", "Speed"),
     ("pressure", "Pressure"),
@@ -1582,37 +1580,61 @@ class Arrows:
         gpu.state.depth_test_set(depth)
 
 
-def hue_rgb(hue: np.ndarray, saturation: float, value: np.ndarray) -> np.ndarray:
-    hue = np.mod(hue, 1.).astype(np.float32)
+def hsv_to_rgb(hue: np.ndarray, saturation: np.ndarray, value: np.ndarray) -> np.ndarray:
+    hue = np.mod(hue, 1.).astype(np.float64)
     sector = np.floor(hue * 6.).astype(np.int32) % 6
     local = hue * 6. - np.floor(hue * 6.)
     floor = value * (1. - saturation)
-    fade_down = value * (1. - local * saturation)
-    fade_up = value * (1. - (1. - local) * saturation)
-    channels = (
-        (value, fade_down, floor),
-        (fade_up, value, floor),
-        (floor, value, fade_down),
-        (floor, fade_up, value),
-        (fade_down, floor, value),
-        (value, floor, fade_up),
-    )
-    rgb = np.empty((hue.shape[0], 3), np.float32)
-    for index, color in enumerate(channels):
-        mask = sector == index
-        for channel, component in enumerate(color):
-            rgb[mask, channel] = component[mask]
+    fade_down = value * (1. - saturation * local)
+    fade_up = value * (1. - saturation * (1. - local))
+    red = np.choose(sector, (value, fade_down, floor, floor, fade_up, value))
+    green = np.choose(sector, (fade_up, value, value, fade_down, floor, floor))
+    blue = np.choose(sector, (floor, floor, fade_up, value, value, fade_down))
+    return np.stack((red, green, blue), axis=1).astype(np.float32)
+
+
+def rgb_to_hsv(color: XYZ) -> tuple[float, float, float]:
+    red, green, blue = color
+    peak = max(red, green, blue)
+    span = peak - min(red, green, blue)
+    if span == 0.:
+        hue = 0.
+    elif peak == red:
+        hue = ((green - blue) / span) % 6.
+    elif peak == green:
+        hue = (blue - red) / span + 2.
+    else:
+        hue = (red - green) / span + 4.
+    return hue / 6., (0. if peak == 0. else span / peak), peak
+
+
+def sample_ramp(fraction: np.ndarray, stops: tuple[tuple[float, XYZ], ...], hsv: bool) -> np.ndarray:
+    fraction = np.clip(np.asarray(fraction, np.float64), 0., 1.)
+    rgb = np.empty((fraction.shape[0], 3), np.float32)
+    pairs = list(zip(stops, stops[1:]))
+    for index, ((start, first), (end, second)) in enumerate(pairs):
+        blend = np.clip((fraction - start) / (end - start), 0., 1.)
+        if index == len(pairs) - 1:
+            mask = (fraction >= start) & (fraction <= end)
+        else:
+            mask = (fraction >= start) & (fraction < end)
+        if hsv:
+            h0, s0, v0 = rgb_to_hsv(first)
+            h1, s1, v1 = rgb_to_hsv(second)
+            turn = (h1 - h0 + 0.5) % 1. - 0.5
+            hue = (h0 + turn * blend) % 1.
+            sat = s0 + (s1 - s0) * blend
+            val = v0 + (v1 - v0) * blend
+            mixed = hsv_to_rgb(hue, sat, val)
+        else:
+            weight = blend.astype(np.float32)[:, None]
+            mixed = (1. - weight) * np.array(first, np.float32) + weight * np.array(second, np.float32)
+        rgb[mask] = mixed[mask]
     return rgb
 
 
-def ramp_rgba(fraction: np.ndarray, stops: tuple[XYZ, ...], alpha: np.ndarray) -> np.ndarray:
-    colors = np.array(stops, np.float32)
-    span = float(len(colors) - 1)
-    position = np.clip(fraction, 0., 1.) * span
-    index = np.minimum(np.floor(position).astype(np.int32), len(colors) - 2)
-    mix = (position - index).astype(np.float32)[:, None]
-    rgb = colors[index] * (1. - mix) + colors[index + 1] * mix
-    return np.concatenate((rgb, alpha.astype(np.float32)[:, None]), axis=1)
+def with_alpha(rgb: np.ndarray, alpha: np.ndarray) -> np.ndarray:
+    return np.concatenate((np.ascontiguousarray(rgb, np.float32), np.asarray(alpha, np.float32)[:, None]), axis=1)
 
 
 def cover(fraction: np.ndarray) -> np.ndarray:
@@ -1622,12 +1644,6 @@ def cover(fraction: np.ndarray) -> np.ndarray:
 def capped(fraction: np.ndarray) -> np.ndarray:
     alpha = AIR_ALPHA_STILL + (AIR_ALPHA_CAP - AIR_ALPHA_STILL) * np.clip(fraction, 0., 1.)
     return np.minimum(alpha, AIR_ALPHA_CAP)
-
-
-def from_dark(fraction: np.ndarray, color: XYZ) -> np.ndarray:
-    still = np.array(AIR_STILL, np.float32)
-    rgb = still * (1. - fraction)[:, None] + np.array(color, np.float32) * fraction[:, None]
-    return np.concatenate((rgb.astype(np.float32), cover(fraction)[:, None]), axis=1)
 
 
 def rising(values: np.ndarray) -> tuple[np.ndarray, float, float]:
@@ -1771,50 +1787,38 @@ class Air:
             values = frame["temperature"][ids] - K0
             fraction, low, high = self.stretch(values)
             self.caption = f"Temperature  {low:.1f} - {high:.1f} °C"
-            return ramp_rgba(fraction, TEMPERATURE_RAMP, cover(fraction)), fraction >= AIR_FRACTION_FLOOR
+            return with_alpha(sample_ramp(fraction, FIRE, False), cover(fraction)), fraction >= AIR_FRACTION_FLOOR
         if self.mode == "pressure":
             source = frame["pressure"] if "pressure" in frame else frame["rho"]
             fraction, low, high = self.stretch(np.asarray(source)[ids])
             self.caption = f"Pressure  {low:.4f} - {high:.4f}"
-            return ramp_rgba(fraction, PRESSURE_RAMP, cover(fraction)), fraction >= AIR_FRACTION_FLOOR
+            return with_alpha(sample_ramp(fraction, RAINBOW, True), cover(fraction)), fraction >= AIR_FRACTION_FLOOR
         if self.mode == "vapor":
             vapor = np.maximum(frame["gas"][ids, GAS_VAPOR], 0.)
             fraction, low, high = rising(vapor)
             self.caption = f"Vapor  {low * 1000:.1f} - {high * 1000:.1f} g/m³"
-            return from_dark(fraction, VAPOR_COLOR), fraction >= AIR_FRACTION_FLOOR
+            return with_alpha(sample_ramp(fraction, RAINBOW, True), cover(fraction)), fraction >= AIR_FRACTION_FLOOR
         if self.mode == "oxygen":
             used = np.maximum(frame["oxygen_used"][ids], 0.)
             fraction, low, high = rising(used)
             self.caption = f"Oxygen used  {low * 1000:.3f} - {high * 1000:.3f} g/m³"
-            return from_dark(fraction, OXYGEN_COLOR), fraction >= AIR_FRACTION_FLOOR
+            return with_alpha(sample_ramp(fraction, RAINBOW, True), cover(fraction)), fraction >= AIR_FRACTION_FLOOR
         if self.mode == "heat":
             power = frame["power"][ids]
             fraction, low, high = rising(power)
             self.caption = f"Heat  {low:.3f} - {high:.3f} W/m³"
-            return from_dark(fraction, HEAT_COLOR), fraction >= AIR_FRACTION_FLOOR
+            return with_alpha(sample_ramp(fraction, RAINBOW, True), cover(fraction)), fraction >= AIR_FRACTION_FLOOR
         if self.mode == "turbulence":
             gap = neighbor_gap(self.grid, frame["velocity"], frame["void"] > 0., ids)
             low, high = float(gap.min()), float(gap.max())
             fraction = np.clip(gap / max(high, 1e-6), 0., 1.).astype(np.float32)
-            hue = np.mod(AIR_BLUE_HUE + TURBULENCE_HUE * fraction, 1.)
-            shifted = hue_rgb(hue, 0.82, 0.2 + 0.8 * fraction)
-            still = np.array(AIR_STILL, np.float32)
-            rgb = still * (1. - fraction)[:, None] + shifted * fraction[:, None]
             self.caption = f"Turbulence  {low:.2f} - {high:.2f} m/s"
-            painted = np.concatenate((rgb.astype(np.float32), cover(fraction)[:, None]), axis=1)
-            return painted, fraction >= AIR_FRACTION_FLOOR
+            return with_alpha(sample_ramp(fraction, RAINBOW, True), cover(fraction)), fraction >= AIR_FRACTION_FLOOR
         velocity = frame["velocity"][ids]
         speed, fraction = self.stream(velocity)
         low, high = float(speed.min()), float(speed.max())
-        safe = np.maximum(speed, 1e-8)[:, None]
-        direction = velocity / safe
-        hue = np.mod(np.arctan2(direction[:, 1], direction[:, 0]) / (2. * math.pi) + 0.5
-                     + AIR_HUE_LIFT * direction[:, 2], 1.)
-        directed = hue_rgb(hue, 0.86, 0.22 + 0.78 * fraction)
-        still = np.array(AIR_STILL, np.float32)
-        rgb = still * (1. - fraction)[:, None] + directed * fraction[:, None]
         self.caption = f"Speed  {low:.2f} - {high:.2f} m/s"
-        painted = np.concatenate((rgb.astype(np.float32), capped(fraction)[:, None]), axis=1)
+        painted = with_alpha(sample_ramp(fraction, RAINBOW, True), capped(fraction))
         return painted, (speed >= AIR_QUIET) & (fraction >= AIR_FRACTION_FLOOR)
 
     @staticmethod

@@ -363,14 +363,14 @@ def stock_materials(ambient: float) -> tuple[Material, ...]:
     )
 
 
-def mesh_scene(path: Path, config: Config, material: str) -> Scene:
+def mesh_scene(path: Path, config: Config, material: str, initial_c: float = 18.) -> Scene:
     """One OBJ on a concrete ground. The mesh is the only solid."""
     names = {row.name for row in stock_materials(config.ambient_c)}
     if material not in names:
         raise ValueError(f"Unknown material {material}")
     relative = path.resolve().relative_to(ROOT).as_posix()
     body = Item(Path(relative).stem, material, (0., 0., 0.), (0., 0., 0.), Shape.MESH,
-                initial_c=18., file=relative)
+                initial_c=initial_c, file=relative)
     ground = Environment("", "Concrete", terrain=True, initial_c=22.)
     return Scene(path.stem, ground, stock_materials(config.ambient_c), (body,), (), (),
                  AIR_WIND, (), DEFAULT_SUN)
@@ -1863,7 +1863,7 @@ class Application:
                     arrow_samples=AIR_ARROW_COUNT, arrow_interior=AIR_ARROW_INTERIOR,
                     arrow_void=HALF, arrow_color=AIR_ARROW_COLOR, arrow_width=AIR_ARROW_WIDTH,
                     arrow_alpha=AIR_ARROW_ALPHA, arrow_enabled=True)
-                scene, variant = mesh_scene(args.mesh, self.config, args.material), ""
+                scene, variant = mesh_scene(args.mesh, self.config, args.material, args.temperature), ""
                 SCENES[scene.name] = scene
         self.last = len(self.replay.files) if self.replay else self.config.end_frame
         if args.stop_at:
@@ -2173,6 +2173,7 @@ def arguments() -> argparse.Namespace:
     parser.add_argument("--stop-at", type=int)
     parser.add_argument("--replay", type=Path)
     parser.add_argument("--material", default="Concrete")
+    parser.add_argument("--temperature", type=float, default=18.)
     args = parser.parse_args(sys.argv[sys.argv.index("--") + 1:])
     if bool(args.target) == bool(args.replay):
         parser.error("Pass an OBJ file or --replay")
@@ -2188,5 +2189,7 @@ def arguments() -> argparse.Namespace:
         args.mesh = mesh
     if args.cell <= 0. or not math.isfinite(args.cell) or args.cell >= 400.:
         parser.error("Cell size must be positive, finite, and finer than 400 mm")
+    if not math.isfinite(args.temperature):
+        parser.error("Temperature must be finite")
     return args
 

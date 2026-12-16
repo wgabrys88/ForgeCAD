@@ -113,6 +113,9 @@ AIR_ARROW_COLOR: XYZ = (1., 0.86, 0.18)
 AIR_STILL: XYZ = (0.03, 0.09, 0.22)
 AIR_ALPHA_STILL = 0.045
 AIR_ALPHA_FAST = 0.55
+AIR_ALPHA_CAP = 0.35
+AIR_QUIET = 0.15
+AIR_FRACTION_FLOOR = 0.08
 AIR_HUE_LIFT = 0.15
 TEMPERATURE_RAMP: tuple[XYZ, ...] = (
     (0.04, 0.10, 0.42),
@@ -1616,6 +1619,11 @@ def cover(fraction: np.ndarray) -> np.ndarray:
     return AIR_ALPHA_STILL + (AIR_ALPHA_FAST - AIR_ALPHA_STILL) * np.clip(fraction, 0., 1.)
 
 
+def capped(fraction: np.ndarray) -> np.ndarray:
+    alpha = AIR_ALPHA_STILL + (AIR_ALPHA_CAP - AIR_ALPHA_STILL) * np.clip(fraction, 0., 1.)
+    return np.minimum(alpha, AIR_ALPHA_CAP)
+
+
 def from_dark(fraction: np.ndarray, color: XYZ) -> np.ndarray:
     still = np.array(AIR_STILL, np.float32)
     rgb = still * (1. - fraction)[:, None] + np.array(color, np.float32) * fraction[:, None]
@@ -1738,7 +1746,14 @@ class Air:
             self.cloud.update_tag()
             self.object.update_tag()
             return
-        colors = self.colors(frame, ids)
+        colors, keep = self.colors(frame, ids)
+        ids, colors = ids[keep], colors[keep]
+        count = int(ids.size)
+        self.cloud.resize(count)
+        if not count:
+            self.cloud.update_tag()
+            self.object.update_tag()
+            return
         centres = np.ascontiguousarray(grid.centres(ids) * MM, np.float32)
         existing = self.cloud.attributes.get("air_color")
         if existing is not None and len(existing.data) != count:
@@ -1751,32 +1766,32 @@ class Air:
         self.cloud.update_tag()
         self.object.update_tag()
 
-    def colors(self, frame: Arrays, ids: np.ndarray) -> np.ndarray:
+    def colors(self, frame: Arrays, ids: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
         if self.mode == "temperature":
             values = frame["temperature"][ids] - K0
             fraction, low, high = self.stretch(values)
             self.caption = f"Temperature  {low:.1f} - {high:.1f} °C"
-            return ramp_rgba(fraction, TEMPERATURE_RAMP, cover(fraction))
+            return ramp_rgba(fraction, TEMPERATURE_RAMP, cover(fraction)), fraction >= AIR_FRACTION_FLOOR
         if self.mode == "pressure":
             source = frame["pressure"] if "pressure" in frame else frame["rho"]
             fraction, low, high = self.stretch(np.asarray(source)[ids])
             self.caption = f"Pressure  {low:.4f} - {high:.4f}"
-            return ramp_rgba(fraction, PRESSURE_RAMP, cover(fraction))
+            return ramp_rgba(fraction, PRESSURE_RAMP, cover(fraction)), fraction >= AIR_FRACTION_FLOOR
         if self.mode == "vapor":
             vapor = np.maximum(frame["gas"][ids, GAS_VAPOR], 0.)
             fraction, low, high = rising(vapor)
             self.caption = f"Vapor  {low * 1000:.1f} - {high * 1000:.1f} g/m³"
-            return from_dark(fraction, VAPOR_COLOR)
+            return from_dark(fraction, VAPOR_COLOR), fraction >= AIR_FRACTION_FLOOR
         if self.mode == "oxygen":
             used = np.maximum(frame["oxygen_used"][ids], 0.)
             fraction, low, high = rising(used)
             self.caption = f"Oxygen used  {low * 1000:.3f} - {high * 1000:.3f} g/m³"
-            return from_dark(fraction, OXYGEN_COLOR)
+            return from_dark(fraction, OXYGEN_COLOR), fraction >= AIR_FRACTION_FLOOR
         if self.mode == "heat":
             power = frame["power"][ids]
             fraction, low, high = rising(power)
             self.caption = f"Heat  {low:.3f} - {high:.3f} W/m³"
-            return from_dark(fraction, HEAT_COLOR)
+            return from_dark(fraction, HEAT_COLOR), fraction >= AIR_FRACTION_FLOOR
         if self.mode == "turbulence":
             gap = neighbor_gap(self.grid, frame["velocity"], frame["void"] > 0., ids)
             low, high = float(gap.min()), float(gap.max())
@@ -1786,12 +1801,11 @@ class Air:
             still = np.array(AIR_STILL, np.float32)
             rgb = still * (1. - fraction)[:, None] + shifted * fraction[:, None]
             self.caption = f"Turbulence  {low:.2f} - {high:.2f} m/s"
-            return np.concatenate((rgb.astype(np.float32), cover(fraction)[:, None]), axis=1)
+            painted = np.concatenate((rgb.astype(np.float32), cover(fraction)[:, None]), axis=1)
+            return painted, fraction >= AIR_FRACTION_FLOOR
         velocity = frame["velocity"][ids]
-        speed = np.linalg.norm(velocity, axis=1)
-        low = float(speed.min())
-        high = float(speed.max())
-        fraction = np.clip(speed / max(high, 1e-6), 0., 1.).astype(np.float32)
+        speed, fraction = self.stream(velocity)
+        low, high = float(speed.min()), float(speed.max())
         safe = np.maximum(speed, 1e-8)[:, None]
         direction = velocity / safe
         hue = np.mod(np.arctan2(direction[:, 1], direction[:, 0]) / (2. * math.pi) + 0.5
@@ -1800,7 +1814,29 @@ class Air:
         still = np.array(AIR_STILL, np.float32)
         rgb = still * (1. - fraction)[:, None] + directed * fraction[:, None]
         self.caption = f"Speed  {low:.2f} - {high:.2f} m/s"
-        return np.concatenate((rgb, cover(fraction)[:, None]), axis=1)
+        painted = np.concatenate((rgb.astype(np.float32), capped(fraction)[:, None]), axis=1)
+        return painted, (speed >= AIR_QUIET) & (fraction >= AIR_FRACTION_FLOOR)
+
+    @staticmethod
+    def stream(velocity: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        """Departure from the free stream. Not a stretch of this frame's min and max."""
+        speed = np.linalg.norm(velocity, axis=1)
+        moving = speed >= AIR_QUIET
+        fraction = np.zeros(speed.shape, np.float32)
+        if not np.any(moving):
+            return speed, fraction
+        median = float(np.median(speed[moving]))
+        mean = velocity[moving].mean(axis=0)
+        mean_speed = float(np.linalg.norm(mean))
+        departure = np.abs(speed - median) / max(median, AIR_QUIET)
+        if mean_speed < 1e-8:
+            turn = np.zeros(speed.shape, np.float64)
+        else:
+            direction = velocity / np.maximum(speed, 1e-8)[:, None]
+            alignment = np.clip(direction @ (mean / mean_speed), -1., 1.)
+            turn = (1. - alignment) * 0.5
+        fraction = np.clip(departure + turn, 0., 1.).astype(np.float32)
+        return speed, fraction
 
     @staticmethod
     def stretch(values: np.ndarray) -> tuple[np.ndarray, float, float]:

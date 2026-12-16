@@ -17,6 +17,7 @@ import bmesh
 import bpy
 import gpu
 import numpy as np
+import openvdb as vdb
 from gpu_extras.batch import batch_for_shader
 from mathutils import Euler, Matrix, Quaternion, Vector
 from mathutils.bvhtree import BVHTree
@@ -110,9 +111,6 @@ AIR_ARROW_INTERIOR = 18
 AIR_ARROW_WIDTH = 3.
 AIR_ARROW_ALPHA = 0.95
 AIR_ARROW_COLOR: XYZ = (1., 0.86, 0.18)
-AIR_ALPHA_STILL = 0.045
-AIR_ALPHA_FAST = 0.55
-AIR_ALPHA_CAP = 0.35
 AIR_QUIET = 0.15
 AIR_FRACTION_FLOOR = 0.08
 # OpenFOAM rainbow, HSV between the stops. Fire is the black-body table, RGB.
@@ -144,6 +142,7 @@ VAPOR_SATURATION = 0.016
 VAPOR_LAYER = 0.011
 VAPOR_VISUAL = 28.
 VAPOR_DENSITY_CAP = 0.45
+AIR_CARRIER = 0.18
 COURSED = "coursed"
 GRAIN = "grain"
 SOIL = "soil"
@@ -179,9 +178,6 @@ GRAIN_BUMP = 0.42
 GRAIN_RELIEF = 0.00035
 PLANCK_SLOPE = -22135.
 INCANDESCENT_GAIN = 1.4e9
-FLAME_VIEW_GAIN = 2.e-7
-STEAM_COLOR = (0.80, 0.85, 0.88, 1.)
-STEAM_ANISOTROPY = 0.08
 # Altitude in degrees, azimuth in degrees, irradiance in W/m^2.
 DEFAULT_SUN = (38., 196., 5.)
 SUN_DISC_DEG = 0.53
@@ -1387,6 +1383,8 @@ def lighting(spec: Scene, config: Config):
     # shows the mesh, the sun, and a shadow without a path-traced sample cloud.
     scene.render.engine = "BLENDER_EEVEE"
     scene.eevee.use_shadows = True
+    scene.eevee.volumetric_tile_size = "2"
+    scene.eevee.volumetric_samples = 64
     scene.eevee.shadow_ray_count = EEVEE_SHADOW_RAYS
     scene.eevee.shadow_resolution_scale = EEVEE_SHADOW_SCALE
     scene.view_settings.view_transform = "AgX"
@@ -1417,92 +1415,6 @@ def lighting(spec: Scene, config: Config):
     nodes.wire(bounce, "Background", mix, 1)
     nodes.wire(seen, "Background", mix, 2)
     nodes.wire(mix, "Shader", nodes.node("ShaderNodeOutputWorld"), "Surface")
-
-
-class Volume:
-    """One reusable geometry node tree evaluates the lattice into named VDB grids."""
-
-    def __init__(self, grid: Grid, config: Config):
-        self.cloud = bpy.data.pointclouds.new("Samples")
-        self.cloud.resize(grid.count)
-        holder = link("Samples", self.cloud)
-        holder.hide_render = True
-        holder.hide_set(True)
-        centre = (grid.centres(np.arange(grid.count)) * MM).astype(np.float32)
-        self.cloud.attributes["position"].data.foreach_set("vector", centre.ravel())
-        volume = link("Atmospheric fields", bpy.data.volumes.new("Atmosphere"))
-        tree = bpy.data.node_groups.new("Lattice fields", "GeometryNodeTree")
-        tree.interface.new_socket(name="Geometry", in_out="INPUT", socket_type="NodeSocketGeometry")
-        tree.interface.new_socket(name="Geometry", in_out="OUTPUT", socket_type="NodeSocketGeometry")
-        nodes = Nodes(tree)
-        source = nodes.node("GeometryNodeObjectInfo", Object=holder)
-        topology = nodes.node("GeometryNodeCubeGridTopology",
-                              Bounds_Min=(grid.low + grid.step * .5) * MM,
-                              Bounds_Max=(grid.high + grid.step * .5) * MM)
-        for axis, value in zip("XYZ", grid.shape):
-            topology.inputs[f"Resolution {axis}"].default_value = int(value)
-        voxels = nodes.node("GeometryNodeGridVoxelize")
-        voxels.data_type = "BOOLEAN"
-        nodes.wire(topology, "Topology", voxels, "Grid")
-        index = nodes.node("GeometryNodeInputVoxelIndex")
-        value, socket = index, "Z"
-        for axis, size in (("Y", grid.shape[1]), ("X", grid.shape[0])):
-            mul = nodes.node("FunctionNodeIntegerMath")
-            mul.operation = "MULTIPLY"
-            mul.inputs[1].default_value = int(size)
-            nodes.wire(value, socket, mul, 0)
-            value = nodes.node("FunctionNodeIntegerMath")
-            value.operation = "ADD"
-            nodes.wire(mul, 0, value, 0)
-            nodes.wire(index, axis, value, 1)
-            socket = 0
-        convert = nodes.node("GeometryNodeFieldToGrid")
-        convert.data_type = "BOOLEAN"
-        convert.grid_items.clear()
-        nodes.wire(voxels, "Grid", convert, "Topology")
-        prior, output = nodes.node("NodeGroupInput"), "Geometry"
-        for name in ("density", "gas_kelvin", "reaction"):
-            self.cloud.attributes.new(name, "FLOAT", "POINT")
-            field = nodes.node("GeometryNodeInputNamedAttribute", Name=name)
-            field.data_type = "FLOAT"
-            sample = nodes.node("GeometryNodeSampleIndex")
-            sample.data_type, sample.domain = "FLOAT", "POINT"
-            nodes.wire(source, "Geometry", sample, "Geometry")
-            nodes.wire(field, "Attribute", sample, "Value")
-            nodes.wire(value, socket, sample, "Index")
-            convert.grid_items.new("FLOAT", name)
-            nodes.wire(sample, "Value", convert, name)
-            store = nodes.node("GeometryNodeStoreNamedGrid", Name=name)
-            store.data_type = "FLOAT"
-            nodes.wire(convert, name, store, "Grid")
-            nodes.wire(prior, output, store, "Volume")
-            prior, output = store, "Volume"
-        assign = nodes.node("GeometryNodeSetMaterial", Material=self.shader())
-        nodes.wire(prior, output, assign, "Geometry")
-        nodes.wire(assign, "Geometry", nodes.node("NodeGroupOutput"), "Geometry")
-        volume.modifiers.new("Fields", "NODES").node_group = tree
-
-    @staticmethod
-    def shader() -> bpy.types.Material:
-        material = bpy.data.materials.new("Participating medium")
-        material.use_nodes = True
-        nodes = Nodes(material.node_tree)
-        nodes.tree.nodes.clear()
-        shader = nodes.node("ShaderNodeVolumePrincipled", Density_Attribute="density",
-                            Temperature_Attribute="", Color=STEAM_COLOR, Anisotropy=STEAM_ANISOTROPY)
-        nodes.wire(nodes.attribute("gas_kelvin"), "Fac", shader, "Temperature")
-        nodes.wire(nodes.attribute("reaction"), "Fac", shader, "Blackbody Intensity")
-        nodes.wire(shader, "Volume", nodes.node("ShaderNodeOutputMaterial"), "Volume")
-        return material
-
-    def update(self, frame: Arrays):
-        gas, t, p = frame["gas"], frame["temperature"], frame["void"]
-        vapor = np.maximum(gas[:, GAS_VAPOR], 0.)
-        density = np.minimum(p * VAPOR_VISUAL * vapor, VAPOR_DENSITY_CAP)
-        emission = frame["flame"] * FLAME_VIEW_GAIN
-        for key, array in (("density", density), ("gas_kelvin", t), ("reaction", emission)):
-            self.cloud.attributes[key].data.foreach_set("value", np.ascontiguousarray(array, np.float32))
-        self.cloud.update_tag()
 
 
 class Arrows:
@@ -1633,19 +1545,6 @@ def sample_ramp(fraction: np.ndarray, stops: tuple[tuple[float, XYZ], ...], hsv:
     return rgb
 
 
-def with_alpha(rgb: np.ndarray, alpha: np.ndarray) -> np.ndarray:
-    return np.concatenate((np.ascontiguousarray(rgb, np.float32), np.asarray(alpha, np.float32)[:, None]), axis=1)
-
-
-def cover(fraction: np.ndarray) -> np.ndarray:
-    return AIR_ALPHA_STILL + (AIR_ALPHA_FAST - AIR_ALPHA_STILL) * np.clip(fraction, 0., 1.)
-
-
-def capped(fraction: np.ndarray) -> np.ndarray:
-    alpha = AIR_ALPHA_STILL + (AIR_ALPHA_CAP - AIR_ALPHA_STILL) * np.clip(fraction, 0., 1.)
-    return np.minimum(alpha, AIR_ALPHA_CAP)
-
-
 def rising(values: np.ndarray) -> tuple[np.ndarray, float, float]:
     values = np.asarray(values, np.float64)
     low, high = float(values.min()), float(values.max())
@@ -1679,64 +1578,30 @@ def neighbor_gap(grid: Grid, velocity: np.ndarray, fluid: np.ndarray, ids: np.nd
 
 
 class Air:
-    """One instanced cube per fluid cell, scaled to the lattice step."""
+    """One EEVEE volume for the air. The sidebar chooses which scalar colors it."""
 
     def __init__(self, grid: Grid):
         self.mode = "speed"
         self.caption = "Speed"
         self.grid = grid
         self.frame = None
-        self.cloud = bpy.data.pointclouds.new("Air samples")
-        self.cloud.resize(0)
-        self.samples = link("Air samples", self.cloud)
-        self.samples.hide_render = True
-        self.samples.hide_set(True)
+        self.object = None
+        self.slot = 0
+        self.path = OUT / "display" / "air-a.vdb"
         self.material = self.shader()
-        mesh = bpy.data.meshes.new("Air")
-        mesh.materials.append(self.material)
-        self.object = link("Air", mesh)
-        tree = bpy.data.node_groups.new("Air cubes", "GeometryNodeTree")
-        tree.interface.new_socket(name="Geometry", in_out="INPUT", socket_type="NodeSocketGeometry")
-        tree.interface.new_socket(name="Geometry", in_out="OUTPUT", socket_type="NodeSocketGeometry")
-        nodes = Nodes(tree)
-        info = nodes.node("GeometryNodeObjectInfo", Object=self.samples)
-        info.transform_space = "RELATIVE"
-        self.cube = nodes.node("GeometryNodeMeshCube")
-        instanced = nodes.node("GeometryNodeInstanceOnPoints")
-        realize = nodes.node("GeometryNodeRealizeInstances")
-        assign = nodes.node("GeometryNodeSetMaterial", Material=self.material)
-        nodes.wire(info, "Geometry", instanced, "Points")
-        nodes.wire(self.cube, "Mesh", instanced, "Instance")
-        nodes.wire(instanced, "Instances", realize, "Geometry")
-        nodes.wire(realize, "Geometry", assign, "Geometry")
-        nodes.wire(assign, "Geometry", nodes.node("NodeGroupOutput"), "Geometry")
-        self.object.modifiers.new("Cubes", "NODES").node_group = tree
-        self.paint(grid.step)
 
     @staticmethod
     def shader() -> bpy.types.Material:
         material = bpy.data.materials.new("Air flow")
         material.use_nodes = True
-        material.blend_method = "HASHED"
-        material.surface_render_method = "DITHERED"
-        material.show_transparent_back = True
         nodes = Nodes(material.node_tree)
         nodes.tree.nodes.clear()
-        color = nodes.attribute("air_color")
-        surface = nodes.node("ShaderNodeBsdfPrincipled", Roughness=0.42, Emission_Strength=0.35)
-        nodes.wire(color, "Color", surface, "Base Color")
-        nodes.wire(color, "Color", surface, "Emission Color")
-        clear = nodes.node("ShaderNodeBsdfTransparent")
-        mix = nodes.node("ShaderNodeMixShader")
-        nodes.wire(color, "Alpha", mix, "Factor")
-        nodes.wire(clear, "BSDF", mix, 1)
-        nodes.wire(surface, "BSDF", mix, 2)
-        nodes.wire(mix, "Shader", nodes.node("ShaderNodeOutputMaterial"), "Surface")
+        shader = nodes.node("ShaderNodeVolumePrincipled", Density=1., Density_Attribute="density",
+                            Temperature=1000., Temperature_Attribute="temperature",
+                            Blackbody_Intensity=1., Color=(1., 1., 1., 1.), Color_Attribute="color")
+        nodes.wire(nodes.attribute("flame"), "Fac", shader, "Blackbody Intensity")
+        nodes.wire(shader, "Volume", nodes.node("ShaderNodeOutputMaterial"), "Volume")
         return material
-
-    def paint(self, step: float):
-        size = float(step * MM)
-        self.cube.inputs["Size"].default_value = (size, size, size)
 
     def use(self, mode: str):
         if mode not in {name for name, _label in AIR_MAPS}:
@@ -1753,73 +1618,171 @@ class Air:
 
     def update(self, grid: Grid, frame: Arrays):
         self.grid, self.frame = grid, frame
-        self.paint(grid.step)
-        ids = np.flatnonzero(frame["void"] > 0.)
-        count = int(ids.size)
-        self.cloud.resize(count)
-        if not count:
+        void = np.asarray(frame["void"], np.float64)
+        air = np.flatnonzero(void > 0.)
+        vapor = np.maximum(np.asarray(frame["gas"])[:, GAS_VAPOR], 0.)
+        density = np.minimum(np.clip(void, 0., None) * VAPOR_VISUAL * vapor, VAPOR_DENSITY_CAP)
+        density = density.astype(np.float32)
+        density[void <= 0.] = 0.
+        temperature = np.zeros(void.shape, np.float32)
+        flame = np.zeros(void.shape, np.float32)
+        color = np.ones((void.shape[0], 3), np.float32)
+        if air.size:
+            temperature[air] = np.asarray(frame["temperature"], np.float32)[air] / 1000.
+            rgb, keep = self.colors(frame, air)
+            chosen = air[keep]
+            density[chosen] = np.minimum(np.maximum(density[chosen], AIR_CARRIER), VAPOR_DENSITY_CAP)
+            color[chosen] = rgb[keep]
+            if self.mode == "heat":
+                flame[chosen] = self.heat_fraction(frame, air)[keep]
+            else:
+                flame[density > 0.] = 1.
+        else:
             self.caption = self.map_label()
-            self.cloud.update_tag()
-            self.object.update_tag()
-            return
-        colors, keep = self.colors(frame, ids)
-        ids, colors = ids[keep], colors[keep]
-        count = int(ids.size)
-        self.cloud.resize(count)
-        if not count:
-            self.cloud.update_tag()
-            self.object.update_tag()
-            return
-        centres = np.ascontiguousarray(grid.centres(ids) * MM, np.float32)
-        existing = self.cloud.attributes.get("air_color")
-        if existing is not None and len(existing.data) != count:
-            self.cloud.attributes.remove(existing)
-            existing = None
-        if existing is None:
-            existing = self.cloud.attributes.new("air_color", "FLOAT_COLOR", "POINT")
-        self.cloud.attributes["position"].data.foreach_set("vector", centres.ravel())
-        existing.data.foreach_set("color", np.ascontiguousarray(colors, np.float32).ravel())
-        self.cloud.update_tag()
-        self.object.update_tag()
+        self.publish(grid, frame, density, temperature, color, flame, air)
 
     def colors(self, frame: Arrays, ids: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
         if self.mode == "temperature":
             values = frame["temperature"][ids] - K0
             fraction, low, high = self.stretch(values)
             self.caption = f"Temperature  {low:.1f} - {high:.1f} °C"
-            return with_alpha(sample_ramp(fraction, FIRE, False), cover(fraction)), fraction >= AIR_FRACTION_FLOOR
+            return sample_ramp(fraction, FIRE, False), np.ones(ids.shape, dtype=bool)
         if self.mode == "pressure":
             source = frame["pressure"] if "pressure" in frame else frame["rho"]
             fraction, low, high = self.stretch(np.asarray(source)[ids])
             self.caption = f"Pressure  {low:.4f} - {high:.4f}"
-            return with_alpha(sample_ramp(fraction, RAINBOW, True), cover(fraction)), fraction >= AIR_FRACTION_FLOOR
+            return sample_ramp(fraction, RAINBOW, True), fraction >= AIR_FRACTION_FLOOR
         if self.mode == "vapor":
             vapor = np.maximum(frame["gas"][ids, GAS_VAPOR], 0.)
             fraction, low, high = rising(vapor)
             self.caption = f"Vapor  {low * 1000:.1f} - {high * 1000:.1f} g/m³"
-            return with_alpha(sample_ramp(fraction, RAINBOW, True), cover(fraction)), fraction >= AIR_FRACTION_FLOOR
+            return sample_ramp(fraction, RAINBOW, True), fraction >= AIR_FRACTION_FLOOR
         if self.mode == "oxygen":
             used = np.maximum(frame["oxygen_used"][ids], 0.)
             fraction, low, high = rising(used)
             self.caption = f"Oxygen used  {low * 1000:.3f} - {high * 1000:.3f} g/m³"
-            return with_alpha(sample_ramp(fraction, RAINBOW, True), cover(fraction)), fraction >= AIR_FRACTION_FLOOR
+            return sample_ramp(fraction, RAINBOW, True), fraction >= AIR_FRACTION_FLOOR
         if self.mode == "heat":
             power = frame["power"][ids]
             fraction, low, high = rising(power)
             self.caption = f"Heat  {low:.3f} - {high:.3f} W/m³"
-            return with_alpha(sample_ramp(fraction, RAINBOW, True), cover(fraction)), fraction >= AIR_FRACTION_FLOOR
+            return sample_ramp(fraction, RAINBOW, True), fraction >= AIR_FRACTION_FLOOR
         if self.mode == "turbulence":
             gap = neighbor_gap(self.grid, frame["velocity"], frame["void"] > 0., ids)
             low, high = float(gap.min()), float(gap.max())
             fraction = np.clip(gap / max(high, 1e-6), 0., 1.).astype(np.float32)
             self.caption = f"Turbulence  {low:.2f} - {high:.2f} m/s"
-            return with_alpha(sample_ramp(fraction, RAINBOW, True), cover(fraction)), fraction >= AIR_FRACTION_FLOOR
-        velocity = frame["velocity"][ids]
-        speed, fraction = self.stream(velocity)
+            return sample_ramp(fraction, RAINBOW, True), fraction >= AIR_FRACTION_FLOOR
+        _velocity = frame["velocity"][ids]
+        speed, fraction = self.stream(_velocity)
         low, high = float(speed.min()), float(speed.max())
         self.caption = f"Speed  {low:.2f} - {high:.2f} m/s"
-        painted = with_alpha(sample_ramp(fraction, RAINBOW, True), capped(fraction))
-        return painted, (speed >= AIR_QUIET) & (fraction >= AIR_FRACTION_FLOOR)
+        return sample_ramp(fraction, RAINBOW, True), (speed >= AIR_QUIET) & (fraction >= AIR_FRACTION_FLOOR)
+
+    @staticmethod
+    def heat_fraction(frame: Arrays, ids: np.ndarray) -> np.ndarray:
+        flame = np.asarray(frame["flame"])[ids]
+        if float(np.max(flame)) > 1e-8:
+            fraction, _low, _high = rising(flame)
+            return fraction
+        fraction, _low, _high = rising(np.maximum(np.asarray(frame["power"])[ids], 0.))
+        return fraction
+
+    def publish(self, grid: Grid, frame: Arrays, density: np.ndarray, temperature: np.ndarray,
+                color: np.ndarray, flame: np.ndarray, air: np.ndarray):
+        # A new path each frame. Blender keeps the first file when the path does not change.
+        self.slot ^= 1
+        self.path = OUT / "display" / ("air-a.vdb" if self.slot else "air-b.vdb")
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        transform = vdb.createLinearTransform(self.lattice(grid))
+        fields = (
+            ("density", vdb.FloatGrid(), density),
+            ("temperature", vdb.FloatGrid(), temperature),
+            ("flame", vdb.FloatGrid(), flame),
+            ("color", vdb.Vec3SGrid(), color),
+            ("velocity", vdb.Vec3SGrid(), np.asarray(frame["velocity"], np.float32)),
+        )
+        written = []
+        for name, store, values in fields:
+            store.name = name
+            store.transform = transform
+            accessor = store.getAccessor()
+            if name in ("density", "flame", "color"):
+                ids = np.flatnonzero(density > 0.)
+            else:
+                ids = air
+            coords = self.coordinates(grid.shape, ids)
+            if name == "color":
+                for coord, value in zip(coords, values[ids]):
+                    accessor.setValueOn((int(coord[0]), int(coord[1]), int(coord[2])),
+                                        (float(value[0]), float(value[1]), float(value[2])))
+            elif name == "velocity":
+                for coord, value in zip(coords, values[ids]):
+                    accessor.setValueOn((int(coord[0]), int(coord[1]), int(coord[2])),
+                                        (float(value[0]), float(value[1]), float(value[2])))
+            else:
+                for coord, value in zip(coords, values[ids]):
+                    accessor.setValueOn((int(coord[0]), int(coord[1]), int(coord[2])), float(value))
+            written.append(store)
+        try:
+            written[0].gridClass = vdb.GridClass.FOG_VOLUME
+        except Exception:
+            pass
+        vdb.write(str(self.path), grids=written)
+        self.attach()
+
+    @staticmethod
+    def lattice(grid: Grid) -> list[list[float]]:
+        step = float(grid.step) * MM
+        origin = np.asarray(grid.low, np.float64) * MM
+        return [
+            [step, 0., 0., 0.],
+            [0., step, 0., 0.],
+            [0., 0., step, 0.],
+            [float(origin[0]), float(origin[1]), float(origin[2]), 1.],
+        ]
+
+    @staticmethod
+    def coordinates(shape: np.ndarray, ids: np.ndarray) -> np.ndarray:
+        if not len(ids):
+            return np.empty((0, 3), np.int32)
+        nx, ny, _nz = (int(v) for v in shape)
+        x = ids % nx
+        y = (ids // nx) % ny
+        z = ids // (nx * ny)
+        return np.column_stack((x, y, z))
+
+    def attach(self):
+        if self.object is None:
+            before = set(bpy.data.objects)
+            window = bpy.context.window_manager.windows[0]
+            area = next(item for item in window.screen.areas if item.type == "VIEW_3D")
+            region = next(item for item in area.regions if item.type == "WINDOW")
+            with bpy.context.temp_override(window=window, area=area, region=region):
+                bpy.ops.object.volume_import(filepath=str(self.path))
+            created = [obj for obj in bpy.data.objects if obj not in before and obj.type == "VOLUME"]
+            self.object = created[0]
+            self.object.name = "Air"
+            self.object.location = (0., 0., 0.)
+            self.object.rotation_euler = (0., 0., 0.)
+            self.object.scale = (1., 1., 1.)
+            data = self.object.data
+            data.materials.clear()
+            data.materials.append(self.material)
+            data.display.wireframe_type = "NONE"
+        else:
+            data = self.object.data
+            data.grids.unload()
+            data.filepath = str(self.path)
+        data = self.object.data
+        data.grids.load()
+        if not len(data.grids):
+            raise RuntimeError(data.grids.error_message or "Air volume did not load")
+        data.velocity_grid = "velocity"
+        data.velocity_unit = "SECOND"
+        data.velocity_scale = 1.
+        data.is_sequence = False
+        bpy.context.view_layer.update()
 
     @staticmethod
     def stream(velocity: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
@@ -2010,7 +1973,6 @@ class View:
                     ids[k] = samples[np.argmin(np.sum((centres - world[k]) ** 2, axis=1))]
             obj.data.attributes["kelvin"].data.foreach_set("value", data["surface"][ids])
             obj.data.update()
-        self.volume.update(data)
         if self.air is not None:
             self.air.update(grid, data)
         self.arrows.update(grid, data)
@@ -2263,12 +2225,12 @@ class Application:
                 self.solver.wall_end = time.perf_counter() + 1e9
             self.recording = Recording(self.spec, self.variant, self.config, self.grid, self.calm)
         if not self.spec.view:
-            if self.earth:
+            if self.earth or any(item.shape == Shape.MESH for item in self.items):
                 self.view.frame_subject(self.items)
             else:
                 self.view.frame_grid(self.grid, self.config)
-        self.view.volume = Volume(self.grid, self.config)
         self.view.air = Air(self.grid)
+        self.view.air.use(self.args.air_map)
         self.view.environment_heat = EnvironmentHeat(
             self.view.environment, self.grid, self.view.materials[self.spec.environment.material],
             self.config.ambient_c + K0)
@@ -2523,6 +2485,7 @@ def arguments() -> argparse.Namespace:
     parser.add_argument("--shot-at", nargs=2, action="append", default=[], metavar=("FRAME", "PATH"))
     parser.add_argument("--stop-at", type=int)
     parser.add_argument("--replay", type=Path)
+    parser.add_argument("--air-map", default="speed", choices=[name for name, _label in AIR_MAPS])
     parser.add_argument("--material", default="Concrete")
     parser.add_argument("--temperature", type=float, default=18.)
     args = parser.parse_args(sys.argv[sys.argv.index("--") + 1:])

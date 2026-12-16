@@ -2007,7 +2007,7 @@ class Application:
         self.view.ui.tag_redraw()
 
     def expired(self) -> bool:
-        if self.args.stop_at:
+        if self.args.stop_at or self.replay:
             return False
         return hasattr(self, "clock") and time.perf_counter() >= self.clock + self.config.run_seconds
 

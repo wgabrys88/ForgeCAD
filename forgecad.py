@@ -3,6 +3,8 @@
 import argparse
 import json
 import math
+import os
+import shutil
 import sys
 import time
 from dataclasses import asdict, dataclass
@@ -11,17 +13,62 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
 OUT = ROOT / "out"
-sys.path.insert(0, str(ROOT / ".warp"))
 
 import bmesh
 import bpy
 import gpu
 import numpy as np
-import warp as wp
 from gpu_extras.batch import batch_for_shader
-from mathutils import Matrix, Quaternion, Vector
+from mathutils import Euler, Matrix, Quaternion, Vector
+from mathutils.bvhtree import BVHTree
 
-wp.config.kernel_cache_dir = str(ROOT / ".warp-cache")
+NVIDIA = shutil.which("nvidia-smi") is not None
+if NVIDIA:
+    sys.path.insert(0, str(ROOT / ".warp"))
+    import warp as wp
+    wp.config.kernel_cache_dir = str(ROOT / ".warp-cache")
+else:
+    class _WarpConfig:
+        kernel_cache_dir = ""
+
+    class _WarpTypes:
+        @staticmethod
+        def vector(length, dtype):
+            return tuple
+
+    class _Warp:
+        config = _WarpConfig()
+        types = _WarpTypes
+        float32 = float
+        float64 = float
+        uint64 = int
+        vec2 = tuple
+        vec3 = tuple
+        vec3i = tuple
+        vec4 = tuple
+
+        def array(self, *args, **kwargs):
+            return None
+
+        def array2d(self, *args, **kwargs):
+            return None
+
+        @staticmethod
+        def struct(cls):
+            return cls
+
+        @staticmethod
+        def kernel(fn):
+            return fn
+
+        @staticmethod
+        def func(fn):
+            return fn
+
+        def __getattr__(self, name):
+            return self.array
+
+    wp = _Warp()
 
 type XYZ = tuple[float, float, float]
 type Rotation = tuple[float, float, float, float]
@@ -31,6 +78,88 @@ type Arrays = dict[str, np.ndarray]
 IDENTITY = (1., 0., 0., 0.)
 K0 = 273.15
 MM = 0.001
+WORKGROUP = 64
+SUBSTEPS_PER_BATCH = 24
+Q = 19
+FACE_LINKS = 6
+EDGE_LINKS = 12
+MAX_MATERIALS = 8
+TABLE_COUNT = 8192
+TABLE_TOP_C = 5000.
+SUBCELL = 3
+NEAR_FACTOR = 1.1
+SURFACE_FACTOR = 0.195
+SIGN_FACTOR = 2.
+LATTICE_REST = 1. / 3.
+LATTICE_FACE = 1. / 18.
+LATTICE_EDGE = 1. / 36.
+EQ_LINEAR = 3.
+EQ_QUADRATIC = 4.5
+EQ_SPEED = 1.5
+CS2 = 1. / 3.
+BOUNCE = 6.
+TAU_HALF = 0.5
+TAU_VISC = 3.
+SMAG = 25.455844
+ERGUN_VISC = 150.
+ERGUN_INERTIA = 1.75
+POROUS_SOLVE = 2.
+POSITIVITY = 0.999
+HALF = 0.5
+SHEAR_WEIGHT = 2.
+FOUR = 4.
+STEFAN = 5.6703744e-8
+VISC_REF = 1.716e-5
+VISC_T0 = 273.
+VISC_EXP = 1.5
+VISC_SUTHERLAND = 384.
+VISC_OFFSET = 111.
+NUSSELT_BASE = 2.
+NUSSELT_RE = 1.1
+NUSSELT_EXP = 0.6
+PR_EXP = 1. / 3.
+SPECIFIC_AREA = 6.
+SOLID_NAME = "Solid"
+SOLID_DENSITY = 1000.
+SOLID_CP = 900.
+SOLID_CONDUCTIVITY = 1.4
+SOLID_COLOR = (0.64, 0.60, 0.52)
+SOLID_ROUGHNESS = 0.48
+DEFAULT_SUN = (48., -32., 5.)
+FALL_HALF = 0.5
+SENSOR_HEIGHT_MM = 24.
+VIEW_MARGIN = 1.35
+VIEW_ELEVATION = 68.
+VIEW_AZIMUTH = 32.
+CLIP_START = 0.01
+CLIP_END = 1000.
+STATE_STRIDE = 16
+GEOM_STRIDE = 8
+GAS_STRIDE = 4
+VEL_STRIDE = 4
+WEIGHT_PACKS = (Q + 3) // 4
+DOMAIN_FLOATS = 13 * 4 + Q * 4 + WEIGHT_PACKS * 4 + MAX_MATERIALS * 8
+S_SOLID, S_FUEL, S_VAPOR, S_RADIATION = 0, 1, 2, 3
+S_GT, S_GK, S_GCP = 4, 5, 6
+S_ST, S_SK, S_SCP = 7, 8, 9
+S_POWER, S_EMISSION, S_BURNED = 10, 11, 12
+G_MATERIAL, G_POROSITY, G_WALL, G_JET = 0, 1, 2, 5
+
+
+def lattice_directions() -> tuple[tuple[int, int, int], ...]:
+    directions = [(0, 0, 0)]
+    for vector in ((1, 0, 0), (0, 1, 0), (0, 0, 1), (1, 1, 0), (1, -1, 0),
+                   (1, 0, 1), (1, 0, -1), (0, 1, 1), (0, 1, -1)):
+        directions.extend((vector, tuple(-component for component in vector)))
+    if len(directions) != Q:
+        raise RuntimeError(f"Lattice has {len(directions)} directions")
+    return tuple(directions)
+
+
+LATTICE_DIRECTIONS = lattice_directions()
+LATTICE_WEIGHTS = (LATTICE_REST, *([LATTICE_FACE] * FACE_LINKS), *([LATTICE_EDGE] * EDGE_LINKS))
+if len(LATTICE_WEIGHTS) != Q:
+    raise RuntimeError("Lattice weights do not match the directions")
 
 
 @dataclass(frozen=True, slots=True)
@@ -56,6 +185,7 @@ class Config:
     soot_oxidation: float = 6.
     smoke_extinction: float = 450.
     render_seconds: float = 1.5
+    run_seconds: float = 20.
     preview_samples: int = 64
     arrow_samples: int = 6000
     arrow_color: XYZ = (0.25, 0.85, 1.)
@@ -88,6 +218,7 @@ class Shape(StrEnum):
     BOX = auto()
     FRAGMENT = auto()
     CHANNEL = auto()
+    MESH = auto()
 
 
 @dataclass(frozen=True, slots=True)
@@ -134,6 +265,7 @@ class Item:
     fixed_to: str = ""
     path: tuple[XYZ, ...] = ()
     source: Source | None = None
+    file: str = ""
 
 
 @dataclass(frozen=True, slots=True)
@@ -157,6 +289,8 @@ class Scene:
 
     def select(self, name: str) -> Variant:
         if not name:
+            if not self.variants:
+                return Variant("", ())
             return self.variants[0]
         for variant in self.variants:
             if variant.name == name:
@@ -229,6 +363,17 @@ def outdoor() -> Scene:
 SCENES = {s.name: s for s in (outdoor(),)}
 
 
+def mesh_scene(path: Path, config: Config) -> Scene:
+    """One cold solid body from a project OBJ. No wind, combustion, or variant."""
+    relative = path.resolve().relative_to(ROOT).as_posix()
+    solid = Material(
+        SOLID_NAME, SOLID_DENSITY, ((config.ambient_c, SOLID_CP),),
+        ((config.ambient_c, SOLID_CONDUCTIVITY),), SOLID_COLOR, SOLID_ROUGHNESS)
+    body = Item(Path(relative).stem, SOLID_NAME, (0., 0., 0.), (0., 0., 0.), Shape.MESH,
+                initial_c=config.ambient_c, file=relative)
+    return Scene(path.stem, Environment("", SOLID_NAME), (solid,), (body,), (), (), (), (), DEFAULT_SUN)
+
+
 # Geometry and units
 def unit(vec: np.ndarray) -> np.ndarray:
     return vec / np.linalg.norm(vec)
@@ -242,7 +387,14 @@ def rest(item: Item) -> np.ndarray:
     return np.array((*item.position, *item.rotation), float)
 
 
-def bounds(item: Item, pose: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+def bounds(item: Item, pose: np.ndarray, local=None) -> tuple[np.ndarray, np.ndarray]:
+    if item.shape == Shape.MESH:
+        if local is None:
+            raise ValueError(f"Mesh bounds are unknown for {item.name}")
+        lo, hi = (np.asarray(local[0], float), np.asarray(local[1], float))
+        corners = np.array([[x, y, z] for x in (lo[0], hi[0]) for y in (lo[1], hi[1]) for z in (lo[2], hi[2])])
+        world = corners @ basis(pose).T + pose[:3]
+        return world.min(0), world.max(0)
     if item.shape == Shape.CHANNEL:
         points = np.array(item.path) @ basis(pose).T + pose[:3]
         pad = item.size[0] / math.sqrt(2.)
@@ -258,8 +410,9 @@ class Grid:
     step: float
 
     @classmethod
-    def around(cls, items: tuple[Item, ...], config: Config, calm: bool) -> Grid:
-        boxes = np.array([bounds(item, rest(item)) for item in items])
+    def around(cls, items: tuple[Item, ...], config: Config, calm: bool, local_bounds=()):
+        boxes = np.stack([bounds(item, rest(item), local_bounds[index] if index < len(local_bounds) else None)
+                          for index, item in enumerate(items)])
         x, y, z = config.calm_margin_mm if calm else config.margin_mm
         h = config.cell_mm
         lo = np.floor((boxes[:, 0].min(0) - (x, y, min(x, y))) / h)
@@ -696,8 +849,8 @@ class Tables:
         self.rows = (air, *materials)
         self.capacity = np.array([m.density * m.heating_value / config.heat_per_oxygen
                                   for m in self.rows])
-        count = 8192
-        t = np.linspace(config.ambient_c, 5000., count)
+        count = TABLE_COUNT
+        t = np.linspace(config.ambient_c, TABLE_TOP_C, count)
         kelvin = t + K0
         self.step = np.empty(len(self.rows))
         self.curves = np.empty((len(self.rows), count, 3), np.float32)
@@ -711,22 +864,74 @@ class Tables:
             self.step[i] = h[-1] / (count - 1)
             energy = np.arange(count) * self.step[i]
             self.curves[i] = np.column_stack([np.interp(energy, h, v) for v in (kelvin, k, cp)])
-        db = Substance()
-        db.table = wp.array(self.curves, dtype=wp.vec3)
-        db.interval = wp.array(self.step, dtype=float)
-        db.surface = wp.array([(m.emissivity, m.particle_mm * MM) for m in self.rows], dtype=wp.vec2)
-        db.chemistry = wp.array([(m.ignition_c + K0, 1. / (m.hot_c - m.ignition_c) if m.rate else 0.,
-                                  m.rate, m.volatile_share) for m in self.rows], dtype=wp.vec4)
-        db.soot = wp.array([m.soot_yield for m in self.rows], dtype=float)
-        self.device = db
+        self.device = None
+        if NVIDIA:
+            db = Substance()
+            db.table = wp.array(self.curves, dtype=wp.vec3)
+            db.interval = wp.array(self.step, dtype=float)
+            db.surface = wp.array([(m.emissivity, m.particle_mm * MM) for m in self.rows], dtype=wp.vec2)
+            db.chemistry = wp.array([(m.ignition_c + K0, 1. / (m.hot_c - m.ignition_c) if m.rate else 0.,
+                                      m.rate, m.volatile_share) for m in self.rows], dtype=wp.vec4)
+            db.soot = wp.array([m.soot_yield for m in self.rows], dtype=float)
+            self.device = db
 
     def enthalpy(self, m: int, celsius: float) -> float:
         curve = self.curves[m, :, 0]
         return self.step[m] * np.interp(celsius + K0, curve, np.arange(curve.size))
 
 
+def _nearest(bvh, point, reach):
+    return bvh.find_nearest((float(point[0]), float(point[1]), float(point[2])), float(reach))
+
+
+def _inside(hit, point) -> bool:
+    location, normal, _index, _distance = hit
+    if location is None:
+        return False
+    return float(np.dot(np.subtract(point, location), normal)) < 0.0
+
+
+def _ray_up(bvh, point, reach) -> bool:
+    cast = bvh.ray_cast((float(point[0]), float(point[1]), float(point[2])), (0., 0., 1.), float(reach))
+    return cast[0] is not None and float(cast[1][2]) > 0.0
+
+
+def cell_fraction(bvh, centre, offsets, step: float, far: float, terrain: bool, ray: float) -> float:
+    if _nearest(bvh, centre, NEAR_FACTOR * step)[0] is not None:
+        hits = 0
+        for offset in offsets:
+            point = centre + offset
+            if _nearest(bvh, point, SURFACE_FACTOR * step)[0] is not None:
+                hits += 1
+            elif terrain and _ray_up(bvh, point, ray):
+                hits += 1
+            elif not terrain and _inside(_nearest(bvh, point, SIGN_FACTOR * step), point):
+                hits += 1
+        return hits / float(SUBCELL ** 3)
+    if terrain:
+        return 1. if _ray_up(bvh, centre, ray) else 0.
+    return 1. if _inside(_nearest(bvh, centre, far), centre) else 0.
+
+
+def raster_bvh(grid: Grid, points: np.ndarray, triangles: np.ndarray, terrain: bool) -> np.ndarray:
+    polygons = [tuple(int(index) for index in tri) for tri in triangles]
+    bvh = BVHTree.FromPolygons(points.tolist(), polygons)
+    centres = grid.centres(np.arange(grid.count))
+    step = float(grid.step)
+    far = float(np.linalg.norm(grid.shape)) * step
+    ray = float(grid.shape[2]) * step
+    offsets = (np.indices((SUBCELL, SUBCELL, SUBCELL)).reshape(3, -1).T - 1.) * (step / SUBCELL)
+    solid = np.empty(grid.count, np.float32)
+    for index, centre in enumerate(centres):
+        solid[index] = cell_fraction(bvh, centre, offsets, step, far, terrain, ray)
+    return solid
+
+
 def sample_environment(grid: Grid, env: Environment, objects: list[bpy.types.Object],
                        tables: Tables) -> tuple[np.ndarray, np.ndarray]:
+    air = np.zeros(grid.count, np.int32), np.ones(grid.count, np.float32)
+    if not objects:
+        return air
     vertices, faces = [], []
     offset = 0
     for ob in objects:
@@ -744,15 +949,23 @@ def sample_environment(grid: Grid, env: Environment, objects: list[bpy.types.Obj
             faces.append(chunk[choose] + offset)
         vertices.append(world)
         offset += len(world)
-    fraction = wp.zeros(grid.count, dtype=float)
-    indices = np.concatenate(faces)
-    if indices.size:
-        used, flat = np.unique(indices.ravel(), return_inverse=True)
-        surface = wp.Mesh(points=wp.array(np.vstack(vertices)[used] * MM, dtype=wp.vec3),
+    chunks = [chunk for chunk in faces if len(chunk)]
+    if not chunks:
+        return air
+    indices = np.concatenate(chunks)
+    if not indices.size:
+        return air
+    used, flat = np.unique(indices.ravel(), return_inverse=True)
+    points = np.vstack(vertices)[used]
+    if NVIDIA:
+        fraction = wp.zeros(grid.count, dtype=float)
+        surface = wp.Mesh(points=wp.array(points * MM, dtype=wp.vec3),
                           indices=wp.array(flat.ravel(), dtype=int))
         wp.launch(sample_mesh, grid.count, [surface.id, wp.vec3(*(grid.low * MM)),
                   wp.vec3i(*grid.shape), grid.step * MM, int(env.terrain), fraction])
-    solid = fraction.numpy()
+        solid = fraction.numpy()
+    else:
+        solid = raster_bvh(grid, points, flat.reshape(-1, 3), env.terrain)
     mid = np.where(solid > 0, tables.ids[env.material], 0).astype(np.int32)
     for region in env.materials:
         ids = grid.cells(region.low, region.high)
@@ -768,21 +981,34 @@ class Occupancy:
     """Static cut cells and a sparse set of moving material samples."""
 
     def __init__(self, grid: Grid, items: tuple[Item, ...], tables: Tables,
-                 background: tuple[np.ndarray, np.ndarray], scale: float):
+                 background: tuple[np.ndarray, np.ndarray], scale: float, surfaces=(), local_bounds=()):
         self.grid, self.items, self.db = grid, items, tables
         self.background, self.scale = background, scale
+        self.local_bounds = local_bounds
         self.ports = [(item.source, next(i for i, target in enumerate(items)
                                        if target.name == item.source.outlet))
                       for item in items if item.source]
-        self.device = Geometry()
-        self.device.material = wp.empty(grid.count, dtype=int)
-        self.device.void = wp.empty(grid.count, dtype=float)
-        self.device.wall = wp.empty(grid.count, dtype=wp.vec3)
-        self.device.port = wp.empty(grid.count, dtype=wp.vec3)
-        self.poses = np.stack([rest(item) for item in items])
+        self.bvhs = []
+        for index, item in enumerate(items):
+            if item.shape != Shape.MESH:
+                self.bvhs.append(None)
+                continue
+            verts, polygons = surfaces[index]
+            self.bvhs.append(BVHTree.FromPolygons(np.asarray(verts).tolist(), polygons))
+        self.device = None
+        if NVIDIA:
+            self.device = Geometry()
+            self.device.material = wp.empty(grid.count, dtype=int)
+            self.device.void = wp.empty(grid.count, dtype=float)
+            self.device.wall = wp.empty(grid.count, dtype=wp.vec3)
+            self.device.port = wp.empty(grid.count, dtype=wp.vec3)
+        self.poses = np.stack([rest(item) for item in items]) if items else np.zeros((0, 7))
         self.update(self.poses, 1.)
 
-    def coverage(self, item: Item, pose: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    def coverage(self, item: Item, pose: np.ndarray, index: int = 0) -> tuple[np.ndarray, np.ndarray]:
+        local = self.local_bounds[index] if index < len(self.local_bounds) else None
+        if item.shape == Shape.MESH:
+            return self.mesh_coverage(index, pose, local)
         ids = self.grid.cells(*bounds(item, pose))
         centres = self.grid.centres(ids)
         rot = basis(pose)
@@ -807,6 +1033,22 @@ class Occupancy:
                 entry = np.all(np.abs(points) <= np.multiply(.5, item.size), axis=-1)
         share = entry.mean(1)
         return ids[share > 0], share[share > 0]
+
+    def mesh_coverage(self, index: int, pose: np.ndarray, local) -> tuple[np.ndarray, np.ndarray]:
+        item = self.items[index]
+        ids = self.grid.cells(*bounds(item, pose, local))
+        if not ids.size:
+            return ids, np.empty(0, np.float32)
+        centres = self.grid.centres(ids)
+        rot = basis(pose)
+        step = float(self.grid.step)
+        offsets = ((np.indices((SUBCELL, SUBCELL, SUBCELL)).reshape(3, -1).T - 1.) * (step / SUBCELL)) @ rot
+        local_centres = (centres - pose[:3]) @ rot
+        far = float(np.linalg.norm(self.grid.shape)) * step
+        share = np.array([cell_fraction(self.bvhs[index], centre, offsets, step, far, False, far)
+                          for centre in local_centres], np.float32)
+        keep = share > 0
+        return ids[keep], share[keep]
 
     def outlet(self, port: Source, pose: np.ndarray, jet: np.ndarray):
         # Integrate equal-area patches over the actual aperture, then project onto
@@ -842,7 +1084,7 @@ class Occupancy:
         jet = np.zeros_like(self.wall)
         self.cells = []
         for i, (item, old, pose) in enumerate(zip(self.items, self.poses, poses)):
-            ids, share = self.coverage(item, pose)
+            ids, share = self.coverage(item, pose, i)
             material = self.db.ids[item.material]
             # A contact cell belongs to the greater occupied fraction.
             keep = share >= 1. - self.p[ids]
@@ -858,27 +1100,31 @@ class Occupancy:
         self.poses = poses
         for port, index in self.ports:
             self.outlet(port, poses[index], jet)
-        self.device.material.assign(self.mid)
-        self.device.void.assign(self.p)
-        self.device.wall.assign(self.wall)
-        self.device.port.assign(jet)
+        self.jet = jet
+        if self.device is not None:
+            self.device.material.assign(self.mid)
+            self.device.void.assign(self.p)
+            self.device.wall.assign(self.wall)
+            self.device.port.assign(jet)
+
+
+def paces(config: Config, grid: Grid, keys: tuple[XYZ, ...], items: tuple[Item, ...]) -> tuple[float, float, int]:
+    dx = float(grid.step) * MM
+    speeds = [math.sqrt(2 * config.gravity * float(grid.shape[2]) * dx)]
+    speeds.extend(key[1] for key in keys)
+    speeds.extend(port_speed(item.source) for item in items if item.source)
+    steps = math.ceil(max(speeds) / (config.lattice_speed * dx * config.fps))
+    return dx, 1. / (config.fps * steps), steps
 
 
 def lattice(config: Config, grid: Grid, keys: tuple[XYZ, ...], items: tuple[Item, ...]) -> tuple[Domain, int]:
-    directions = [(0, 0, 0)]
-    for v in ((1, 0, 0), (0, 1, 0), (0, 0, 1), (1, 1, 0), (1, -1, 0),
-              (1, 0, 1), (1, 0, -1), (0, 1, 1), (0, 1, -1)):
-        directions.extend((v, tuple(-x for x in v)))
+    dx, dt, steps = paces(config, grid, keys, items)
     d = Domain()
-    d.directions = wp.array(directions, dtype=wp.vec3i)
-    d.weights = wp.array([1 / 3] + [1 / 18] * 6 + [1 / 36] * 12, dtype=float)
+    d.directions = wp.array(LATTICE_DIRECTIONS, dtype=wp.vec3i)
+    d.weights = wp.array(LATTICE_WEIGHTS, dtype=float)
     d.n = wp.vec3i(*grid.shape)
-    d.dx = grid.step * MM
-    speeds = [math.sqrt(2 * config.gravity * grid.shape[2] * d.dx)]
-    speeds.extend(key[1] for key in keys)
-    speeds.extend(port_speed(i.source) for i in items if i.source)
-    steps = math.ceil(max(speeds) / (config.lattice_speed * d.dx * config.fps))
-    d.dt = 1. / (config.fps * steps)
+    d.dx = dx
+    d.dt = dt
     d.gravity = config.gravity
     d.cs = config.smagorinsky
     d.air = wp.vec4(config.ambient_c + K0, config.air_density,
@@ -892,7 +1138,7 @@ def lattice(config: Config, grid: Grid, keys: tuple[XYZ, ...], items: tuple[Item
 
 class Solver:
     def __init__(self, scene: Scene, items: tuple[Item, ...], grid: Grid, config: Config,
-                 objects: list[bpy.types.Object], calm: bool):
+                 objects: list[bpy.types.Object], calm: bool, surfaces=(), local_bounds=()):
         wp.init()
         wp.set_device("cuda:0")
         self.grid, self.config = grid, config
@@ -901,7 +1147,7 @@ class Solver:
         self.scale = self.d.dx / self.d.dt
         self.tables = Tables(scene.materials, config)
         static = sample_environment(grid, scene.environment, objects, self.tables)
-        self.geo = Occupancy(grid, items, self.tables, static, self.scale)
+        self.geo = Occupancy(grid, items, self.tables, static, self.scale, surfaces, local_bounds)
         self.buried = np.zeros((grid.count, 2), np.float64)
         self.buried[:, 1] = self.tables.capacity[static[0]]
         self.done = wp.Event()
@@ -985,7 +1231,7 @@ class Solver:
     def batch(self, frame: int):
         # Bound the amount of work queued before returning control to Blender.
         n, g, db, s = self.grid.count, self.geo.device, self.tables.device, self.s
-        end = min(self.steps, self.substep + 24)
+        end = min(self.steps, self.substep + SUBSTEPS_PER_BATCH)
         wp.launch(radiate, n, [self.d, g, db, s])
         for k in range(self.substep, end):
             seconds = (frame - 2 + (k + .5) / self.steps) / self.config.fps
@@ -1007,6 +1253,747 @@ class Solver:
                     gas=s.gas.numpy(), temperature=s.gas_props.numpy()[:, 0], rho=s.density.numpy(),
                     surface=s.solid_props.numpy()[:, 0], flame=s.emission.numpy(),
                     power=s.power.numpy(), fuel=s.fuel.numpy(), oxygen_used=s.burned.numpy(),
+                    wind=wind_at(self.wind, (frame - 1) / self.config.fps))
+        if not all(np.isfinite(v).all() for v in data.values()):
+            raise FloatingPointError(f"Nonfinite physical state at frame {frame}")
+        if min(data["temperature"].min(), data["surface"].min()) <= 0.:
+            raise FloatingPointError(f"Invalid absolute temperature at frame {frame}")
+        if data["rho"].min() <= 0. or data["gas"][:, 1:].min() < -1.e-6:
+            raise FloatingPointError(f"Invalid density or concentration at frame {frame}")
+        return data
+
+
+# Vulkan field. The Warp kernels above stay for CUDA; this machine dispatches the same
+# mathematics as float32 storage buffers. Channel numbers are the Python constants.
+WIND_OFFSET = 48
+DOMAIN_GLSL = f"""
+struct Domain {{
+  ivec4 n;
+  vec4 air;
+  vec4 timing;
+  vec4 oxidation;
+  vec4 aerosol;
+  vec4 eq;
+  vec4 flow;
+  vec4 porous;
+  vec4 moment;
+  vec4 viscosity;
+  vec4 heat;
+  vec4 transfer;
+  vec4 wind;
+  ivec4 direction[{Q}];
+  vec4 weight[{WEIGHT_PACKS}];
+  vec4 surface[{MAX_MATERIALS}];
+  vec4 chemistry[{MAX_MATERIALS}];
+}};
+"""
+COMMON = (
+    f"const int STATE_STRIDE = {STATE_STRIDE};\n"
+    f"const int VEL_STRIDE = {VEL_STRIDE};\n"
+    f"const int GAS_STRIDE = {GAS_STRIDE};\n"
+    f"const int Q_COUNT = {Q};\n"
+    f"const int FACE_COUNT = {FACE_LINKS};\n"
+    f"const int WALL_STRIDE = 3;\n"
+    f"const int S_SOLID = {S_SOLID};\nconst int S_FUEL = {S_FUEL};\nconst int S_VAPOR = {S_VAPOR};\n"
+    f"const int S_RADIATION = {S_RADIATION};\nconst int S_GT = {S_GT};\nconst int S_GK = {S_GK};\n"
+    f"const int S_GCP = {S_GCP};\nconst int S_ST = {S_ST};\nconst int S_SK = {S_SK};\n"
+    f"const int S_SCP = {S_SCP};\nconst int S_POWER = {S_POWER};\nconst int S_EMISSION = {S_EMISSION};\n"
+    f"const int S_BURNED = {S_BURNED};\n"
+    + """
+int addr(ivec3 p) {
+  if (p.x < 0 || p.y < 0 || p.z < 0 || p.x >= domain.n.x || p.y >= domain.n.y || p.z >= domain.n.z)
+    return -1;
+  return p.x + domain.n.x * (p.y + domain.n.y * p.z);
+}
+
+ivec3 cell_of(int i) {
+  int nx = domain.n.x;
+  int nxy = nx * domain.n.y;
+  return ivec3(i % nx, (i / nx) % domain.n.y, i / nxy);
+}
+
+ivec3 dir_of(int q) {
+  return domain.direction[q].xyz;
+}
+
+float weight_of(int q) {
+  vec4 packed = domain.weight[q >> 2];
+  int lane = q & 3;
+  if (lane == 0) return packed.x;
+  if (lane == 1) return packed.y;
+  if (lane == 2) return packed.z;
+  return packed.w;
+}
+
+float equilibrium(vec3 e, vec3 u, float weight) {
+  float align = dot(e, u);
+  return weight * (1.0 + domain.eq.x * align + domain.eq.y * align * align - domain.eq.z * dot(u, u));
+}
+
+float viscosity_of(float t) {
+  return domain.viscosity.x * pow(t / domain.viscosity.y, domain.viscosity.z) * domain.viscosity.w
+      / (t + domain.heat.x) * t / (domain.air.x * domain.air.y);
+}
+
+float fourth(float t) {
+  return t * t * t * t;
+}
+
+float harmonic(float a, float b) {
+  return domain.moment.y * a * b / (a + b);
+}
+
+bool live(uint gid) {
+  return gid < uint(domain.n.w);
+}
+""")
+LOAD = {
+    "velocity": "vec3 vel3(int i) { return vec3(velocity[i * VEL_STRIDE], velocity[i * VEL_STRIDE + 1], velocity[i * VEL_STRIDE + 2]); }\n",
+    "prior": "vec3 prior3(int i) { return vec3(prior[i * VEL_STRIDE], prior[i * VEL_STRIDE + 1], prior[i * VEL_STRIDE + 2]); }\n",
+    "wall": "vec3 wall3(int i) { return vec3(wall[i * WALL_STRIDE], wall[i * WALL_STRIDE + 1], wall[i * WALL_STRIDE + 2]); }\n",
+    "jet": "vec3 jet3(int i) { return vec3(jet[i * WALL_STRIDE], jet[i * WALL_STRIDE + 1], jet[i * WALL_STRIDE + 2]); }\n",
+    "gas": "vec4 gas4(int i) { return vec4(gas[i * GAS_STRIDE], gas[i * GAS_STRIDE + 1], gas[i * GAS_STRIDE + 2], gas[i * GAS_STRIDE + 3]); }\n",
+}
+DEVOL = """
+float release_of(int j) {
+  if (porosity[j] != 0.0 || cell[j * STATE_STRIDE + S_FUEL] <= 0.0) return 0.0;
+  int m = int(material[j] + 0.5);
+  vec4 law = domain.chemistry[m];
+  float activation = clamp((cell[j * STATE_STRIDE + S_ST] - law.x) * law.y, 0.0, 1.0);
+  if (activation == 0.0) return 0.0;
+  float stock = cell[j * STATE_STRIDE + S_FUEL];
+  return min(stock / float(FACE_COUNT), domain.air.z * law.z * activation * domain.timing.y / float(FACE_COUNT));
+}
+"""
+
+
+class FieldBuffer:
+    def __init__(self, values: np.ndarray):
+        self.host = np.ascontiguousarray(values, np.float32).ravel()
+        self.gpu = gpu.types.GPUStorageBuf(self.block())
+
+    def block(self):
+        return gpu.types.Buffer("FLOAT", (self.host.size,), self.host)
+
+    def upload(self, values: np.ndarray):
+        flat = np.ascontiguousarray(values, np.float32).ravel()
+        if flat.shape != self.host.shape:
+            raise ValueError(f"Field length {flat.size} does not match {self.host.size}")
+        self.host[:] = flat
+        self.gpu.update(self.block())
+
+    def download(self) -> np.ndarray:
+        raw = memoryview(self.gpu.read()).tobytes()
+        if len(raw) != self.host.nbytes:
+            raise RuntimeError(f"Readback is {len(raw)} bytes, expected {self.host.nbytes}")
+        return np.frombuffer(raw, np.float32).copy()
+
+
+class Uniform:
+    def __init__(self, values: np.ndarray):
+        self.host = np.ascontiguousarray(values, np.float32).ravel()
+        self.gpu = gpu.types.GPUUniformBuf(self.block())
+
+    def block(self):
+        return gpu.types.Buffer("FLOAT", (self.host.size,), self.host)
+
+    def upload(self):
+        self.gpu.update(self.block())
+
+
+class Program:
+    def __init__(self, source: str, names: tuple[str, ...]):
+        info = gpu.types.GPUShaderCreateInfo()
+        info.typedef_source(DOMAIN_GLSL)
+        info.uniform_buf(0, "Domain", "domain")
+        for slot, name in enumerate(names, start=1):
+            info.storage_buf(slot, "float", f"{name}[]", qualifiers={"READ", "WRITE"})
+        info.local_group_size(WORKGROUP, 1, 1)
+        loads = "".join(LOAD[name] for name in names if name in LOAD)
+        info.compute_source(COMMON + loads + source)
+        self.shader = gpu.shader.create_from_info(info)
+        self.names = names
+
+    def dispatch(self, threads: int, uniform: Uniform, bound: dict[str, FieldBuffer]):
+        if threads <= 0:
+            return
+        self.shader.bind()
+        self.shader.uniform_block("domain", uniform.gpu)
+        for name in self.names:
+            self.shader.storage_block(name, bound[name].gpu)
+        gpu.compute.dispatch(self.shader, (threads + WORKGROUP - 1) // WORKGROUP, 1, 1)
+
+
+class FieldLibrary:
+    def __init__(self):
+        self.initialize = Program("""
+void main() {
+  uint gid = gl_GlobalInvocationID.x;
+  if (!live(gid)) return;
+  int i = int(gid);
+  vec3 v = domain.wind.xyz * porosity[i];
+  velocity[i * VEL_STRIDE] = v.x;
+  velocity[i * VEL_STRIDE + 1] = v.y;
+  velocity[i * VEL_STRIDE + 2] = v.z;
+  for (int q = 0; q < Q_COUNT; q++)
+    population[q * domain.n.w + i] = equilibrium(vec3(dir_of(q)), v, weight_of(q));
+}
+""", ("porosity", "velocity", "population"))
+        self.expose = Program("""
+void main() {
+  uint gid = gl_GlobalInvocationID.x;
+  if (gid >= uint(domain.wind.w)) return;
+  int i = int(freed[gid] + 0.5);
+  vec3 v = wall3(i);
+  velocity[i * VEL_STRIDE] = v.x;
+  velocity[i * VEL_STRIDE + 1] = v.y;
+  velocity[i * VEL_STRIDE + 2] = v.z;
+  for (int q = 0; q < Q_COUNT; q++)
+    population[q * domain.n.w + i] = equilibrium(vec3(dir_of(q)), v, weight_of(q));
+}
+""", ("wall", "velocity", "population", "freed"))
+        self.flow = Program("""
+void main() {
+  uint gid = gl_GlobalInvocationID.x;
+  if (!live(gid)) return;
+  int i = int(gid);
+  int count = domain.n.w;
+  float p = porosity[i];
+  if (p == 0.0) {
+    vec3 v = wall3(i);
+    velocity[i * VEL_STRIDE] = v.x;
+    velocity[i * VEL_STRIDE + 1] = v.y;
+    velocity[i * VEL_STRIDE + 2] = v.z;
+    return;
+  }
+  ivec3 pos = cell_of(i);
+  float rho = 0.0;
+  vec3 momentum = vec3(0.0);
+  vec3 normal = vec3(0.0);
+  vec3 shear = vec3(0.0);
+  for (int q = 0; q < Q_COUNT; q++) {
+    ivec3 direction = dir_of(q);
+    vec3 e = vec3(direction);
+    float w = weight_of(q);
+    ivec3 src = pos - direction;
+    int j = addr(src);
+    float val = 0.0;
+    if (j < 0) {
+      vec3 wind = domain.wind.xyz;
+      bool incoming = (src.x < 0 && wind.x > 0.0) || (src.x >= domain.n.x && wind.x < 0.0)
+                   || (src.y < 0 && wind.y > 0.0) || (src.y >= domain.n.y && wind.y < 0.0)
+                   || (src.z < 0 && wind.z > 0.0) || (src.z >= domain.n.z && wind.z < 0.0);
+      vec3 boundary = incoming ? wind : prior3(i);
+      val = equilibrium(e, boundary, w);
+    } else if (porosity[j] == 0.0) {
+      int reverse = q + 2 * (q % 2) - 1;
+      val = max(0.0, population[reverse * count + i] + domain.flow.x * w * dot(e, wall3(j)));
+    } else {
+      val = population[q * count + j];
+    }
+    rho += val;
+    momentum += val * e;
+    normal += val * e * e;
+    shear += val * vec3(e.x * e.y, e.x * e.z, e.y * e.z);
+  }
+  vec3 u = momentum / rho;
+  normal -= rho * (u * u + vec3(domain.eq.w));
+  shear -= rho * vec3(u.x * u.y, u.x * u.z, u.y * u.z);
+  float stress = sqrt(dot(normal, normal) + domain.moment.y * dot(shear, shear));
+  float t = cell[i * STATE_STRIDE + S_GT];
+  float nu = viscosity_of(t);
+  float dx = domain.timing.x;
+  float dt = domain.timing.y;
+  float tau = domain.flow.y + domain.flow.z * nu * dt / (dx * dx);
+  float cs = domain.timing.w;
+  tau = domain.flow.y * (tau + sqrt(tau * tau + domain.flow.w * cs * cs * stress / rho));
+  vec3 force = vec3(0.0, 0.0, domain.timing.z * dt * dt / dx * (1.0 - domain.air.x / t));
+  vec3 target = u + force;
+  if (p < 1.0) {
+    int m = int(material[i] + 0.5);
+    float scale = domain.surface[m].y;
+    if (scale == 0.0) scale = dx;
+    float ratio = (1.0 - p) / scale;
+    float pore = p * p * p;
+    float a = 1.0 + domain.porous.x * nu * dt * ratio * ratio / pore;
+    float b = domain.porous.y * dx * ratio / pore;
+    vec3 wallv = wall3(i);
+    vec3 rel = target - wallv;
+    target = wallv + domain.porous.z * rel / (a + sqrt(a * a + domain.moment.z * b * length(rel)));
+  }
+  float relaxation = 1.0 - 1.0 / tau;
+  vec3 port = jet3(i);
+  if (dot(port, port) > 0.0) {
+    target = port;
+    rho = 1.0;
+    relaxation = 0.0;
+  }
+  velocity[i * VEL_STRIDE] = target.x;
+  velocity[i * VEL_STRIDE + 1] = target.y;
+  velocity[i * VEL_STRIDE + 2] = target.z;
+  velocity[i * VEL_STRIDE + 3] = rho;
+  float factor = 1.0;
+  float delta[Q_COUNT];
+  for (int q = 0; q < Q_COUNT; q++) {
+    vec3 e = vec3(dir_of(q));
+    vec3 diag = e * e - vec3(domain.eq.w);
+    vec3 off = vec3(e.x * e.y, e.x * e.z, e.y * e.z);
+    float dq = domain.eq.y * weight_of(q) * relaxation * (dot(diag, normal) + domain.moment.y * dot(off, shear));
+    delta[q] = dq;
+    if (dq < 0.0)
+      factor = min(factor, -domain.porous.w * rho * equilibrium(e, target, weight_of(q)) / dq);
+  }
+  for (int q = 0; q < Q_COUNT; q++)
+    streamed[q * count + i] = rho * equilibrium(vec3(dir_of(q)), target, weight_of(q)) + factor * delta[q];
+}
+""", ("porosity", "material", "wall", "jet", "velocity", "prior", "cell", "population", "streamed"))
+        self.vapor = Program(DEVOL + """
+void main() {
+  uint gid = gl_GlobalInvocationID.x;
+  if (!live(gid)) return;
+  int i = int(gid);
+  if (porosity[i] <= 0.0) return;
+  ivec3 pos = cell_of(i);
+  float added = 0.0;
+  for (int q = 1; q <= FACE_COUNT; q++) {
+    int j = addr(pos + dir_of(q));
+    if (j >= 0) added += release_of(j);
+  }
+  cell[i * STATE_STRIDE + S_VAPOR] += added;
+}
+""", ("porosity", "material", "cell"))
+        self.fuel = Program(DEVOL + """
+void main() {
+  uint gid = gl_GlobalInvocationID.x;
+  if (!live(gid)) return;
+  int i = int(gid);
+  float amount = release_of(i);
+  if (amount == 0.0) return;
+  ivec3 pos = cell_of(i);
+  int exposed = 0;
+  for (int q = 1; q <= FACE_COUNT; q++) {
+    int j = addr(pos + dir_of(q));
+    if (j >= 0 && porosity[j] > 0.0) exposed++;
+  }
+  cell[i * STATE_STRIDE + S_FUEL] -= amount * float(exposed);
+}
+""", ("porosity", "material", "cell"))
+        self.exchange = Program("""
+void main() {
+  uint gid = gl_GlobalInvocationID.x;
+  if (!live(gid)) return;
+  int i = int(gid);
+  float p = porosity[i];
+  ivec3 pos = cell_of(i);
+  vec4 g = gas4(i);
+  vec3 fluid = vec3(cell[i * STATE_STRIDE + S_GT], cell[i * STATE_STRIDE + S_GK], cell[i * STATE_STRIDE + S_GCP]);
+  vec3 body = vec3(cell[i * STATE_STRIDE + S_ST], cell[i * STATE_STRIDE + S_SK], cell[i * STATE_STRIDE + S_SCP]);
+  int m = int(material[i] + 0.5);
+  vec4 ambient = vec4(0.0, domain.air.z, 0.0, 0.0);
+  float diff = domain.timing.y / (domain.timing.x * domain.timing.x);
+  float gas_heat = 0.0;
+  float solid_heat = cell[i * STATE_STRIDE + S_RADIATION] * domain.timing.y;
+  vec4 incoming = vec4(0.0);
+  float inflow = 0.0;
+  vec3 self_v = vel3(i);
+  for (int q = 1; q <= FACE_COUNT; q++) {
+    ivec3 axis = dir_of(q);
+    int j = addr(pos + axis);
+    if (j < 0) {
+      float face = max(0.0, -dot(vec3(axis), self_v));
+      incoming += face * ambient;
+      inflow += face;
+    } else {
+      float r = porosity[j];
+      if (p < 1.0 && r < 1.0) {
+        vec3 neighbour = vec3(cell[j * STATE_STRIDE + S_ST], cell[j * STATE_STRIDE + S_SK], cell[j * STATE_STRIDE + S_SCP]);
+        solid_heat += diff * (1.0 - max(p, r)) * harmonic(neighbour.y, body.y) * (neighbour.x - body.x);
+      }
+      if (p > 0.0 && r > 0.0) {
+        vec3 neighbour = vec3(cell[j * STATE_STRIDE + S_GT], cell[j * STATE_STRIDE + S_GK], cell[j * STATE_STRIDE + S_GCP]);
+        float overlap = min(p, r);
+        gas_heat += overlap * diff * harmonic(neighbour.y, fluid.y) * (neighbour.x - fluid.x);
+        float face = -domain.moment.x * dot(vec3(axis), self_v + vel3(j));
+        float coeff = overlap / p * (max(face, 0.0) + domain.air.w * diff);
+        incoming += coeff * gas4(j);
+        inflow += coeff;
+      }
+      if (p > r) {
+        vec3 neighbour = vec3(cell[j * STATE_STRIDE + S_ST], cell[j * STATE_STRIDE + S_SK], cell[j * STATE_STRIDE + S_SCP]);
+        gas_heat += (p - r) * diff * harmonic(fluid.y, neighbour.y) * (neighbour.x - fluid.x);
+      } else if (r > p) {
+        vec3 neighbour = vec3(cell[j * STATE_STRIDE + S_GT], cell[j * STATE_STRIDE + S_GK], cell[j * STATE_STRIDE + S_GCP]);
+        solid_heat += (r - p) * diff * harmonic(body.y, neighbour.y) * (neighbour.x - body.x);
+      }
+    }
+  }
+  if (p > 0.0) {
+    g = (g + incoming) / (1.0 + inflow);
+    g.x += gas_heat / p;
+    g.z += cell[i * STATE_STRIDE + S_VAPOR] / p;
+    cell[i * STATE_STRIDE + S_VAPOR] = 0.0;
+    if (p < 1.0) {
+      float diameter = domain.surface[m].y;
+      if (diameter == 0.0) diameter = domain.timing.x;
+      float nu = viscosity_of(fluid.x);
+      float re = length(self_v - wall3(i)) * domain.timing.x * diameter / (domain.timing.y * nu);
+      float pr = nu * fluid.z / fluid.y;
+      float film = (domain.heat.y + domain.heat.z * pow(re, domain.heat.w) * pow(pr, domain.transfer.x))
+                 * fluid.y / diameter;
+      float coupling = domain.transfer.y * (1.0 - p) * film * domain.timing.y / diameter;
+      float inverse = 1.0 / (p * fluid.z) + 1.0 / ((1.0 - p) * body.z);
+      float moved = coupling * (body.x - fluid.x) / (1.0 + coupling * inverse);
+      g.x += moved / p;
+      solid_heat -= moved;
+    }
+    vec4 law = domain.chemistry[m];
+    float released = 0.0;
+    if (cell[i * STATE_STRIDE + S_FUEL] > 0.0 && p < 1.0) {
+      float heated = clamp((body.x - law.x) * law.y, 0.0, 1.0);
+      float react = g.y * (1.0 - exp(-law.z * heated * domain.timing.y));
+      float consumed = min(react, cell[i * STATE_STRIDE + S_FUEL] * (1.0 - p) / p);
+      cell[i * STATE_STRIDE + S_FUEL] -= consumed * p / (1.0 - p);
+      released = consumed * (1.0 - law.w);
+      g.y -= released;
+      g.z += consumed * law.w;
+      g.w += consumed * domain.surface[m].z;
+      solid_heat += released * p * domain.oxidation.w;
+    }
+    float activation = clamp((fluid.x - domain.oxidation.x) * domain.oxidation.y, 0.0, 1.0);
+    float flame = min(g.y, g.z) * (1.0 - exp(-domain.oxidation.z * activation * domain.timing.y));
+    g.y -= flame;
+    g.z -= flame;
+    g.x += flame * domain.oxidation.w;
+    g.w = (g.w + domain.aerosol.x * flame) * exp(-activation * g.y * domain.aerosol.y * domain.timing.y);
+    if (dot(jet3(i), jet3(i)) > 0.0) g = ambient;
+    float produced = (flame + released) * p;
+    cell[i * STATE_STRIDE + S_BURNED] += produced;
+    cell[i * STATE_STRIDE + S_POWER] = produced * domain.oxidation.w / domain.timing.y;
+    cell[i * STATE_STRIDE + S_EMISSION] = flame * p * domain.oxidation.w / domain.timing.y;
+  } else {
+    g = ambient;
+    cell[i * STATE_STRIDE + S_POWER] = 0.0;
+    cell[i * STATE_STRIDE + S_EMISSION] = 0.0;
+  }
+  if (p < 1.0)
+    cell[i * STATE_STRIDE + S_SOLID] += solid_heat / (1.0 - p);
+  updated[i * GAS_STRIDE] = g.x;
+  updated[i * GAS_STRIDE + 1] = g.y;
+  updated[i * GAS_STRIDE + 2] = g.z;
+  updated[i * GAS_STRIDE + 3] = g.w;
+}
+""", ("porosity", "material", "wall", "jet", "velocity", "gas", "updated", "cell"))
+        self.radiate = Program("""
+void main() {
+  uint gid = gl_GlobalInvocationID.x;
+  if (!live(gid)) return;
+  int i = int(gid);
+  float p = porosity[i];
+  if (p == 1.0) return;
+  ivec3 x = cell_of(i);
+  int m = int(material[i] + 0.5);
+  float e = domain.surface[m].x;
+  float local = fourth(cell[i * STATE_STRIDE + S_ST]);
+  float flux = 0.0;
+  for (int q = 1; q <= FACE_COUNT; q++) {
+    ivec3 ray = dir_of(q);
+    ivec3 cursor = x + ray;
+    int j = addr(cursor);
+    if (j < 0 || porosity[j] == 1.0) {
+      while (j >= 0) {
+        if (porosity[j] < 1.0) break;
+        cursor += ray;
+        j = addr(cursor);
+      }
+      float remote = fourth(domain.air.x);
+      float eff = e * (1.0 - p);
+      if (j >= 0) {
+        float other = domain.surface[int(material[j] + 0.5)].x;
+        eff = (1.0 - max(p, porosity[j])) / (1.0 / e + 1.0 / other - 1.0);
+        remote = fourth(cell[j * STATE_STRIDE + S_ST]);
+      }
+      flux += eff * (remote - local);
+    }
+  }
+  cell[i * STATE_STRIDE + S_RADIATION] = domain.moment.w * flux / domain.timing.x;
+}
+""", ("porosity", "material", "cell"))
+        self.temperatures = Program("""
+vec3 properties(int m, float enthalpy) {
+  float x = enthalpy / domain.surface[m].w;
+  int k = clamp(int(x), 0, int(domain.transfer.w));
+  float blend = x - float(k);
+  int base = (m * int(domain.transfer.z) + k) * 3;
+  return mix(vec3(curves[base], curves[base + 1], curves[base + 2]),
+             vec3(curves[base + 3], curves[base + 4], curves[base + 5]), blend);
+}
+
+void main() {
+  uint gid = gl_GlobalInvocationID.x;
+  if (!live(gid)) return;
+  int i = int(gid);
+  vec3 gas_row = properties(0, gas[i * GAS_STRIDE]);
+  vec3 solid_row = properties(int(material[i] + 0.5), cell[i * STATE_STRIDE + S_SOLID]);
+  cell[i * STATE_STRIDE + S_GT] = gas_row.x;
+  cell[i * STATE_STRIDE + S_GK] = gas_row.y;
+  cell[i * STATE_STRIDE + S_GCP] = gas_row.z;
+  cell[i * STATE_STRIDE + S_ST] = solid_row.x;
+  cell[i * STATE_STRIDE + S_SK] = solid_row.y;
+  cell[i * STATE_STRIDE + S_SCP] = solid_row.z;
+}
+""", ("material", "gas", "cell", "curves"))
+        self.proof = Program("""
+void main() {
+  proof[0] = float(domain.n.x);
+  proof[1] = domain.air.x;
+  proof[2] = domain.timing.x;
+  proof[3] = domain.timing.z;
+  proof[4] = float(domain.direction[1].x);
+  proof[5] = float(domain.direction[2].x);
+  proof[6] = domain.weight[0].x;
+  proof[7] = domain.surface[0].x;
+}
+""", ("proof",))
+        print("Field shaders ready", flush=True)
+
+
+class Ready:
+    is_complete = True
+
+
+class VulkanSolver:
+    """Float32 lattice on Blender gpu.compute. The Warp kernels remain the CUDA path."""
+
+    def __init__(self, scene: Scene, items: tuple[Item, ...], grid: Grid, config: Config,
+                 objects: list[bpy.types.Object], calm: bool, shaders: FieldLibrary,
+                 surfaces=(), local_bounds=()):
+        self.grid, self.config, self.shaders = grid, config, shaders
+        self.wind = () if calm else scene.wind
+        self.dx, self.dt, self.steps = paces(config, grid, self.wind, items)
+        self.scale = self.dx / self.dt
+        self.tables = Tables(scene.materials, config)
+        static = sample_environment(grid, scene.environment, objects, self.tables)
+        self.geo = Occupancy(grid, items, self.tables, static, self.scale, surfaces, local_bounds)
+        self.buried = np.zeros((grid.count, 2), np.float64)
+        self.buried[:, 1] = self.tables.capacity[static[0]]
+        self.done = Ready()
+        self.wall_end = None
+        self.substep = 0
+        count = grid.count
+        cell = np.zeros((count, STATE_STRIDE), np.float32)
+        cell[:, S_FUEL] = self.tables.capacity[self.geo.mid]
+        gas = np.zeros((count, GAS_STRIDE), np.float32)
+        gas[:, 1] = config.air_density * config.oxygen
+        for item, ids in zip(items, self.geo.cells):
+            cell[ids, S_SOLID] = self.tables.enthalpy(self.tables.ids[item.material], item.initial_c)
+            gas[ids, 0] = self.tables.enthalpy(0, item.initial_c)
+        velocity = np.zeros((count, VEL_STRIDE), np.float32)
+        velocity[:, 3] = 1.
+        self.host_cell = cell
+        self.solid = cell[:, S_SOLID].astype(np.float64)
+        self.fuel = cell[:, S_FUEL].astype(np.float64)
+        self.cell = FieldBuffer(cell)
+        self.gas = FieldBuffer(gas)
+        self.updated = FieldBuffer(np.zeros_like(gas))
+        self.velocity = FieldBuffer(velocity)
+        self.prior = FieldBuffer(velocity.copy())
+        self.population = FieldBuffer(np.zeros(count * Q, np.float32))
+        self.streamed = FieldBuffer(np.zeros(count * Q, np.float32))
+        self.porosity = FieldBuffer(self.geo.p)
+        self.material = FieldBuffer(self.geo.mid.astype(np.float32))
+        self.wall = FieldBuffer(self.geo.wall)
+        self.jet = FieldBuffer(self.geo.jet)
+        self.curves = FieldBuffer(self.tables.curves.reshape(-1))
+        self.freed = FieldBuffer(np.zeros(count, np.float32))
+        self.proof = FieldBuffer(np.zeros(8, np.float32))
+        self.domain_values = self.pack_domain(wind_at(self.wind, 0.) / self.scale)
+        self.uniform = Uniform(self.domain_values)
+        self.check_domain()
+        bound = self.bindings()
+        self.shaders.initialize.dispatch(count, self.uniform, bound)
+        prior = dict(bound)
+        prior["velocity"] = self.prior
+        self.shaders.initialize.dispatch(count, self.uniform, prior)
+        self.shaders.temperatures.dispatch(count, self.uniform, bound)
+
+    def pack_domain(self, wind: np.ndarray) -> np.ndarray:
+        values = np.zeros(DOMAIN_FLOATS, np.float32)
+        ints = values.view(np.int32)
+        cursor = 0
+
+        def ivec(row):
+            nonlocal cursor
+            ints[cursor:cursor + 4] = row
+            cursor += 4
+
+        def vec(row):
+            nonlocal cursor
+            values[cursor:cursor + 4] = row
+            cursor += 4
+
+        shape = self.grid.shape.astype(int)
+        ivec((int(shape[0]), int(shape[1]), int(shape[2]), int(self.grid.count)))
+        vec((self.config.ambient_c + K0, self.config.air_density,
+             self.config.air_density * self.config.oxygen, self.config.diffusivity))
+        vec((self.dx, self.dt, self.config.gravity, self.config.smagorinsky))
+        vec((self.config.gas_ignition_c + K0, 1. / (self.config.gas_hot_c - self.config.gas_ignition_c),
+             self.config.oxidation_rate, self.config.heat_per_oxygen))
+        vec((self.config.gas_soot_yield, self.config.soot_oxidation, float(Q), float(FACE_LINKS)))
+        vec((EQ_LINEAR, EQ_QUADRATIC, EQ_SPEED, CS2))
+        vec((BOUNCE, TAU_HALF, TAU_VISC, SMAG))
+        vec((ERGUN_VISC, ERGUN_INERTIA, POROUS_SOLVE, POSITIVITY))
+        vec((HALF, SHEAR_WEIGHT, FOUR, STEFAN))
+        vec((VISC_REF, VISC_T0, VISC_EXP, VISC_SUTHERLAND))
+        vec((VISC_OFFSET, NUSSELT_BASE, NUSSELT_RE, NUSSELT_EXP))
+        vec((PR_EXP, SPECIFIC_AREA, float(TABLE_COUNT), float(TABLE_COUNT - 2)))
+        if cursor != WIND_OFFSET:
+            raise RuntimeError(f"Wind uniform starts at {cursor}, expected {WIND_OFFSET}")
+        vec((float(wind[0]), float(wind[1]), float(wind[2]), float(self.grid.count)))
+        for direction in LATTICE_DIRECTIONS:
+            ivec((int(direction[0]), int(direction[1]), int(direction[2]), 0))
+        packed = np.zeros(WEIGHT_PACKS * 4, np.float32)
+        packed[:Q] = LATTICE_WEIGHTS
+        for row in packed.reshape(WEIGHT_PACKS, 4):
+            vec(row)
+        if len(self.tables.rows) > MAX_MATERIALS:
+            raise ValueError(f"Material table holds {MAX_MATERIALS} rows")
+        surface = np.zeros((MAX_MATERIALS, 4), np.float32)
+        chemistry = np.zeros((MAX_MATERIALS, 4), np.float32)
+        for index, material in enumerate(self.tables.rows):
+            inverse = 1. / (material.hot_c - material.ignition_c) if material.rate else 0.
+            surface[index] = (material.emissivity, material.particle_mm * MM,
+                              material.soot_yield, float(self.tables.step[index]))
+            chemistry[index] = (material.ignition_c + K0, inverse, material.rate, material.volatile_share)
+        for row in surface:
+            vec(row)
+        for row in chemistry:
+            vec(row)
+        if cursor != DOMAIN_FLOATS:
+            raise RuntimeError(f"Domain uniform is {cursor} floats, expected {DOMAIN_FLOATS}")
+        self.surface0 = float(surface[0, 0])
+        return values
+
+    def check_domain(self):
+        self.shaders.proof.dispatch(1, self.uniform, self.bindings())
+        got = self.proof.download()
+        expected = np.array((self.grid.shape[0], self.config.ambient_c + K0, self.dx, self.config.gravity,
+                             LATTICE_DIRECTIONS[1][0], LATTICE_DIRECTIONS[2][0], LATTICE_REST, self.surface0),
+                            np.float32)
+        if not np.array_equal(got, expected):
+            raise RuntimeError(f"Domain uniform layout {got.tolist()} != {expected.tolist()}")
+
+    def bindings(self) -> dict[str, FieldBuffer]:
+        return {"porosity": self.porosity, "material": self.material, "wall": self.wall, "jet": self.jet,
+                "velocity": self.velocity, "prior": self.prior, "gas": self.gas, "updated": self.updated,
+                "cell": self.cell, "population": self.population, "streamed": self.streamed,
+                "curves": self.curves, "freed": self.freed, "proof": self.proof}
+
+    def set_wind(self, wind: np.ndarray, launch: float | None = None):
+        self.domain_values[WIND_OFFSET:WIND_OFFSET + 3] = np.array(wind, np.float32)
+        self.domain_values[WIND_OFFSET + 3] = float(self.grid.count if launch is None else launch)
+        self.uniform.host[:] = self.domain_values
+        self.uniform.upload()
+
+    def upload_geom(self):
+        geo = self.geo
+        self.porosity.upload(geo.p)
+        self.material.upload(geo.mid.astype(np.float32))
+        self.wall.upload(geo.wall)
+        self.jet.upload(geo.jet)
+
+    def expose(self, freed: np.ndarray):
+        slots = np.zeros(self.grid.count, np.float32)
+        slots[:freed.size] = freed
+        self.freed.upload(slots)
+        wind = self.domain_values[WIND_OFFSET:WIND_OFFSET + 3].copy()
+        self.set_wind(wind, float(freed.size))
+        self.shaders.expose.dispatch(int(freed.size), self.uniform, self.bindings())
+        self.set_wind(wind)
+
+    def move(self, poses: np.ndarray):
+        geo = self.geo
+        old_cells, old_p, old_poses, old_owner = geo.cells, geo.p, geo.poses, geo.owner
+        geo.update(poses, 1. / self.config.fps)
+        self.upload_geom()
+        freed = np.flatnonzero((old_p == 0) & (geo.p > 0))
+        if freed.size:
+            self.expose(freed)
+        energy, fuel = self.solid.copy(), self.fuel.copy()
+        previous = np.column_stack((energy, fuel))
+        covered = (old_owner < 0) & (geo.owner >= 0)
+        self.buried[covered] = previous[covered]
+        uncovered = (old_owner >= 0) & (geo.owner < 0)
+        energy[uncovered], fuel[uncovered] = self.buried[uncovered].T
+        for old, new, before, now in zip(old_cells, geo.cells, old_poses, poses):
+            if not len(new):
+                continue
+            if not len(old):
+                energy[new] = 0.
+                fuel[new] = self.tables.capacity[geo.mid[new]]
+                continue
+            points = (self.grid.centres(new) - now[:3]) @ basis(now) @ basis(before).T + before[:3]
+            sample = self.grid.indices(points)
+            outside = ~np.isin(sample, old)
+            if outside.any():
+                src = self.grid.centres(old)
+                for k in np.flatnonzero(outside):
+                    sample[k] = old[np.argmin(np.sum((src - points[k]) ** 2, axis=1))]
+            values = previous[sample]
+            total = (1. - old_p[old]).astype(float) @ previous[old]
+            weight = 1. - geo.p[new]
+            for k in range(2):
+                integral = weight.astype(float) @ values[:, k]
+                if integral > 0.:
+                    values[:, k] *= total[k] / integral
+                else:
+                    values[:, k] = total[k] / weight.sum()
+            energy[new], fuel[new] = values.T
+        self.solid, self.fuel = energy, fuel
+        self.host_cell[:, S_SOLID] = energy
+        self.host_cell[:, S_FUEL] = fuel
+        self.cell.upload(self.host_cell)
+
+    def advance(self, poses: np.ndarray, frame: int):
+        self.move(poses)
+        self.shaders.temperatures.dispatch(self.grid.count, self.uniform, self.bindings())
+        self.substep = 0
+        self.batch(frame)
+
+    def batch(self, frame: int):
+        if self.wall_end is None:
+            raise RuntimeError("Simulation clock is unset")
+        end = min(self.steps, self.substep + SUBSTEPS_PER_BATCH)
+        if time.perf_counter() >= self.wall_end:
+            return
+        count = self.grid.count
+        self.shaders.radiate.dispatch(count, self.uniform, self.bindings())
+        for step in range(self.substep, end):
+            if time.perf_counter() >= self.wall_end:
+                break
+            seconds = (frame - 2 + (step + .5) / self.steps) / self.config.fps
+            self.set_wind(wind_at(self.wind, seconds) / self.scale)
+            self.velocity, self.prior = self.prior, self.velocity
+            self.shaders.flow.dispatch(count, self.uniform, self.bindings())
+            self.population, self.streamed = self.streamed, self.population
+            self.shaders.vapor.dispatch(count, self.uniform, self.bindings())
+            self.shaders.fuel.dispatch(count, self.uniform, self.bindings())
+            self.shaders.exchange.dispatch(count, self.uniform, self.bindings())
+            self.gas, self.updated = self.updated, self.gas
+            self.shaders.temperatures.dispatch(count, self.uniform, self.bindings())
+            self.substep = step + 1
+
+    def snapshot(self, frame: int) -> Arrays:
+        count = self.grid.count
+        cell = self.cell.download().reshape(count, STATE_STRIDE)
+        gas = self.gas.download().reshape(count, GAS_STRIDE)
+        velocity = self.velocity.download().reshape(count, VEL_STRIDE)
+        self.host_cell = cell
+        self.solid = cell[:, S_SOLID].astype(np.float64)
+        self.fuel = cell[:, S_FUEL].astype(np.float64)
+        data = dict(pose=self.geo.poses, void=self.geo.p, owner=self.geo.owner, material=self.geo.mid,
+                    velocity=velocity[:, :3] * self.scale, gas=gas, temperature=cell[:, S_GT],
+                    rho=velocity[:, 3], surface=cell[:, S_ST], flame=cell[:, S_EMISSION],
+                    power=cell[:, S_POWER], fuel=self.fuel, oxygen_used=cell[:, S_BURNED].astype(np.float64),
                     wind=wind_at(self.wind, (frame - 1) / self.config.fps))
         if not all(np.isfinite(v).all() for v in data.values()):
             raise FloatingPointError(f"Nonfinite physical state at frame {frame}")
@@ -1039,6 +2026,8 @@ def select(obj: bpy.types.Object):
 
 
 def load_environment(env: Environment) -> list[bpy.types.Object]:
+    if not env.file:
+        return []
     path = project(env.file)
     before = set(bpy.data.objects)
     match path.suffix.lower():
@@ -1105,7 +2094,31 @@ def channel_mesh(item: Item, mesh: bpy.types.Mesh):
         polygon.use_smooth = polygon.index % (2 * len(points)) >= 2
 
 
+def imported_mesh(item: Item) -> tuple[bpy.types.Mesh, float]:
+    path = project(item.file)
+    before = set(bpy.data.objects)
+    bpy.ops.wm.obj_import(filepath=str(path), forward_axis="Y", up_axis="Z")
+    added = [obj for obj in bpy.data.objects if obj not in before]
+    meshes = [obj.data for obj in added if obj.type == "MESH"]
+    if len(meshes) != 1:
+        raise ValueError(f"Expected one mesh in {path.name}")
+    mesh = meshes[0]
+    mesh.use_fake_user = True
+    bm = bmesh.new()
+    bm.from_mesh(mesh)
+    bm.normal_update()
+    volume = float(bm.calc_volume())
+    bm.free()
+    if volume <= 0. or not math.isfinite(volume):
+        raise ValueError(f"Non-positive volume for {path.name}")
+    for obj in added:
+        bpy.data.objects.remove(obj, do_unlink=True)
+    return mesh, volume
+
+
 def body_mesh(item: Item) -> tuple[bpy.types.Mesh, float]:
+    if item.shape == Shape.MESH:
+        return imported_mesh(item)
     mesh = bpy.data.meshes.new(item.name)
     bm = bmesh.new()
     match item.shape:
@@ -1144,7 +2157,8 @@ class Dynamics:
         scene.gravity = (0., 0., -config.gravity)
         for obj in view.environment:
             self.attach(obj, "PASSIVE", "MESH")
-        shapes = {Shape.BOX: "BOX", Shape.FRAGMENT: "CONVEX_HULL", Shape.CHANNEL: "MESH"}
+        shapes = {Shape.BOX: "BOX", Shape.FRAGMENT: "CONVEX_HULL", Shape.CHANNEL: "MESH",
+                  Shape.MESH: "CONVEX_HULL"}
         # Linked collision instances keep the visible transforms at the last
         # complete frame while the GPU advances. The environment is shared directly.
         self.objects = {}
@@ -1317,11 +2331,11 @@ def lighting(spec: Scene, config: Config):
     scene = bpy.context.scene
     scene.render.engine = "CYCLES"
     prefs = bpy.context.preferences.addons["cycles"].preferences
-    prefs.compute_device_type = "CUDA"
+    prefs.compute_device_type = "NONE"
     prefs.refresh_devices()
     for device in prefs.devices:
-        device.use = device.type == "CUDA"
-    scene.cycles.device = "GPU"
+        device.use = device.type == "CPU"
+    scene.cycles.device = "CPU"
     scene.cycles.preview_samples = config.preview_samples
     scene.cycles.use_preview_denoising = True
     scene.cycles.preview_denoiser = "OPENIMAGEDENOISE"
@@ -1501,9 +2515,12 @@ class View:
         lighting(spec, self.config)
         region = self.space.region_3d
         region.view_perspective = "PERSP"
-        region.view_location = spec.view[:3]
-        region.view_rotation = Quaternion(spec.view[3:7]).normalized()
-        region.view_distance = spec.view[7]
+        if len(spec.view) >= 8:
+            region.view_location = spec.view[:3]
+            region.view_rotation = Quaternion(spec.view[3:7]).normalized()
+            region.view_distance = spec.view[7]
+        self.space.clip_start = CLIP_START
+        self.space.clip_end = CLIP_END
         self.space.shading.type = "RENDERED"
         self.space.shading.use_scene_lights_render = True
         self.space.shading.use_scene_world_render = True
@@ -1514,13 +2531,27 @@ class View:
             bpy.data.objects.remove(body, do_unlink=True)
             bpy.data.meshes.remove(mesh)
         self.bodies, self.masses, self.vertices = [], [], []
+        self.surfaces, self.local_bounds = [], []
         for item in items:
             material, shader = self.materials[item.material]
             mesh, volume = body_mesh(item)
+            if item.shape == Shape.MESH:
+                mesh.materials.clear()
+                for polygon in mesh.polygons:
+                    polygon.material_index = 0
             mesh.materials.append(shader)
+            mesh.use_fake_user = False
             coords = np.empty((len(mesh.vertices), 3), np.float32)
             mesh.vertices.foreach_get("co", coords.ravel())
-            self.vertices.append(coords / MM)
+            local = coords / MM
+            self.vertices.append(local)
+            if item.shape == Shape.MESH:
+                polygons = [tuple(int(index) for index in polygon.vertices) for polygon in mesh.polygons]
+                self.surfaces.append((local.copy(), polygons))
+                self.local_bounds.append((local.min(0), local.max(0)))
+            else:
+                self.surfaces.append(None)
+                self.local_bounds.append(None)
             attr = mesh.attributes.new("kelvin", "FLOAT", "POINT")
             attr.data.foreach_set("value", np.full(len(coords), item.initial_c + K0, np.float32))
             obj = link(item.name, mesh)
@@ -1528,6 +2559,24 @@ class View:
             self.bodies.append(obj)
             self.masses.append(volume * material.density * (1. - material.void))
         bpy.context.view_layer.objects.active = None
+        self.area.tag_redraw()
+
+    def frame_grid(self, grid: Grid, config: Config):
+        seconds = config.run_seconds / config.render_seconds / config.fps
+        fall = FALL_HALF * config.gravity * seconds * seconds
+        low = np.array(grid.low, float) * MM
+        high = np.array(grid.high, float) * MM
+        low = low.copy()
+        low[2] -= fall
+        center = (low + high) * 0.5
+        radius = 0.5 * float(np.linalg.norm(high - low))
+        half = math.atan((SENSOR_HEIGHT_MM * 0.5) / float(self.space.lens))
+        region = self.space.region_3d
+        region.view_perspective = "PERSP"
+        region.view_location = Vector(center.tolist())
+        region.view_distance = VIEW_MARGIN * radius / math.sin(half)
+        region.view_rotation = Euler((math.radians(VIEW_ELEVATION), 0., math.radians(VIEW_AZIMUTH)),
+                                     "XYZ").to_quaternion()
         self.area.tag_redraw()
 
     def present(self, grid: Grid, data: Arrays):
@@ -1615,8 +2664,62 @@ class Phase(StrEnum):
     FINISHED = "Finished"
 
 
+PROOF_VALUES = (1., 2., 3., 4.)
+PROOF_FACTOR = 2.
+
+
+def processor_name() -> str:
+    if sys.platform == "win32":
+        import winreg
+        with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE,
+                            r"HARDWARE\DESCRIPTION\System\CentralProcessor\0") as key:
+            name, _kind = winreg.QueryValueEx(key, "ProcessorNameString")
+        return str(name).strip()
+    import platform
+    return platform.processor() or platform.machine()
+
+
+def log_hardware():
+    threads = os.cpu_count()
+    if not threads:
+        raise RuntimeError("CPU thread count is unavailable")
+    print(f"CPU {processor_name()} {threads} threads", flush=True)
+    if NVIDIA:
+        print("Backend warp CUDA device cuda:0", flush=True)
+        return
+    gpu.init()
+    device = gpu.platform.devices_get()[0]
+    print(f"GPU {gpu.platform.renderer_get()} driver {gpu.platform.version_get()}", flush=True)
+    print(f"Backend gpu.compute {gpu.platform.backend_type_get()} "
+          f"version {gpu.platform.version_get()} device {gpu.platform.device_type_get()} {device.name}",
+          flush=True)
+    info = gpu.types.GPUShaderCreateInfo()
+    info.storage_buf(0, "float", "values[]", qualifiers={"READ", "WRITE"})
+    info.local_group_size(len(PROOF_VALUES), 1, 1)
+    info.compute_source(f"""
+void main()
+{{
+  uint i = gl_GlobalInvocationID.x;
+  values[i] = values[i] * {PROOF_FACTOR:.1f};
+}}
+""")
+    shader = gpu.shader.create_from_info(info)
+    data = gpu.types.Buffer("FLOAT", (len(PROOF_VALUES),), PROOF_VALUES)
+    buf = gpu.types.GPUStorageBuf(data)
+    shader.bind()
+    shader.storage_block("values", buf)
+    gpu.compute.dispatch(shader, 1, 1, 1)
+    read = np.frombuffer(memoryview(buf.read()).tobytes(), dtype=np.float32)
+    print(f"Compute proof {tuple(float(value) for value in read)}", flush=True)
+    expected = np.array(PROOF_VALUES, np.float32) * np.float32(PROOF_FACTOR)
+    if not np.array_equal(read, expected):
+        raise RuntimeError(f"Compute proof readback {read.tolist()}")
+
+
 class Application:
     def __init__(self, args: argparse.Namespace):
+        log_hardware()
+        self.shaders = None if NVIDIA else FieldLibrary()
         self.args = args
         self.phase = Phase.READY
         self.replay = Replay(args.replay) if args.replay else None
@@ -1632,7 +2735,10 @@ class Application:
             scene, variant = self.replay.spec, self.replay.variant
         else:
             self.config, self.calm = Config(cell_mm=args.cell), args.calm
-            scene, variant = SCENES[args.scene], args.variant
+            if args.mesh:
+                scene, variant = mesh_scene(args.mesh, self.config), ""
+            else:
+                scene, variant = SCENES[args.scene], args.variant
         self.last = len(self.replay.files) if self.replay else self.config.end_frame
         if args.stop_at:
             self.last = min(self.last, args.stop_at)
@@ -1657,16 +2763,27 @@ class Application:
     def start(self):
         self.phase = Phase.RUNNING
         self.frame = 1
-        self.started = time.perf_counter()
+        self.clock = time.perf_counter()
+        self.started = self.clock
         if self.replay:
             self.grid = self.replay.grid
         else:
-            self.grid = Grid.around(self.items, self.config, self.calm or not self.spec.wind)
+            local = self.view.local_bounds
+            self.grid = Grid.around(self.items, self.config, self.calm, local)
+            print(f"Grid {'x'.join(str(int(v)) for v in self.grid.shape)} at {self.grid.step:g} mm", flush=True)
             self.motion = Dynamics(self.view, self.items, self.config)
-            self.solver = Solver(self.spec, self.items, self.grid, self.config,
-                                 self.view.environment, self.calm)
+            if NVIDIA:
+                self.solver = Solver(self.spec, self.items, self.grid, self.config,
+                                     self.view.environment, self.calm, self.view.surfaces, local)
+            else:
+                self.solver = VulkanSolver(self.spec, self.items, self.grid, self.config,
+                                           self.view.environment, self.calm, self.shaders,
+                                           self.view.surfaces, local)
+            self.solver.wall_end = self.clock + self.config.run_seconds
             if self.args.save:
                 self.recording = Recording(self.spec, self.variant, self.config, self.grid, self.calm)
+        if not self.spec.view:
+            self.view.frame_grid(self.grid, self.config)
         self.view.volume = Volume(self.grid, self.config)
         self.view.environment_heat = EnvironmentHeat(
             self.view.environment, self.grid, self.view.materials[self.spec.environment.material],
@@ -1716,25 +2833,55 @@ class Application:
         self.rows = rows
         self.view.ui.tag_redraw()
 
+    def expired(self) -> bool:
+        return hasattr(self, "clock") and time.perf_counter() >= self.clock + self.config.run_seconds
+
+    def finish(self):
+        if self.phase == Phase.FINISHED:
+            return
+        self.phase = Phase.FINISHED
+        self.view.area.tag_redraw()
+        bpy.ops.wm.redraw_timer(type="DRAW_WIN_SWAP", iterations=1)
+        if self.args.shot:
+            self.view.screenshot(self.args.shot)
+        print(f"Frames {self.frame}", flush=True)
+        print("State stayed finite", flush=True)
+        print(f"Elapsed {time.perf_counter() - self.clock:.3f} s", flush=True)
+        solver = getattr(self, "solver", None)
+        if solver is not None and len(solver.geo.poses):
+            print(f"Body centre {solver.geo.poses[0, :3].tolist()} mm", flush=True)
+        self.view.ui.tag_redraw()
+        if self.args.start:
+            bpy.context.preferences.view.use_save_prompt = False
+            bpy.ops.wm.quit_blender()
+
     def tick(self):
+        if self.phase == Phase.FINISHED:
+            return
+        expired = self.expired()
         if self.pending:
             if self.solver.done.is_complete:
-                if self.solver.substep == self.solver.steps:
+                if self.solver.substep == self.solver.steps or expired:
                     self.publish()
+                    if expired:
+                        self.finish()
                 elif self.phase == Phase.RUNNING:
                     self.solver.batch(self.frame)
+            return
+        if self.phase == Phase.RUNNING and expired:
+            self.finish()
             return
         if self.phase != Phase.RUNNING or time.perf_counter() < self.deadline:
             return
         for path in self.shots.pop(self.frame, ()):
             self.view.screenshot(path)
-        if self.args.shot and (self.frame == self.last or
-                               (self.frame == 1 and not self.args.stop_at and not self.replay)):
+        if self.args.shot and self.frame == self.last:
             self.view.screenshot(self.args.shot)
         if self.frame == self.last:
             self.phase = Phase.FINISHED
             self.view.ui.tag_redraw()
             if self.args.stop_at:
+                bpy.context.preferences.view.use_save_prompt = False
                 bpy.ops.wm.quit_blender()
             return
         self.frame += 1
@@ -1836,7 +2983,7 @@ def open_panel():
 
 def arguments() -> argparse.Namespace:
     parser = argparse.ArgumentParser(prog="ForgeCAD")
-    parser.add_argument("scene", choices=tuple(SCENES), nargs="?")
+    parser.add_argument("target", nargs="?")
     parser.add_argument("--variant", default="")
     parser.add_argument("--cell", type=float, default=Config().cell_mm)
     for flag in ("calm", "start", "save"):
@@ -1846,10 +2993,21 @@ def arguments() -> argparse.Namespace:
     parser.add_argument("--stop-at", type=int)
     parser.add_argument("--replay", type=Path)
     args = parser.parse_args(sys.argv[sys.argv.index("--") + 1:])
-    if bool(args.scene) == bool(args.replay):
-        parser.error("Choose a scene or a recording")
+    if bool(args.target) == bool(args.replay):
+        parser.error("Choose a scene, an object, or a recording")
     if args.replay and (args.save or args.variant or args.calm):
         parser.error("Replay uses the recorded configuration")
+    args.scene, args.mesh = "", None
+    if args.target:
+        if args.target in SCENES:
+            args.scene = args.target
+        else:
+            mesh = project(args.target)
+            if mesh.suffix.lower() != ".obj" or not mesh.is_file():
+                parser.error("Choose a scene, an object, or a recording")
+            if args.variant:
+                parser.error("An object file has no variant")
+            args.mesh = mesh
     if args.cell <= 0. or not math.isfinite(args.cell):
         parser.error("Cell size must be positive and finite")
     return args

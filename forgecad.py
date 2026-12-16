@@ -1,4 +1,4 @@
-"""Entry point. Blender runs this file. OBJ in, recorded fields out."""
+"""Entry point. Blender runs this file. An OBJ is the body."""
 import shutil
 import sys
 from pathlib import Path
@@ -19,10 +19,9 @@ def main():
     bpy.context.preferences.view.show_splash = False
     app = engine.Application(engine.arguments())
     engine.APP = app
-    for ui_class in (engine.ChooseScene, engine.Playback, engine.ToggleVectors,
-                     engine.SetAirMap, engine.Sidebar):
+    for ui_class in (engine.ChooseScene, engine.Playback, engine.Sidebar):
         bpy.utils.register_class(ui_class)
-    if app.args.start or app.replay:
+    if app.args.start:
         with app.view.context():
             app.start()
         if bpy.app.background:

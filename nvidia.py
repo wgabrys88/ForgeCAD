@@ -641,8 +641,11 @@ class Solver:
 
     def burst(self, poses: np.ndarray, frame: int, wall_end: float) -> int:
         """Queue the next frame before the current one finishes. The pose is sampled once."""
+        held = (self._posed is not None and poses.shape == self._posed.shape
+                and np.allclose(poses, self._posed, rtol=0., atol=1e-3))
         self._posed = np.array(poses, copy=True)
-        self.move(poses)
+        if not held:
+            self.move(poses)
         with wp.ScopedStream(self.stream, sync_enter=True, sync_exit=False):
             self._queue(0, frame)
             done = frame

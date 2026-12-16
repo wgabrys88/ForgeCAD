@@ -931,10 +931,9 @@ class VulkanSolver:
             self.population, self.streamed = self.streamed, self.population
             self.gas, self.updated = self.updated, self.gas
 
-    def saturate(self, wall_end: float) -> int:
+    def saturate(self, wall_end: float, frame: int = 2) -> int:
         """Keep the GPU in march dispatches until the wall clock. Returns the last finished frame."""
-        completed = 1
-        frame = 2
+        completed = frame - 1
         each = None
         while time.perf_counter() < wall_end:
             remain = wall_end - time.perf_counter()

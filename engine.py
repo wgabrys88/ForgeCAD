@@ -1,24 +1,20 @@
 """Mesh physics. OBJ is the only geometry. Vendor kernels live in iris.py and nvidia.py."""
 
 import argparse
-import json
 import math
 import os
 import sys
 import time
-from dataclasses import asdict, dataclass, replace
+from dataclasses import dataclass, replace
 from enum import StrEnum, auto
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
-OUT = ROOT / "out"
 
 import bmesh
 import bpy
 import gpu
 import numpy as np
-import openvdb as vdb
-from gpu_extras.batch import batch_for_shader
 from mathutils import Euler, Matrix, Quaternion, Vector
 from mathutils.bvhtree import BVHTree
 
@@ -105,44 +101,12 @@ AIR_AMBIENT_C = 14.
 # Wind keys are (time in seconds, speed in m/s, azimuth in degrees).
 # The first key is at time 0 and the last key is at a positive time. Wind is the air.
 AIR_WIND: tuple[XYZ, ...] = ((0., 2.6, 30.), (8., 3.4, 55.), (16., 2.2, 18.))
-# Velocity glyphs stay on the sidebar toggle. The default air picture is the voxel field.
-AIR_ARROW_COUNT = 36
-AIR_ARROW_INTERIOR = 18
-AIR_ARROW_WIDTH = 3.
-AIR_ARROW_ALPHA = 0.95
-AIR_ARROW_COLOR: XYZ = (1., 0.86, 0.18)
-AIR_QUIET = 0.15
-AIR_FRACTION_FLOOR = 0.08
-# OpenFOAM rainbow, HSV between the stops. Fire is the black-body table, RGB.
-RAINBOW: tuple[tuple[float, XYZ], ...] = (
-    (0., (0., 0., 1.)),
-    (0.5, (0., 1., 0.)),
-    (1., (1., 0., 0.)),
-)
-FIRE: tuple[tuple[float, XYZ], ...] = (
-    (0., (0., 0., 0.)),
-    (0.4, (0.901961, 0., 0.)),
-    (0.8, (0.901961, 0.901961, 0.)),
-    (1., (1., 1., 1.)),
-)
-AIR_MAPS = (
-    ("speed", "Speed"),
-    ("pressure", "Pressure"),
-    ("temperature", "Temperature"),
-    ("vapor", "Vapor"),
-    ("oxygen", "Oxygen used"),
-    ("heat", "Heat"),
-    ("turbulence", "Turbulence"),
-)
 SHOT_WIDTH = 1600
 SHOT_HEIGHT = 900
 MESH_MARGIN_MM: XYZ = (400., 400., 400.)
 SEAT_CLEARANCE_MM = 2.
 VAPOR_SATURATION = 0.016
 VAPOR_LAYER = 0.011
-VAPOR_VISUAL = 28.
-VAPOR_DENSITY_CAP = 0.45
-AIR_CARRIER = 0.18
 COURSED = "coursed"
 GRAIN = "grain"
 SOIL = "soil"
@@ -185,6 +149,9 @@ SKY_STRENGTH = 0.045
 SKY_VIEW = 0.85
 VIEW_EXPOSURE = 0.
 SHOT_SETTLE_S = 0.45
+# A foreground slice returns so the window can draw. The device runs the frames inside it.
+SOLVE_SLICE_S = 0.35
+DRAW_YIELD_S = 0.01
 EEVEE_SHADOW_RAYS = 4
 EEVEE_SHADOW_SCALE = 1.
 FALL_HALF = 0.5
@@ -250,18 +217,7 @@ class Config:
     gas_soot_yield: float = .012
     soot_oxidation: float = 6.
     smoke_extinction: float = 450.
-    render_seconds: float = 1.5
     run_seconds: float = 20.
-    preview_samples: int = 64
-    arrow_samples: int = 6000
-    arrow_interior: int = 0
-    arrow_void: float = 0.
-    arrow_min_speed: float = 0.002
-    arrow_color: XYZ = (0.25, 0.85, 1.)
-    arrow_width: float = 1.15
-    arrow_alpha: float = 0.7
-    arrow_enabled: bool = False
-    timer_seconds: float = 0.02
     end_frame: int = 1_000_000
 
 
@@ -1443,8 +1399,6 @@ def lighting(spec: Scene, config: Config):
     # shows the mesh, the sun, and a shadow without a path-traced sample cloud.
     scene.render.engine = "BLENDER_EEVEE"
     scene.eevee.use_shadows = True
-    scene.eevee.volumetric_tile_size = "2"
-    scene.eevee.volumetric_samples = 64
     scene.eevee.shadow_ray_count = EEVEE_SHADOW_RAYS
     scene.eevee.shadow_resolution_scale = EEVEE_SHADOW_SCALE
     scene.view_settings.view_transform = "AgX"
@@ -1477,402 +1431,6 @@ def lighting(spec: Scene, config: Config):
     nodes.wire(mix, "Shader", nodes.node("ShaderNodeOutputWorld"), "Surface")
 
 
-class Arrows:
-    def __init__(self, config: Config):
-        self.config = config
-        self.vertices = np.empty((0, 3), np.float32)
-        self.enabled = config.arrow_enabled
-        bpy.types.SpaceView3D.draw_handler_add(self.draw, (), "WINDOW", "POST_VIEW")
-
-    def select(self, grid: Grid, frame: Arrays, speed: np.ndarray) -> np.ndarray:
-        moving = (frame["void"] > self.config.arrow_void) & (speed > self.config.arrow_min_speed)
-        ids = np.flatnonzero(moving)
-        limit = self.config.arrow_samples
-        if ids.size <= limit:
-            return ids
-        interior = self.config.arrow_interior
-        if interior <= 0 or "owner" not in frame:
-            return ids[np.linspace(0, ids.size - 1, limit, dtype=int)]
-        solid = np.flatnonzero(frame["owner"] >= 0)
-        if not solid.size:
-            return ids[np.linspace(0, ids.size - 1, limit, dtype=int)]
-        box = grid.centres(solid)
-        low, high = box.min(0), box.max(0)
-        centre = grid.centres(ids)
-        inside = np.all((centre >= low) & (centre <= high), axis=1)
-        return self.fill(ids[inside], ids[~inside], limit, interior)
-
-    @staticmethod
-    def fill(inner: np.ndarray, outer: np.ndarray, limit: int, interior: int) -> np.ndarray:
-        keep_in = min(int(inner.size), interior, limit)
-        keep_out = min(int(outer.size), limit - keep_in)
-        if keep_in + keep_out < limit:
-            keep_in = min(int(inner.size), limit - keep_out)
-
-        def take(pool: np.ndarray, count: int) -> np.ndarray:
-            if pool.size <= count:
-                return pool
-            return pool[np.linspace(0, pool.size - 1, count, dtype=int)]
-
-        return np.concatenate((take(inner, keep_in), take(outer, keep_out)))
-
-    def update(self, grid: Grid, frame: Arrays):
-        u = frame["velocity"]
-        speed = np.linalg.norm(u, axis=1)
-        ids = self.select(grid, frame, speed)
-        if not ids.size:
-            self.vertices = np.empty((0, 3), np.float32)
-            return
-        base = grid.centres(ids) * MM
-        axis = u[ids] / speed[ids, None]
-        perpendicular = np.cross(axis, np.eye(3)[np.argmin(np.abs(axis), axis=1)])
-        perpendicular /= np.linalg.norm(perpendicular, axis=1, keepdims=True)
-        pitch = grid.step * MM * max(1., (grid.count / self.config.arrow_samples) ** (1 / 3))
-        length = pitch * (.2 + .75 * np.tanh(speed[ids, None] / 3.))
-        tip = base + axis * length
-        left = tip + (.16 * perpendicular - .29 * axis) * length
-        right = tip - (.16 * perpendicular + .29 * axis) * length
-        self.vertices = np.ascontiguousarray(np.vstack((np.stack((base, tip), 1),
-                   np.stack((tip, left), 1), np.stack((tip, right), 1))).reshape(-1, 3), np.float32)
-
-    def draw(self):
-        if not self.enabled or not len(self.vertices):
-            return
-        shader = gpu.shader.from_builtin("POLYLINE_UNIFORM_COLOR")
-        lines = batch_for_shader(shader, "LINES", {"pos": self.vertices})
-        depth, blend = gpu.state.depth_test_get(), gpu.state.blend_get()
-        gpu.state.depth_test_set("NONE")
-        gpu.state.blend_set("ALPHA")
-        shader.bind()
-        shader.uniform_float("viewportSize", gpu.state.viewport_get()[2:])
-        shader.uniform_float("lineWidth", self.config.arrow_width)
-        shader.uniform_float("color", (*self.config.arrow_color, self.config.arrow_alpha))
-        lines.draw(shader)
-        gpu.state.blend_set(blend)
-        gpu.state.depth_test_set(depth)
-
-
-def hsv_to_rgb(hue: np.ndarray, saturation: np.ndarray, value: np.ndarray) -> np.ndarray:
-    hue = np.mod(hue, 1.).astype(np.float64)
-    sector = np.floor(hue * 6.).astype(np.int32) % 6
-    local = hue * 6. - np.floor(hue * 6.)
-    floor = value * (1. - saturation)
-    fade_down = value * (1. - saturation * local)
-    fade_up = value * (1. - saturation * (1. - local))
-    red = np.choose(sector, (value, fade_down, floor, floor, fade_up, value))
-    green = np.choose(sector, (fade_up, value, value, fade_down, floor, floor))
-    blue = np.choose(sector, (floor, floor, fade_up, value, value, fade_down))
-    return np.stack((red, green, blue), axis=1).astype(np.float32)
-
-
-def rgb_to_hsv(color: XYZ) -> tuple[float, float, float]:
-    red, green, blue = color
-    peak = max(red, green, blue)
-    span = peak - min(red, green, blue)
-    if span == 0.:
-        hue = 0.
-    elif peak == red:
-        hue = ((green - blue) / span) % 6.
-    elif peak == green:
-        hue = (blue - red) / span + 2.
-    else:
-        hue = (red - green) / span + 4.
-    return hue / 6., (0. if peak == 0. else span / peak), peak
-
-
-def sample_ramp(fraction: np.ndarray, stops: tuple[tuple[float, XYZ], ...], hsv: bool) -> np.ndarray:
-    fraction = np.clip(np.asarray(fraction, np.float64), 0., 1.)
-    rgb = np.empty((fraction.shape[0], 3), np.float32)
-    pairs = list(zip(stops, stops[1:]))
-    for index, ((start, first), (end, second)) in enumerate(pairs):
-        blend = np.clip((fraction - start) / (end - start), 0., 1.)
-        if index == len(pairs) - 1:
-            mask = (fraction >= start) & (fraction <= end)
-        else:
-            mask = (fraction >= start) & (fraction < end)
-        if hsv:
-            h0, s0, v0 = rgb_to_hsv(first)
-            h1, s1, v1 = rgb_to_hsv(second)
-            turn = (h1 - h0 + 0.5) % 1. - 0.5
-            hue = (h0 + turn * blend) % 1.
-            sat = s0 + (s1 - s0) * blend
-            val = v0 + (v1 - v0) * blend
-            mixed = hsv_to_rgb(hue, sat, val)
-        else:
-            weight = blend.astype(np.float32)[:, None]
-            mixed = (1. - weight) * np.array(first, np.float32) + weight * np.array(second, np.float32)
-        rgb[mask] = mixed[mask]
-    return rgb
-
-
-def rising(values: np.ndarray) -> tuple[np.ndarray, float, float]:
-    values = np.asarray(values, np.float64)
-    low, high = float(values.min()), float(values.max())
-    peak = max(high, 0.)
-    if peak <= 1e-12:
-        return np.zeros(values.shape, np.float32), low, high
-    return np.clip(values / peak, 0., 1.).astype(np.float32), low, high
-
-
-def neighbor_gap(grid: Grid, velocity: np.ndarray, fluid: np.ndarray, ids: np.ndarray) -> np.ndarray:
-    """Mean speed difference from fluid face neighbors. Display only, never recorded."""
-    nx, ny, nz = (int(v) for v in grid.shape)
-    x = ids % nx
-    y = (ids // nx) % ny
-    z = ids // (nx * ny)
-    here = velocity[ids]
-    total = np.zeros(ids.shape[0], np.float64)
-    seen = np.zeros(ids.shape[0], np.float64)
-    for dx, dy, dz in ((1, 0, 0), (-1, 0, 0), (0, 1, 0), (0, -1, 0), (0, 0, 1), (0, 0, -1)):
-        xx, yy, zz = x + dx, y + dy, z + dz
-        inside = (xx >= 0) & (xx < nx) & (yy >= 0) & (yy < ny) & (zz >= 0) & (zz < nz)
-        neighbor = np.where(inside, xx + nx * (yy + ny * zz), 0)
-        live = inside & fluid[neighbor]
-        gap = np.linalg.norm(here - velocity[neighbor], axis=1)
-        total += np.where(live, gap, 0.)
-        seen += live
-    out = np.zeros(ids.shape[0], np.float64)
-    has = seen > 0.
-    out[has] = total[has] / seen[has]
-    return out
-
-
-class Air:
-    """One EEVEE volume for the air. The sidebar chooses which scalar colors it."""
-
-    def __init__(self, grid: Grid):
-        self.mode = "speed"
-        self.caption = "Speed"
-        self.grid = grid
-        self.frame = None
-        self.object = None
-        self.slot = 0
-        self.path = OUT / "display" / "air-a.vdb"
-        self.material = self.shader()
-
-    @staticmethod
-    def shader() -> bpy.types.Material:
-        material = bpy.data.materials.new("Air flow")
-        material.use_nodes = True
-        nodes = Nodes(material.node_tree)
-        nodes.tree.nodes.clear()
-        shader = nodes.node("ShaderNodeVolumePrincipled", Density=1., Density_Attribute="density",
-                            Temperature=1000., Temperature_Attribute="temperature",
-                            Blackbody_Intensity=1., Color=(1., 1., 1., 1.), Color_Attribute="color")
-        nodes.wire(nodes.attribute("flame"), "Fac", shader, "Blackbody Intensity")
-        nodes.wire(shader, "Volume", nodes.node("ShaderNodeOutputMaterial"), "Volume")
-        return material
-
-    def use(self, mode: str):
-        if mode not in {name for name, _label in AIR_MAPS}:
-            return
-        self.mode = mode
-        if self.grid is not None and self.frame is not None:
-            self.update(self.grid, self.frame)
-
-    def map_label(self) -> str:
-        for name, label in AIR_MAPS:
-            if name == self.mode:
-                return label
-        return self.mode
-
-    def update(self, grid: Grid, frame: Arrays):
-        self.grid, self.frame = grid, frame
-        void = np.asarray(frame["void"], np.float64)
-        air = np.flatnonzero(void > 0.)
-        vapor = np.maximum(np.asarray(frame["gas"])[:, GAS_VAPOR], 0.)
-        density = np.minimum(np.clip(void, 0., None) * VAPOR_VISUAL * vapor, VAPOR_DENSITY_CAP)
-        density = density.astype(np.float32)
-        density[void <= 0.] = 0.
-        temperature = np.zeros(void.shape, np.float32)
-        flame = np.zeros(void.shape, np.float32)
-        color = np.ones((void.shape[0], 3), np.float32)
-        if air.size:
-            temperature[air] = np.asarray(frame["temperature"], np.float32)[air] / 1000.
-            rgb, keep = self.colors(frame, air)
-            chosen = air[keep]
-            density[chosen] = np.minimum(np.maximum(density[chosen], AIR_CARRIER), VAPOR_DENSITY_CAP)
-            color[chosen] = rgb[keep]
-            if self.mode == "heat":
-                flame[chosen] = self.heat_fraction(frame, air)[keep]
-            else:
-                flame[density > 0.] = 1.
-        else:
-            self.caption = self.map_label()
-        self.publish(grid, frame, density, temperature, color, flame, air)
-
-    def colors(self, frame: Arrays, ids: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
-        if self.mode == "temperature":
-            values = frame["temperature"][ids] - K0
-            fraction, low, high = self.stretch(values)
-            self.caption = f"Temperature  {low:.1f} - {high:.1f} °C"
-            return sample_ramp(fraction, FIRE, False), np.ones(ids.shape, dtype=bool)
-        if self.mode == "pressure":
-            source = frame["pressure"] if "pressure" in frame else frame["rho"]
-            fraction, low, high = self.stretch(np.asarray(source)[ids])
-            self.caption = f"Pressure  {low:.4f} - {high:.4f}"
-            return sample_ramp(fraction, RAINBOW, True), fraction >= AIR_FRACTION_FLOOR
-        if self.mode == "vapor":
-            vapor = np.maximum(frame["gas"][ids, GAS_VAPOR], 0.)
-            fraction, low, high = rising(vapor)
-            self.caption = f"Vapor  {low * 1000:.1f} - {high * 1000:.1f} g/m³"
-            return sample_ramp(fraction, RAINBOW, True), fraction >= AIR_FRACTION_FLOOR
-        if self.mode == "oxygen":
-            used = np.maximum(frame["oxygen_used"][ids], 0.)
-            fraction, low, high = rising(used)
-            self.caption = f"Oxygen used  {low * 1000:.3f} - {high * 1000:.3f} g/m³"
-            return sample_ramp(fraction, RAINBOW, True), fraction >= AIR_FRACTION_FLOOR
-        if self.mode == "heat":
-            power = frame["power"][ids]
-            fraction, low, high = rising(power)
-            self.caption = f"Heat  {low:.3f} - {high:.3f} W/m³"
-            return sample_ramp(fraction, RAINBOW, True), fraction >= AIR_FRACTION_FLOOR
-        if self.mode == "turbulence":
-            gap = neighbor_gap(self.grid, frame["velocity"], frame["void"] > 0., ids)
-            low, high = float(gap.min()), float(gap.max())
-            fraction = np.clip(gap / max(high, 1e-6), 0., 1.).astype(np.float32)
-            self.caption = f"Turbulence  {low:.2f} - {high:.2f} m/s"
-            return sample_ramp(fraction, RAINBOW, True), fraction >= AIR_FRACTION_FLOOR
-        _velocity = frame["velocity"][ids]
-        speed, fraction = self.stream(_velocity)
-        low, high = float(speed.min()), float(speed.max())
-        self.caption = f"Speed  {low:.2f} - {high:.2f} m/s"
-        return sample_ramp(fraction, RAINBOW, True), (speed >= AIR_QUIET) & (fraction >= AIR_FRACTION_FLOOR)
-
-    @staticmethod
-    def heat_fraction(frame: Arrays, ids: np.ndarray) -> np.ndarray:
-        flame = np.asarray(frame["flame"])[ids]
-        if float(np.max(flame)) > 1e-8:
-            fraction, _low, _high = rising(flame)
-            return fraction
-        fraction, _low, _high = rising(np.maximum(np.asarray(frame["power"])[ids], 0.))
-        return fraction
-
-    def publish(self, grid: Grid, frame: Arrays, density: np.ndarray, temperature: np.ndarray,
-                color: np.ndarray, flame: np.ndarray, air: np.ndarray):
-        # A new path each frame. Blender keeps the first file when the path does not change.
-        self.slot ^= 1
-        self.path = OUT / "display" / ("air-a.vdb" if self.slot else "air-b.vdb")
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        transform = vdb.createLinearTransform(self.lattice(grid))
-        fields = (
-            ("density", vdb.FloatGrid(), density),
-            ("temperature", vdb.FloatGrid(), temperature),
-            ("flame", vdb.FloatGrid(), flame),
-            ("color", vdb.Vec3SGrid(), color),
-            ("velocity", vdb.Vec3SGrid(), np.asarray(frame["velocity"], np.float32)),
-        )
-        written = []
-        for name, store, values in fields:
-            store.name = name
-            store.transform = transform
-            accessor = store.getAccessor()
-            if name in ("density", "flame", "color"):
-                ids = np.flatnonzero(density > 0.)
-            else:
-                ids = air
-            coords = self.coordinates(grid.shape, ids)
-            if name == "color":
-                for coord, value in zip(coords, values[ids]):
-                    accessor.setValueOn((int(coord[0]), int(coord[1]), int(coord[2])),
-                                        (float(value[0]), float(value[1]), float(value[2])))
-            elif name == "velocity":
-                for coord, value in zip(coords, values[ids]):
-                    accessor.setValueOn((int(coord[0]), int(coord[1]), int(coord[2])),
-                                        (float(value[0]), float(value[1]), float(value[2])))
-            else:
-                for coord, value in zip(coords, values[ids]):
-                    accessor.setValueOn((int(coord[0]), int(coord[1]), int(coord[2])), float(value))
-            written.append(store)
-        try:
-            written[0].gridClass = vdb.GridClass.FOG_VOLUME
-        except Exception:
-            pass
-        vdb.write(str(self.path), grids=written)
-        self.attach()
-
-    @staticmethod
-    def lattice(grid: Grid) -> list[list[float]]:
-        step = float(grid.step) * MM
-        origin = np.asarray(grid.low, np.float64) * MM
-        return [
-            [step, 0., 0., 0.],
-            [0., step, 0., 0.],
-            [0., 0., step, 0.],
-            [float(origin[0]), float(origin[1]), float(origin[2]), 1.],
-        ]
-
-    @staticmethod
-    def coordinates(shape: np.ndarray, ids: np.ndarray) -> np.ndarray:
-        if not len(ids):
-            return np.empty((0, 3), np.int32)
-        nx, ny, _nz = (int(v) for v in shape)
-        x = ids % nx
-        y = (ids // nx) % ny
-        z = ids // (nx * ny)
-        return np.column_stack((x, y, z))
-
-    def attach(self):
-        if self.object is None:
-            before = set(bpy.data.objects)
-            window = bpy.context.window_manager.windows[0]
-            area = next(item for item in window.screen.areas if item.type == "VIEW_3D")
-            region = next(item for item in area.regions if item.type == "WINDOW")
-            with bpy.context.temp_override(window=window, area=area, region=region):
-                bpy.ops.object.volume_import(filepath=str(self.path))
-            created = [obj for obj in bpy.data.objects if obj not in before and obj.type == "VOLUME"]
-            self.object = created[0]
-            self.object.name = "Air"
-            self.object.location = (0., 0., 0.)
-            self.object.rotation_euler = (0., 0., 0.)
-            self.object.scale = (1., 1., 1.)
-            data = self.object.data
-            data.materials.clear()
-            data.materials.append(self.material)
-            data.display.wireframe_type = "NONE"
-        else:
-            data = self.object.data
-            data.grids.unload()
-            data.filepath = str(self.path)
-        data = self.object.data
-        data.grids.load()
-        if not len(data.grids):
-            raise RuntimeError(data.grids.error_message or "Air volume did not load")
-        data.velocity_grid = "velocity"
-        data.velocity_unit = "SECOND"
-        data.velocity_scale = 1.
-        data.is_sequence = False
-        bpy.context.view_layer.update()
-
-    @staticmethod
-    def stream(velocity: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
-        """Departure from the free stream. Not a stretch of this frame's min and max."""
-        speed = np.linalg.norm(velocity, axis=1)
-        moving = speed >= AIR_QUIET
-        fraction = np.zeros(speed.shape, np.float32)
-        if not np.any(moving):
-            return speed, fraction
-        median = float(np.median(speed[moving]))
-        mean = velocity[moving].mean(axis=0)
-        mean_speed = float(np.linalg.norm(mean))
-        departure = np.abs(speed - median) / max(median, AIR_QUIET)
-        if mean_speed < 1e-8:
-            turn = np.zeros(speed.shape, np.float64)
-        else:
-            direction = velocity / np.maximum(speed, 1e-8)[:, None]
-            alignment = np.clip(direction @ (mean / mean_speed), -1., 1.)
-            turn = (1. - alignment) * 0.5
-        fraction = np.clip(departure + turn, 0., 1.).astype(np.float32)
-        return speed, fraction
-
-    @staticmethod
-    def stretch(values: np.ndarray) -> tuple[np.ndarray, float, float]:
-        low, high = float(values.min()), float(values.max())
-        span = high - low
-        if span <= 1e-8:
-            return np.full(values.shape, 0.5, np.float32), low, high
-        return ((values - low) / span).astype(np.float32), low, high
-
 
 class View:
     def __init__(self, config: Config):
@@ -1884,8 +1442,6 @@ class View:
         self.space.show_region_ui = True
         self.space.overlay.show_overlays = False
         self.space.show_gizmo = False
-        self.arrows = Arrows(config)
-        self.air = None
         self.config = config
         self.bodies = []
 
@@ -1948,7 +1504,7 @@ class View:
         self.area.tag_redraw()
 
     def frame_grid(self, grid: Grid, config: Config):
-        seconds = config.run_seconds / config.render_seconds / config.fps
+        seconds = config.run_seconds / config.fps
         fall = FALL_HALF * config.gravity * seconds * seconds
         low = np.array(grid.low, float) * MM
         high = np.array(grid.high, float) * MM
@@ -2033,9 +1589,6 @@ class View:
                     ids[k] = samples[np.argmin(np.sum((centres - world[k]) ** 2, axis=1))]
             obj.data.attributes["kelvin"].data.foreach_set("value", data["surface"][ids])
             obj.data.update()
-        if self.air is not None:
-            self.air.update(grid, data)
-        self.arrows.update(grid, data)
         self.area.tag_redraw()
 
     def screenshot(self, path: Path):
@@ -2071,65 +1624,6 @@ class View:
         bpy.context.view_layer.update()
         bpy.ops.render.render(write_still=True)
 
-
-# Recording is opt-in. The manifest contains the complete scene declaration,
-# including all parameters needed to display it after the declaration changes.
-def decode_scene(raw: dict) -> Scene:
-    def region(value: dict) -> Region:
-        return Region(**value)
-
-    def item(value: dict) -> Item:
-        value["shape"] = Shape(value["shape"])
-        if value["source"]:
-            value["source"] = Source(**value["source"])
-        return Item(**value)
-
-    env = raw["environment"]
-    for key in ("materials", "replace"):
-        env[key] = tuple(map(region, env[key]))
-    return Scene(raw["name"], Environment(**env), tuple(Material(**m) for m in raw["materials"]),
-                 tuple(map(item, raw["items"])),
-                 tuple(Variant(v["name"], tuple(map(item, v["items"]))) for v in raw["variants"]),
-                 tuple(map(region, raw["regions"])), tuple(raw["wind"]), raw["view"], raw["sun"])
-
-
-class Recording:
-    def __init__(self, spec: Scene, variant: str, config: Config, grid: Grid, calm: bool):
-        self.folder = OUT / "runs" / f"{spec.name}-{variant}-{time.time_ns()}"
-        self.folder.mkdir(parents=True)
-        np.savez_compressed(self.folder / "run.npz", scene=json.dumps(asdict(spec)),
-                            variant=variant, config=json.dumps(asdict(config)), calm=calm,
-                            low=grid.low, shape=grid.shape, step=grid.step)
-        print(f"Recording to {self.folder.relative_to(ROOT)}", flush=True)
-        self._frames = []
-
-    def write(self, frame: int, data: Arrays):
-        alias = ("pose", "void", "owner", "material")
-        held = {key: np.array(value, copy=True) if key in alias else value for key, value in data.items()}
-        self._frames.append((frame, held))
-
-    def close(self):
-        for frame, data in self._frames:
-            np.savez(self.folder / f"{frame:08d}.npz", **data)
-        self._frames.clear()
-
-
-class Replay:
-    def __init__(self, folder: Path):
-        location = project(folder)
-        with np.load(location / "run.npz", allow_pickle=False) as run:
-            self.spec = decode_scene(json.loads(run["scene"].item()))
-            self.variant = str(run["variant"].item())
-            self.config = Config(**json.loads(run["config"].item()))
-            self.calm = bool(run["calm"].item())
-            self.grid = Grid(run["low"], run["shape"], float(run["step"].item()))
-        self.files = sorted(location.glob("[0-9]*.npz"))
-        if not self.files:
-            raise ValueError(f"No recorded frames in {location}")
-
-    def read(self, number: int) -> Arrays:
-        with np.load(self.files[number - 1], allow_pickle=False) as record:
-            return dict(record)
 
 
 class Phase(StrEnum):
@@ -2201,30 +1695,16 @@ class Application:
             self.shaders = FieldLibrary()
         self.args = args
         self.phase = Phase.READY
-        self.replay = Replay(args.replay) if args.replay else None
-        self.recording = None
-        self.pending = False
-        self.earth = False
+        self.earth = True
         self.frame = 0
-        self.rows = []
         self.shots = {}
         for number, path in args.shot_at:
             self.shots.setdefault(int(number), []).append(Path(path))
-        if self.replay:
-            self.config, self.calm = self.replay.config, self.replay.calm
-            scene, variant = self.replay.spec, self.replay.variant
-        else:
-            self.calm = args.calm
-            if args.mesh:
-                self.earth = True
-                self.config = Config(
-                    cell_mm=args.cell, ambient_c=AIR_AMBIENT_C,
-                    arrow_samples=AIR_ARROW_COUNT, arrow_interior=AIR_ARROW_INTERIOR,
-                    arrow_void=HALF, arrow_color=AIR_ARROW_COLOR, arrow_width=AIR_ARROW_WIDTH,
-                    arrow_alpha=AIR_ARROW_ALPHA, arrow_enabled=False)
-                scene, variant = mesh_scene(args.mesh, self.config, args.material, args.temperature), ""
-                SCENES[scene.name] = scene
-        self.last = len(self.replay.files) if self.replay else self.config.end_frame
+        self.calm = args.calm
+        self.config = Config(cell_mm=args.cell, ambient_c=AIR_AMBIENT_C)
+        scene, variant = mesh_scene(args.mesh, self.config, args.material, args.temperature), ""
+        SCENES[scene.name] = scene
+        self.last = self.config.end_frame
         if args.stop_at:
             self.last = min(self.last, args.stop_at)
         world = bpy.context.scene
@@ -2265,148 +1745,88 @@ class Application:
             place(obj, rest(item))
         return tuple(seated)
 
+
     def start(self):
         self.phase = Phase.RUNNING
         self.frame = 1
         self.clock = time.perf_counter()
-        self.started = self.clock
-        if self.replay:
-            self.grid = self.replay.grid
+        self._poses = None
+        self._continued = False
+        local = self.view.local_bounds
+        margin = MESH_MARGIN_MM if self.earth else None
+        sink = EARTH_DEPTH_MM if self.earth else 0.
+        self.grid = Grid.around(self.items, self.config, self.calm, local, margin, sink)
+        print(f"Grid {'x'.join(str(int(v)) for v in self.grid.shape)} at {self.grid.step:g} mm", flush=True)
+        self.motion = Dynamics(self.view, self.items, self.config)
+        if NVIDIA:
+            from nvidia import Solver
+            self.solver = Solver(self.spec, self.items, self.grid, self.config,
+                                 self.view.environment, self.calm, self.view.bodies)
         else:
-            local = self.view.local_bounds
-            margin = MESH_MARGIN_MM if self.earth else None
-            sink = EARTH_DEPTH_MM if self.earth else 0.
-            self.grid = Grid.around(self.items, self.config, self.calm, local, margin, sink)
-            print(f"Grid {'x'.join(str(int(v)) for v in self.grid.shape)} at {self.grid.step:g} mm", flush=True)
-            self.motion = Dynamics(self.view, self.items, self.config)
-            if NVIDIA:
-                from nvidia import Solver
-                self.solver = Solver(self.spec, self.items, self.grid, self.config,
-                                     self.view.environment, self.calm, self.view.bodies)
-            else:
-                from iris import VulkanSolver
-                self.solver = VulkanSolver(self.spec, self.items, self.grid, self.config,
-                                           self.view.environment, self.calm, self.shaders,
-                                           self.view.bodies)
-            if self.args.wall is None or self.args.stop_at:
-                self.solver.wall_end = time.perf_counter() + 1e9
-            else:
-                self.solver.wall_end = self.clock + self.args.wall
-            if self.marching():
-                return
-            if not (NVIDIA and bpy.app.background):
-                self.recording = Recording(self.spec, self.variant, self.config, self.grid, self.calm)
+            from iris import VulkanSolver
+            self.solver = VulkanSolver(self.spec, self.items, self.grid, self.config,
+                                       self.view.environment, self.calm, self.shaders,
+                                       self.view.bodies)
+        if self.args.wall is None or self.args.stop_at:
+            self.solver.wall_end = time.perf_counter() + 1e9
+        else:
+            self.solver.wall_end = self.clock + self.args.wall
+        if self.marching():
+            return
         if not self.spec.view:
             if self.earth or any(item.shape == Shape.MESH for item in self.items):
                 self.view.frame_subject(self.items)
             else:
                 self.view.frame_grid(self.grid, self.config)
-        self.view.air = Air(self.grid)
-        self.view.air.use(self.args.air_map)
         self.view.environment_heat = EnvironmentHeat(
             self.view.environment, self.grid, self.view.materials[self.spec.environment.material],
             self.config.ambient_c + K0)
-        self.samples = [(r.name, self.grid.cells(r.low, r.high)) for r in self.spec.regions]
-        if NVIDIA and bpy.app.background and not self.replay and self.args.wall is not None and not self.args.stop_at:
-            poses = self.motion.advance(self.frame)
-            self.frame = self.solver.burst(poses, self.frame, self.clock + self.args.wall)
+        if NVIDIA and bpy.app.background and self.args.wall is not None and not self.args.stop_at:
+            self._poses = self.motion.advance(self.frame)
+            self.frame = self.solver.burst(self._poses, self.frame, self.clock + self.args.wall)
             self.finish()
-            return
-        self.publish()
 
     def marching(self) -> bool:
-        """A timed wall run stays on the device. It does not record, draw, or print a frame."""
+        """A background wall run stays on the device until the clock ends."""
         solver = getattr(self, "solver", None)
-        return (self.phase == Phase.RUNNING and solver is not None and self.args.wall is not None
-                and not self.args.stop_at and not self.replay and hasattr(solver, "saturate"))
+        return (bpy.app.background and self.phase == Phase.RUNNING and solver is not None
+                and self.args.wall is not None and not self.args.stop_at and hasattr(solver, "saturate"))
 
-    def publish(self):
-        pipelined = False
-        quiet = NVIDIA and bpy.app.background and not self.replay
-        if quiet:
-            if self.pending and self.phase == Phase.RUNNING and not self.expired() and self.frame != self.last:
-                nxt = self.frame + 1
-                opened = time.perf_counter()
-                self.solver.advance(self.motion.advance(nxt), nxt)
-                pipelined = True
-        elif self.replay:
-            bpy.context.scene.frame_set(self.frame)
-            data = self.replay.read(self.frame)
-            self.view.present(self.grid, data)
-            self.measure(data)
+    def solve_slice(self):
+        """One device slice, then one finite read that paints the house. No file and no pause."""
+        if self.frame >= self.last:
+            self.finish()
+            return
+        if self.args.wall is not None and time.perf_counter() >= self.clock + self.args.wall:
+            self.solver.snapshot(self.frame)
+            self.finish()
+            return
+        horizon = time.perf_counter() + SOLVE_SLICE_S
+        if self.args.wall is not None:
+            horizon = min(horizon, self.clock + self.args.wall)
+        if NVIDIA:
+            if self._poses is None:
+                self._poses = self.motion.advance(self.frame)
+            start = self.frame if not self._continued else self.frame + 1
+            self.frame = self.solver.burst(self._poses, start, horizon)
         else:
-            data = self.solver.snapshot(self.frame)
-            self.view.present(self.grid, data)
-            if self.recording:
-                self.recording.write(self.frame, data)
-            self.measure(data)
-        pause = 0. if quiet else self.config.render_seconds
-        self.deadline = time.perf_counter() + pause
-        self.pending = False
-        if pipelined:
-            self.frame = nxt
-            self.started = opened
-            self.pending = True
-
-    def measure(self, data: Arrays):
-        dt = time.perf_counter() - self.started
-        p = data["void"]
-        u = np.linalg.norm(data["velocity"], axis=1)
-        t = data["temperature"] - K0
-        body = data["surface"] - K0
-        volume = (self.grid.step * MM) ** 3
-        seconds = (self.frame - 1) / self.config.fps
-        rows = [f"Frame {self.frame}   {seconds:.3f} s", f"Frame time  {dt:.3f} s",
-                f"Wind  {np.linalg.norm(data['wind']):.2f} m/s",
-                f"Air peak  {u[p > 0].max():.2f} m/s",
-                f"Gas peak  {t[p > 0].max():.1f} °C",
-                f"Surface peak  {body[p < 1].max():.1f} °C",
-                f"Release  {data['power'].sum() * volume / 1000:.3f} kW",
-                f"O₂ used  {data['oxygen_used'].sum() * volume * 1000:.3f} g"]
-        if self.earth:
-            earth_id = self.solver.tables.ids[self.spec.environment.material]
-            ground = (data["material"] == earth_id) & (data["owner"] < 0) & (p < 1.)
-            if ground.any():
-                rows.append(f"{self.spec.environment.material}  {float(body[ground].mean()):.1f} °C")
-            for index, item in enumerate(self.items):
-                owned = data["owner"] == index
-                if owned.any():
-                    rows.append(f"{item.name}  {float(body[owned].mean()):.1f} °C")
-            rows.append(f"Vapor  {float(data['gas'][:, GAS_VAPOR].max()) * 1000.:.1f} g/m³")
-        for item in self.items:
-            if item.source:
-                rows.append(f"{item.name}  {item.source.flow_m3_h:g} m³/h")
-        for name, ids in self.samples:
-            fluid = ids[p[ids] > 0]
-            occupied = ids[p[ids] < 1]
-            rows.append(name)
-            if fluid.size:
-                rows.append(f"  {u[fluid].mean():.2f} m/s   {t[fluid].mean():.1f} °C")
-            if occupied.size:
-                rows.append(f"  Solid  {body[occupied].mean():.1f} °C")
-        self.rows = rows
-        print(" | ".join(rows), flush=True)
-        print(
-            f"Readout wind {np.linalg.norm(data['wind']):.2f} m/s "
-            f"gas {float(t[p > 0].max()):.1f} C "
-            f"surface {float(body[p < 1].max()):.1f} C "
-            f"release {float(data['power'].sum() * volume / 1000):.3f} kW "
-            f"oxygen {float(data['oxygen_used'].sum() * volume * 1000):.3f} g "
-            f"vapor {float(data['gas'][:, GAS_VAPOR].max()):.6f}",
-            flush=True)
+            start = 2 if not self._continued else self.frame + 1
+            self.frame = self.solver.saturate(horizon, start)
+        self._continued = True
+        data = self.solver.snapshot(self.frame)
+        self.view.present(self.grid, data)
+        bpy.context.scene.frame_current = min(self.frame, self.config.end_frame)
+        for number in [n for n in self.shots if n <= self.frame]:
+            for path in self.shots.pop(number):
+                self.view.screenshot(path)
         self.view.ui.tag_redraw()
-
-    def expired(self) -> bool:
-        if self.args.stop_at or self.replay or self.args.wall is None:
-            return False
-        return hasattr(self, "clock") and time.perf_counter() >= self.clock + self.args.wall
+        if (self.frame >= self.last or (self.args.wall is not None
+                                        and time.perf_counter() >= self.clock + self.args.wall)):
+            self.finish()
 
     def finish(self):
         if self.phase == Phase.FINISHED:
             return
-        if self.pending:
-            self.frame -= 1
-            self.pending = False
         self.phase = Phase.PAUSED
         self.view.area.tag_redraw()
         self.phase = Phase.FINISHED
@@ -2421,13 +1841,11 @@ class Application:
             bpy.ops.wm.redraw_timer(type="DRAW_WIN_SWAP", iterations=1)
         elapsed = time.perf_counter() - self.clock
         solver = getattr(self, "solver", None)
-        if NVIDIA and bpy.app.background and not self.replay and solver is not None and solver.done.is_complete:
+        if NVIDIA and bpy.app.background and solver is not None and solver.done.is_complete:
             solver.snapshot(self.frame)
         print(f"Frames {self.frame}", flush=True)
         print("State stayed finite", flush=True)
         print(f"Elapsed {elapsed:.3f} s", flush=True)
-        if self.recording:
-            self.recording.close()
         if solver is not None and len(solver.geo.poses):
             print(f"Body centre {solver.geo.poses[0, :3].tolist()} mm", flush=True)
         self.view.ui.tag_redraw()
@@ -2436,57 +1854,21 @@ class Application:
             bpy.ops.wm.quit_blender()
 
     def tick(self):
-        if self.phase == Phase.FINISHED:
+        if self.phase != Phase.RUNNING:
             return
         if self.marching():
             self.frame = self.solver.saturate(self.clock + self.args.wall)
-            self.pending = False
             self.solver.snapshot(self.frame)
             self.finish()
             return
-        expired = self.expired()
-        if self.pending:
-            if self.solver.done.is_complete:
-                if self.solver.substep == self.solver.steps:
-                    self.publish()
-                    if expired:
-                        self.finish()
-                elif expired:
-                    self.finish()
-                elif self.phase == Phase.RUNNING:
-                    self.solver.batch(self.frame)
-            elif expired:
-                self.finish()
-            return
-        if self.phase == Phase.RUNNING and expired:
-            self.finish()
-            return
-        if self.phase != Phase.RUNNING or time.perf_counter() < self.deadline:
-            return
-        for path in self.shots.pop(self.frame, ()):
-            self.view.screenshot(path)
-        if self.args.shot and self.frame == self.last:
-            self.view.screenshot(self.args.shot)
-        if self.frame == self.last:
-            self.phase = Phase.FINISHED
-            self.view.ui.tag_redraw()
-            if self.args.stop_at:
-                bpy.context.preferences.view.use_save_prompt = False
-                bpy.ops.wm.quit_blender()
-            return
-        self.frame += 1
-        self.started = time.perf_counter()
-        if self.replay:
-            self.publish()
-        else:
-            self.solver.advance(self.motion.advance(self.frame), self.frame)
-            self.pending = True
+        self.solve_slice()
 
     def timer(self) -> float | None:
         with self.view.context():
             self.tick()
         if self.phase != Phase.FINISHED:
-            return self.config.timer_seconds
+            return DRAW_YIELD_S
+
 
 
 class ChooseScene(bpy.types.Operator):
@@ -2521,30 +1903,6 @@ class Playback(bpy.types.Operator):
         APP.view.ui.tag_redraw()
         return {"FINISHED"}
 
-class ToggleVectors(bpy.types.Operator):
-    bl_idname = "forgecad.vectors"
-    bl_label = "Air velocity"
-
-    def execute(self, context):
-        APP.view.arrows.enabled = not APP.view.arrows.enabled
-        APP.view.area.tag_redraw()
-        return {"FINISHED"}
-
-
-class SetAirMap(bpy.types.Operator):
-    bl_idname = "forgecad.air_map"
-    bl_label = "Air map"
-    mode: bpy.props.StringProperty()
-
-    def execute(self, context):
-        air = APP.view.air
-        if air is not None:
-            air.use(self.mode)
-            APP.view.area.tag_redraw()
-            APP.view.ui.tag_redraw()
-        return {"FINISHED"}
-
-
 class Sidebar(bpy.types.Panel):
     bl_idname = "VIEW3D_PT_forgecad"
     bl_label = "Simulation"
@@ -2554,40 +1912,22 @@ class Sidebar(bpy.types.Panel):
 
     def draw(self, context):
         layout = self.layout
-        if APP.phase == Phase.READY and not APP.replay:
-            layout.label(text="Scene")
-            for name in SCENES:
-                op = layout.operator(ChooseScene.bl_idname, text=name, depress=APP.spec.name == name)
-                op.scene_name = name
-            layout.label(text="Variant")
-            for v in APP.spec.variants:
-                op = layout.operator(ChooseScene.bl_idname, text=v.name, depress=v.name == APP.variant)
-                op.scene_name, op.variant = APP.spec.name, v.name
-        else:
-            layout.label(text=f"{APP.spec.name} / {APP.variant}")
+        layout.label(text=f"{APP.spec.name} / {APP.variant}")
         if APP.phase == Phase.FINISHED:
             layout.label(text="Finished")
         else:
             label = {Phase.READY: "Start", Phase.RUNNING: "Pause", Phase.PAUSED: "Resume"}[APP.phase]
             layout.operator(Playback.bl_idname, text=label,
                             icon="PAUSE" if APP.phase == Phase.RUNNING else "PLAY")
-        air = APP.view.air
-        if air is not None:
-            layout.label(text=air.caption)
-            maps = layout.column(align=True)
-            for mode, text in AIR_MAPS:
-                op = maps.operator(SetAirMap.bl_idname, text=text, depress=air.mode == mode)
-                op.mode = mode
-        layout.operator(ToggleVectors.bl_idname, depress=APP.view.arrows.enabled)
-        column = layout.column(align=True)
-        for row in APP.rows:
-            column.label(text=row)
+        solved = (APP.frame - 1) / APP.config.fps if APP.frame else 0.
+        layout.label(text=f"Frame {APP.frame}")
+        layout.label(text=f"Solved {solved:.2f} s")
 
 
 def open_panel():
     APP.view.ui.active_panel_category = Sidebar.bl_category
     APP.view.area.tag_redraw()
-    if APP.args.start or APP.replay:
+    if APP.args.start:
         with APP.view.context():
             bpy.ops.forgecad.playback("EXEC_DEFAULT")
 
@@ -2603,23 +1943,18 @@ def arguments() -> argparse.Namespace:
     parser.add_argument("--shot-at", nargs=2, action="append", default=[], metavar=("FRAME", "PATH"))
     parser.add_argument("--stop-at", type=int)
     parser.add_argument("--wall", type=float, metavar="SECONDS")
-    parser.add_argument("--replay", type=Path)
-    parser.add_argument("--air-map", default="speed", choices=[name for name, _label in AIR_MAPS])
     parser.add_argument("--material", default="Concrete")
     parser.add_argument("--temperature", type=float, default=18.)
     args = parser.parse_args(sys.argv[sys.argv.index("--") + 1:])
-    if bool(args.target) == bool(args.replay):
-        parser.error("Pass an OBJ file or --replay")
-    if args.replay and (args.save or args.variant or args.calm):
-        parser.error("Replay uses the recorded configuration")
+    if not args.target:
+        parser.error("Pass an OBJ file")
     args.mesh = None
-    if args.target:
-        mesh = project(args.target)
-        if mesh.suffix.lower() != ".obj" or not mesh.is_file():
-            parser.error("Pass an OBJ file or a recording")
-        if args.variant:
-            parser.error("An object file has no variant")
-        args.mesh = mesh
+    mesh = project(args.target)
+    if mesh.suffix.lower() != ".obj" or not mesh.is_file():
+        parser.error("Pass an OBJ file")
+    if args.variant:
+        parser.error("An object file has no variant")
+    args.mesh = mesh
     if args.cell <= 0. or not math.isfinite(args.cell) or args.cell >= 400.:
         parser.error("Cell size must be positive, finite, and finer than 400 mm")
     if args.wall is not None and (args.wall <= 0. or not math.isfinite(args.wall)):

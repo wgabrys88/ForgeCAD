@@ -25,8 +25,13 @@ def main():
     if app.args.start or app.replay:
         with app.view.context():
             app.start()
+        if bpy.app.background:
             while app.phase != engine.Phase.FINISHED:
                 app.tick()
+            return
+        # A blocking loop never returns to the window, so the 3D view stays the
+        # startup gray. The timer lets Blender draw between steps.
+        bpy.app.timers.register(app.timer, first_interval=0.)
         return
     bpy.app.timers.register(engine.open_panel, first_interval=.5)
 

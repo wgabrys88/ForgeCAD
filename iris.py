@@ -527,14 +527,14 @@ class VulkanSolver:
 
     def __init__(self, scene: Scene, items: tuple[Item, ...], grid: Grid, config: Config,
                  objects: list[bpy.types.Object], calm: bool, shaders: FieldLibrary,
-                 surfaces=(), local_bounds=()):
+                 bodies=()):
         self.grid, self.config, self.shaders = grid, config, shaders
         self.wind = () if calm else scene.wind
         self.dx, self.dt, self.steps = paces(config, grid, self.wind, items)
         self.scale = self.dx / self.dt
         self.tables = Tables(scene.materials, config)
         static = sample_environment(grid, scene.environment, objects, self.tables)
-        self.geo = Occupancy(grid, items, self.tables, static, self.scale, surfaces, local_bounds)
+        self.geo = Occupancy(grid, items, self.tables, static, self.scale, bodies)
         self.buried = np.zeros((grid.count, 2), np.float64)
         self.buried[:, 1] = self.tables.capacity[static[0]]
         self.done = Ready()
@@ -673,6 +673,7 @@ class VulkanSolver:
         geo = self.geo
         old_cells, old_p, old_poses, old_owner = geo.cells, geo.p, geo.poses, geo.owner
         geo.update(poses, 1. / self.config.fps)
+        poses = geo.poses
         self.upload_geom()
         freed = np.flatnonzero((old_p == 0) & (geo.p > 0))
         if freed.size:
@@ -691,12 +692,7 @@ class VulkanSolver:
                 fuel[new] = self.tables.capacity[geo.mid[new]]
                 continue
             points = (self.grid.centres(new) - now[:3]) @ basis(now) @ basis(before).T + before[:3]
-            sample = self.grid.indices(points)
-            outside = ~np.isin(sample, old)
-            if outside.any():
-                src = self.grid.centres(old)
-                for k in np.flatnonzero(outside):
-                    sample[k] = old[np.argmin(np.sum((src - points[k]) ** 2, axis=1))]
+            sample = nearest_occupied(self.grid, old, points)
             values = previous[sample]
             total = (1. - old_p[old]).astype(float) @ previous[old]
             weight = 1. - geo.p[new]

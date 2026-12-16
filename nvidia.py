@@ -432,7 +432,7 @@ def lattice(config: Config, grid: Grid, keys: tuple[XYZ, ...], items: tuple[Item
 
 class Solver:
     def __init__(self, scene: Scene, items: tuple[Item, ...], grid: Grid, config: Config,
-                 objects: list[bpy.types.Object], calm: bool, surfaces=(), local_bounds=()):
+                 objects: list[bpy.types.Object], calm: bool, bodies=()):
         wp.init()
         wp.set_device("cuda:0")
         self.grid, self.config = grid, config
@@ -441,7 +441,7 @@ class Solver:
         self.scale = self.d.dx / self.d.dt
         self.tables = Tables(scene.materials, config)
         static = sample_environment(grid, scene.environment, objects, self.tables)
-        self.geo = Occupancy(grid, items, self.tables, static, self.scale, surfaces, local_bounds)
+        self.geo = Occupancy(grid, items, self.tables, static, self.scale, bodies)
         self.buried = np.zeros((grid.count, 2), np.float64)
         self.buried[:, 1] = self.tables.capacity[static[0]]
         self.done = wp.Event()
@@ -476,6 +476,7 @@ class Solver:
         geo = self.geo
         old_cells, old_p, old_poses, old_owner = geo.cells, geo.p, geo.poses, geo.owner
         geo.update(poses, 1. / self.config.fps)
+        poses = geo.poses
         freed = np.flatnonzero((old_p == 0) & (geo.p > 0))
         if freed.size:
             wp.launch(expose, len(freed), [self.d, geo.device, wp.array(freed, dtype=int),
@@ -496,12 +497,7 @@ class Solver:
                 fuel[new] = self.tables.capacity[geo.mid[new]]
                 continue
             points = (self.grid.centres(new) - now[:3]) @ basis(now) @ basis(before).T + before[:3]
-            sample = self.grid.indices(points)
-            outside = ~np.isin(sample, old)
-            if outside.any():
-                src = self.grid.centres(old)
-                for k in np.flatnonzero(outside):
-                    sample[k] = old[np.argmin(np.sum((src - points[k]) ** 2, axis=1))]
+            sample = nearest_occupied(self.grid, old, points)
             values = previous[sample]
             total = (1. - old_p[old]).astype(float) @ previous[old]
             weight = 1. - geo.p[new]

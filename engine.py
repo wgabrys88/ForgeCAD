@@ -593,24 +593,82 @@ def port_speed(port: Source) -> float:
     return port.flow_m3_h / (3600 * math.pi * (.5 * MM * port.diameter_mm) ** 2)
 
 
+def nearest_occupied(grid: Grid, occupied: np.ndarray, points: np.ndarray) -> np.ndarray:
+    """Cell of `occupied` nearest each point. A point that already lies in one stays there."""
+    guess = grid.indices(np.asarray(points, np.float64))
+    occupied = np.asarray(occupied, np.int64)
+    member = np.zeros(int(grid.count), np.bool_)
+    member[occupied] = True
+    donor = guess.copy()
+    missing = np.flatnonzero(~member[guess])
+    if missing.size == 0:
+        return donor
+    nx, ny, nz = (int(v) for v in grid.shape)
+    base = guess[missing]
+    bx = (base % nx).astype(np.int32)
+    by = ((base // nx) % ny).astype(np.int32)
+    bz = (base // (nx * ny)).astype(np.int32)
+    unresolved = np.ones(missing.size, np.bool_)
+    chosen = np.full(missing.size, int(occupied[0]), np.int64)
+    for radius in range(1, 31):
+        axis = np.arange(-radius, radius + 1, dtype=np.int32)
+        ox, oy, oz = np.meshgrid(axis, axis, axis, indexing="ij")
+        ox, oy, oz = ox.ravel(), oy.ravel(), oz.ravel()
+        shell = np.maximum(np.maximum(np.abs(ox), np.abs(oy)), np.abs(oz)) == radius
+        ox, oy, oz = ox[shell], oy[shell], oz[shell]
+        still = np.flatnonzero(unresolved)
+        if still.size == 0:
+            break
+        for start in range(0, still.size, 2048):
+            part = still[start:start + 2048]
+            x = bx[part, None] + ox
+            y = by[part, None] + oy
+            z = bz[part, None] + oz
+            valid = (x >= 0) & (x < nx) & (y >= 0) & (y < ny) & (z >= 0) & (z < nz)
+            linear = np.where(valid, x + nx * (y + ny * z), 0).astype(np.int64)
+            hit = np.where(valid, member[linear], False)
+            found = hit.any(axis=1)
+            if not found.any():
+                continue
+            pick = hit.argmax(axis=1)
+            rows = np.flatnonzero(found)
+            chosen[part[rows]] = linear[rows, pick[rows]]
+            unresolved[part[rows]] = False
+        if not unresolved.any():
+            break
+    donor[missing] = chosen
+    return donor
+
+
+def live_mesh(obj: bpy.types.Object) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """The object in bpy is the body: world vertices in mm, triangles, and pose."""
+    evaluated = obj.evaluated_get(bpy.context.evaluated_depsgraph_get())
+    mesh = evaluated.to_mesh()
+    try:
+        coords = np.empty((len(mesh.vertices), 3), np.float32)
+        mesh.vertices.foreach_get("co", coords.ravel())
+        matrix = np.array(evaluated.matrix_world)
+        world = (coords.reshape(-1, 3) @ matrix[:3, :3].T + matrix[:3, 3]) / MM
+        mesh.calc_loop_triangles()
+        triangles = np.empty((len(mesh.loop_triangles), 3), np.int32)
+        mesh.loop_triangles.foreach_get("vertices", triangles.ravel())
+    finally:
+        evaluated.to_mesh_clear()
+    pose = np.array((*(evaluated.matrix_world.translation / MM), *evaluated.matrix_world.to_quaternion()), float)
+    return world, triangles.reshape(-1, 3), pose
+
+
 class Occupancy:
-    """Static cut cells and a sparse set of moving material samples."""
+    """Cut cells taken from the current Blender meshes, plus the other bodies."""
 
     def __init__(self, grid: Grid, items: tuple[Item, ...], tables: Tables,
-                 background: tuple[np.ndarray, np.ndarray], scale: float, surfaces=(), local_bounds=()):
+                 background: tuple[np.ndarray, np.ndarray], scale: float, bodies=()):
         self.grid, self.items, self.db = grid, items, tables
         self.background, self.scale = background, scale
-        self.local_bounds = local_bounds
+        self.bodies = tuple(bodies)
         self.ports = [(item.source, next(i for i, target in enumerate(items)
                                        if target.name == item.source.outlet))
                       for item in items if item.source]
-        self.bvhs = []
-        for index, item in enumerate(items):
-            if item.shape != Shape.MESH:
-                self.bvhs.append(None)
-                continue
-            verts, polygons = surfaces[index]
-            self.bvhs.append(BVHTree.FromPolygons(np.asarray(verts).tolist(), polygons))
         self.device = None
         if NVIDIA:
             from nvidia import bind_geometry
@@ -619,9 +677,6 @@ class Occupancy:
         self.update(self.poses, 1.)
 
     def coverage(self, item: Item, pose: np.ndarray, index: int = 0) -> tuple[np.ndarray, np.ndarray]:
-        local = self.local_bounds[index] if index < len(self.local_bounds) else None
-        if item.shape == Shape.MESH:
-            return self.mesh_coverage(index, pose, local)
         ids = self.grid.cells(*bounds(item, pose))
         centres = self.grid.centres(ids)
         rot = basis(pose)
@@ -647,19 +702,16 @@ class Occupancy:
         share = entry.mean(1)
         return ids[share > 0], share[share > 0]
 
-    def mesh_coverage(self, index: int, pose: np.ndarray, local) -> tuple[np.ndarray, np.ndarray]:
-        item = self.items[index]
-        ids = self.grid.cells(*bounds(item, pose, local))
+    def mesh_coverage(self, bvh, low: np.ndarray, high: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        ids = self.grid.cells(tuple(low.tolist()), tuple(high.tolist()))
         if not ids.size:
             return ids, np.empty(0, np.float32)
         centres = self.grid.centres(ids)
-        rot = basis(pose)
         step = float(self.grid.step)
-        offsets = ((np.indices((SUBCELL, SUBCELL, SUBCELL)).reshape(3, -1).T - 1.) * (step / SUBCELL)) @ rot
-        local_centres = (centres - pose[:3]) @ rot
+        offsets = (np.indices((SUBCELL, SUBCELL, SUBCELL)).reshape(3, -1).T - 1.) * (step / SUBCELL)
         far = float(np.linalg.norm(self.grid.shape)) * step
-        share = np.array([cell_fraction(self.bvhs[index], centre, offsets, step, far, False, far)
-                          for centre in local_centres], np.float32)
+        share = np.array([cell_fraction(bvh, centre, offsets, step, far, False, far)
+                          for centre in centres], np.float32)
         keep = share > 0
         return ids[keep], share[keep]
 
@@ -691,13 +743,36 @@ class Occupancy:
 
     def update(self, poses: np.ndarray, dt: float):
         n = self.grid.count
+        poses = np.array(poses, float, copy=True)
+        bpy.context.view_layer.update()
+        live = []
+        for index, item in enumerate(self.items):
+            if item.shape != Shape.MESH:
+                live.append(None)
+                continue
+            if index >= len(self.bodies):
+                raise RuntimeError(f"No Blender object for {item.name}")
+            world, triangles, pose = live_mesh(self.bodies[index])
+            poses[index] = pose
+            if world.size == 0 or triangles.size == 0:
+                live.append(None)
+                continue
+            polygons = [tuple(int(vertex) for vertex in face) for face in triangles]
+            live.append((BVHTree.FromPolygons(world.tolist(), polygons), world.min(0), world.max(0)))
         self.mid, self.p = (a.copy() for a in self.background)
         self.owner = np.full(n, -1, np.int32)
         self.wall = np.zeros((n, 3), np.float32)
         jet = np.zeros_like(self.wall)
         self.cells = []
         for i, (item, old, pose) in enumerate(zip(self.items, self.poses, poses)):
-            ids, share = self.coverage(item, pose, i)
+            if item.shape == Shape.MESH:
+                if live[i] is None:
+                    ids, share = np.empty(0, np.int64), np.empty(0, np.float32)
+                else:
+                    bvh, low, high = live[i]
+                    ids, share = self.mesh_coverage(bvh, low, high)
+            else:
+                ids, share = self.coverage(item, pose, i)
             material = self.db.ids[item.material]
             # A contact cell belongs to the greater occupied fraction.
             keep = share >= 1. - self.p[ids]
@@ -1477,7 +1552,7 @@ class View:
             bpy.data.objects.remove(body, do_unlink=True)
             bpy.data.meshes.remove(mesh)
         self.bodies, self.masses, self.vertices = [], [], []
-        self.surfaces, self.local_bounds = [], []
+        self.local_bounds = []
         for item in items:
             material, shader = self.materials[item.material]
             mesh, volume = body_mesh(item)
@@ -1492,11 +1567,8 @@ class View:
             local = coords / MM
             self.vertices.append(local)
             if item.shape == Shape.MESH:
-                polygons = [tuple(int(index) for index in polygon.vertices) for polygon in mesh.polygons]
-                self.surfaces.append((local.copy(), polygons))
                 self.local_bounds.append((local.min(0), local.max(0)))
             else:
-                self.surfaces.append(None)
                 self.local_bounds.append(None)
             attr = mesh.attributes.new("kelvin", "FLOAT", "POINT")
             attr.data.foreach_set("value", np.full(len(coords), item.initial_c + K0, np.float32))
@@ -1805,12 +1877,12 @@ class Application:
             if NVIDIA:
                 from nvidia import Solver
                 self.solver = Solver(self.spec, self.items, self.grid, self.config,
-                                     self.view.environment, self.calm, self.view.surfaces, local)
+                                     self.view.environment, self.calm, self.view.bodies)
             else:
                 from iris import VulkanSolver
                 self.solver = VulkanSolver(self.spec, self.items, self.grid, self.config,
                                            self.view.environment, self.calm, self.shaders,
-                                           self.view.surfaces, local)
+                                           self.view.bodies)
             self.solver.wall_end = self.clock + self.config.run_seconds
             if self.args.stop_at:
                 self.solver.wall_end = time.perf_counter() + 1e9

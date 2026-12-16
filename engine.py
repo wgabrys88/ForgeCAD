@@ -2284,6 +2284,8 @@ class Application:
                 self.solver.wall_end = time.perf_counter() + 1e9
             else:
                 self.solver.wall_end = self.clock + self.args.wall
+            if self.marching():
+                return
             self.recording = Recording(self.spec, self.variant, self.config, self.grid, self.calm)
         if not self.spec.view:
             if self.earth or any(item.shape == Shape.MESH for item in self.items):
@@ -2297,6 +2299,12 @@ class Application:
             self.config.ambient_c + K0)
         self.samples = [(r.name, self.grid.cells(r.low, r.high)) for r in self.spec.regions]
         self.publish()
+
+    def marching(self) -> bool:
+        """A timed wall run stays on the device. It does not record, draw, or print a frame."""
+        solver = getattr(self, "solver", None)
+        return (self.phase == Phase.RUNNING and solver is not None and self.args.wall is not None
+                and not self.args.stop_at and not self.replay and hasattr(solver, "saturate"))
 
     def publish(self):
         if self.replay:
@@ -2396,12 +2404,10 @@ class Application:
     def tick(self):
         if self.phase == Phase.FINISHED:
             return
-        solver = getattr(self, "solver", None)
-        if (solver is not None and self.args.wall is not None and not self.replay
-                and self.phase == Phase.RUNNING and hasattr(solver, "saturate")):
-            self.frame = solver.saturate(self.clock + self.args.wall)
+        if self.marching():
+            self.frame = self.solver.saturate(self.clock + self.args.wall)
             self.pending = False
-            self.publish()
+            self.solver.snapshot(self.frame)
             self.finish()
             return
         expired = self.expired()

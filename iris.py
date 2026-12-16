@@ -936,7 +936,6 @@ class VulkanSolver:
         completed = 1
         frame = 2
         each = None
-        reported = 0.
         while time.perf_counter() < wall_end:
             remain = wall_end - time.perf_counter()
             per = 1
@@ -944,15 +943,9 @@ class VulkanSolver:
                 per = max(1, min(96, int(0.30 / each), int(remain / each)))
             started = time.perf_counter()
             self.march(frame, per)
-            dt = max(time.perf_counter() - started, 1e-6)
-            each = dt / per
+            each = max(time.perf_counter() - started, 1e-6) / per
             completed = frame + per - 1
             frame += per
-            now = time.perf_counter()
-            if now - reported >= 1. or completed <= 3:
-                print(f"Frame {completed}   {(completed - 1) / self.config.fps:.3f} s | "
-                      f"Chunk {per} in {dt:.3f} s", flush=True)
-                reported = now
         self.substep = self.steps
         return completed
 

@@ -2101,9 +2101,17 @@ class Recording:
                             variant=variant, config=json.dumps(asdict(config)), calm=calm,
                             low=grid.low, shape=grid.shape, step=grid.step)
         print(f"Recording to {self.folder.relative_to(ROOT)}", flush=True)
+        self._frames = []
 
     def write(self, frame: int, data: Arrays):
-        np.savez_compressed(self.folder / f"{frame:08d}.npz", **data)
+        alias = ("pose", "void", "owner", "material")
+        held = {key: np.array(value, copy=True) if key in alias else value for key, value in data.items()}
+        self._frames.append((frame, held))
+
+    def close(self):
+        for frame, data in self._frames:
+            np.savez(self.folder / f"{frame:08d}.npz", **data)
+        self._frames.clear()
 
 
 class Replay:
@@ -2284,7 +2292,10 @@ class Application:
                 self.solver.wall_end = time.perf_counter() + 1e9
             else:
                 self.solver.wall_end = self.clock + self.args.wall
-            self.recording = Recording(self.spec, self.variant, self.config, self.grid, self.calm)
+            if self.marching():
+                return
+            if not (NVIDIA and bpy.app.background):
+                self.recording = Recording(self.spec, self.variant, self.config, self.grid, self.calm)
         if not self.spec.view:
             if self.earth or any(item.shape == Shape.MESH for item in self.items):
                 self.view.frame_subject(self.items)
@@ -2296,20 +2307,46 @@ class Application:
             self.view.environment, self.grid, self.view.materials[self.spec.environment.material],
             self.config.ambient_c + K0)
         self.samples = [(r.name, self.grid.cells(r.low, r.high)) for r in self.spec.regions]
+        if NVIDIA and bpy.app.background and not self.replay and self.args.wall is not None and not self.args.stop_at:
+            poses = self.motion.advance(self.frame)
+            self.frame = self.solver.burst(poses, self.frame, self.clock + self.args.wall)
+            self.finish()
+            return
         self.publish()
 
+    def marching(self) -> bool:
+        """A timed wall run stays on the device. It does not record, draw, or print a frame."""
+        solver = getattr(self, "solver", None)
+        return (self.phase == Phase.RUNNING and solver is not None and self.args.wall is not None
+                and not self.args.stop_at and not self.replay and hasattr(solver, "saturate"))
+
     def publish(self):
-        if self.replay:
+        pipelined = False
+        quiet = NVIDIA and bpy.app.background and not self.replay
+        if quiet:
+            if self.pending and self.phase == Phase.RUNNING and not self.expired() and self.frame != self.last:
+                nxt = self.frame + 1
+                opened = time.perf_counter()
+                self.solver.advance(self.motion.advance(nxt), nxt)
+                pipelined = True
+        elif self.replay:
             bpy.context.scene.frame_set(self.frame)
             data = self.replay.read(self.frame)
+            self.view.present(self.grid, data)
+            self.measure(data)
         else:
             data = self.solver.snapshot(self.frame)
-        self.view.present(self.grid, data)
-        if self.recording:
-            self.recording.write(self.frame, data)
-        self.measure(data)
-        self.deadline = time.perf_counter() + self.config.render_seconds
+            self.view.present(self.grid, data)
+            if self.recording:
+                self.recording.write(self.frame, data)
+            self.measure(data)
+        pause = 0. if quiet else self.config.render_seconds
+        self.deadline = time.perf_counter() + pause
         self.pending = False
+        if pipelined:
+            self.frame = nxt
+            self.started = opened
+            self.pending = True
 
     def measure(self, data: Arrays):
         dt = time.perf_counter() - self.started
@@ -2382,10 +2419,15 @@ class Application:
             self.view.screenshot(self.args.shot)
         elif not bpy.app.background:
             bpy.ops.wm.redraw_timer(type="DRAW_WIN_SWAP", iterations=1)
+        elapsed = time.perf_counter() - self.clock
+        solver = getattr(self, "solver", None)
+        if NVIDIA and bpy.app.background and not self.replay and solver is not None and solver.done.is_complete:
+            solver.snapshot(self.frame)
         print(f"Frames {self.frame}", flush=True)
         print("State stayed finite", flush=True)
-        print(f"Elapsed {time.perf_counter() - self.clock:.3f} s", flush=True)
-        solver = getattr(self, "solver", None)
+        print(f"Elapsed {elapsed:.3f} s", flush=True)
+        if self.recording:
+            self.recording.close()
         if solver is not None and len(solver.geo.poses):
             print(f"Body centre {solver.geo.poses[0, :3].tolist()} mm", flush=True)
         self.view.ui.tag_redraw()
@@ -2395,6 +2437,12 @@ class Application:
 
     def tick(self):
         if self.phase == Phase.FINISHED:
+            return
+        if self.marching():
+            self.frame = self.solver.saturate(self.clock + self.args.wall)
+            self.pending = False
+            self.solver.snapshot(self.frame)
+            self.finish()
             return
         expired = self.expired()
         if self.pending:

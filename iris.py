@@ -1,4 +1,11 @@
-"""Iris Xe path. Blender Vulkan compute. Do not import this on NVIDIA."""
+"""Iris Xe path. Blender Vulkan compute. Do not import this on NVIDIA.
+
+One resident march runs every lattice stage back to back. Python does not
+re-enter between substeps, so the GPU stays busy for the whole dispatch.
+"""
+
+# Workgroups that barrier together. Iris Xe kept 80 of these resident.
+MARCH_GROUPS = 64
 
 import time
 
@@ -143,27 +150,50 @@ class Uniform:
         self.gpu.update(self.block())
 
 
+class IntBuffer:
+    def __init__(self, count: int):
+        self.host = np.zeros(count, np.int32)
+        self.gpu = gpu.types.GPUStorageBuf(self.block())
+
+    def block(self):
+        return gpu.types.Buffer("INT", (self.host.size,), self.host)
+
+    def upload(self):
+        self.gpu.update(self.block())
+
+    def download(self) -> np.ndarray:
+        raw = memoryview(self.gpu.read()).tobytes()
+        if len(raw) != self.host.nbytes:
+            raise RuntimeError(f"Readback is {len(raw)} bytes, expected {self.host.nbytes}")
+        return np.frombuffer(raw, np.int32).copy()
+
+
 class Program:
-    def __init__(self, source: str, names: tuple[str, ...]):
+    def __init__(self, source: str, names: tuple[str, ...], kinds: dict[str, str] | None = None):
         info = gpu.types.GPUShaderCreateInfo()
         info.typedef_source(DOMAIN_GLSL)
         info.uniform_buf(0, "Domain", "domain")
+        kinds = kinds or {}
         for slot, name in enumerate(names, start=1):
-            info.storage_buf(slot, "float", f"{name}[]", qualifiers={"READ", "WRITE"})
+            info.storage_buf(slot, kinds.get(name, "float"), f"{name}[]", qualifiers={"READ", "WRITE"})
         info.local_group_size(WORKGROUP, 1, 1)
         loads = "".join(LOAD[name] for name in names if name in LOAD)
         info.compute_source(COMMON + loads + source)
         self.shader = gpu.shader.create_from_info(info)
         self.names = names
 
-    def dispatch(self, threads: int, uniform: Uniform, bound: dict[str, FieldBuffer]):
-        if threads <= 0:
+    def dispatch(self, threads: int, uniform: Uniform, bound: dict, groups: int | None = None):
+        if groups is None:
+            if threads <= 0:
+                return
+            groups = (threads + WORKGROUP - 1) // WORKGROUP
+        elif groups <= 0:
             return
         self.shader.bind()
         self.shader.uniform_block("domain", uniform.gpu)
         for name in self.names:
             self.shader.storage_block(name, bound[name].gpu)
-        gpu.compute.dispatch(self.shader, (threads + WORKGROUP - 1) // WORKGROUP, 1, 1)
+        gpu.compute.dispatch(self.shader, groups, 1, 1)
 
 
 class FieldLibrary:
@@ -194,18 +224,212 @@ void main() {
     population[q * domain.n.w + i] = equilibrium(vec3(dir_of(q)), v, weight_of(q));
 }
 """, ("wall", "velocity", "population", "freed"))
-        self.flow = Program("""
+        march_names = ("porosity", "material", "wall", "jet", "velocity", "prior", "gas", "updated",
+                       "cell", "population", "streamed", "curves", "pace", "wind_keys", "sync")
+        self.temperatures = Program("""
+vec3 properties(int m, float enthalpy) {
+  float x = enthalpy / domain.surface[m].w;
+  int k = clamp(int(x), 0, int(domain.transfer.w));
+  float blend = x - float(k);
+  int base = (m * int(domain.transfer.z) + k) * 3;
+  return mix(vec3(curves[base], curves[base + 1], curves[base + 2]),
+             vec3(curves[base + 3], curves[base + 4], curves[base + 5]), blend);
+}
+
+void temperature_from(int i, vec4 g) {
+  vec3 gas_row = properties(0, g.x);
+  vec3 solid_row = properties(int(material[i] + 0.5), cell[i * STATE_STRIDE + S_SOLID]);
+  cell[i * STATE_STRIDE + S_GT] = gas_row.x;
+  cell[i * STATE_STRIDE + S_GK] = gas_row.y;
+  cell[i * STATE_STRIDE + S_GCP] = gas_row.z;
+  cell[i * STATE_STRIDE + S_ST] = solid_row.x;
+  cell[i * STATE_STRIDE + S_SK] = solid_row.y;
+  cell[i * STATE_STRIDE + S_SCP] = solid_row.z;
+}
+
 void main() {
   uint gid = gl_GlobalInvocationID.x;
   if (!live(gid)) return;
   int i = int(gid);
+  int b = i * GAS_STRIDE;
+  temperature_from(i, vec4(gas[b], gas[b + 1], gas[b + 2], gas[b + 3]));
+}
+""", ("material", "gas", "cell", "curves"))
+        self.march = Program(DEVOL + """
+vec3 properties(int m, float enthalpy) {
+  float x = enthalpy / domain.surface[m].w;
+  int k = clamp(int(x), 0, int(domain.transfer.w));
+  float blend = x - float(k);
+  int base = (m * int(domain.transfer.z) + k) * 3;
+  return mix(vec3(curves[base], curves[base + 1], curves[base + 2]),
+             vec3(curves[base + 3], curves[base + 4], curves[base + 5]), blend);
+}
+
+void device_barrier() {
+  int groups = int(gl_NumWorkGroups.x);
+  memoryBarrierBuffer();
+  barrier();
+  if (gl_LocalInvocationID.x == 0u) {
+    int slot = 4 + int(gl_WorkGroupID.x);
+    int s = sync[slot] ^ 1;
+    sync[slot] = s;
+    int mine = atomicAdd(sync[0], 1);
+    if (mine == groups - 1) {
+      atomicExchange(sync[0], 0);
+      atomicExchange(sync[1], s);
+    } else {
+      int spins = 0;
+      while (atomicAdd(sync[1], 0) != s && spins < 1000000) spins++;
+      if (spins >= 1000000) atomicExchange(sync[3], 1);
+    }
+  }
+  barrier();
+  memoryBarrierBuffer();
+}
+
+vec3 wind_of(float seconds) {
+  int n = int(pace[4] + 0.5);
+  vec3 w = vec3(0.0);
+  if (n > 1) {
+    float period = wind_keys[(n - 1) * 3];
+    float t = mod(seconds, period);
+    for (int k = 0; k < 7; k++) {
+      if (k + 1 >= n) break;
+      float t0 = wind_keys[k * 3];
+      float t1 = wind_keys[(k + 1) * 3];
+      if (t < t1 || k + 2 >= n) {
+        float span = max(t1 - t0, 1e-6);
+        float f = 0.5 - 0.5 * cos(3.14159265 * (t - t0) / span);
+        float speed = mix(wind_keys[k * 3 + 1], wind_keys[(k + 1) * 3 + 1], f);
+        float delta = mod(wind_keys[(k + 1) * 3 + 2] - wind_keys[k * 3 + 2] + 540.0, 360.0) - 180.0;
+        float angle = radians(wind_keys[k * 3 + 2] + f * delta);
+        w = speed * vec3(cos(angle), sin(angle), 0.0);
+        break;
+      }
+    }
+  }
+  return w * domain.timing.y / domain.timing.x;
+}
+
+float pop_src(int q, int i, int step) {
+  int index = q * domain.n.w + i;
+  if ((step & 1) == 0) return population[index];
+  return streamed[index];
+}
+
+void store_pop(int q, int i, int step, float val) {
+  int index = q * domain.n.w + i;
+  if ((step & 1) == 0) streamed[index] = val;
+  else population[index] = val;
+}
+
+vec3 vel_src(int i, int step) {
+  if ((step & 1) == 0) return vel3(i);
+  return prior3(i);
+}
+
+vec3 vel_written(int i, int step) {
+  if ((step & 1) == 0) return prior3(i);
+  return vel3(i);
+}
+
+void store_vel(int i, int step, vec3 v, int write_rho, float rho) {
+  int b = i * VEL_STRIDE;
+  if ((step & 1) == 0) {
+    prior[b] = v.x;
+    prior[b + 1] = v.y;
+    prior[b + 2] = v.z;
+    if (write_rho != 0) prior[b + 3] = rho;
+  } else {
+    velocity[b] = v.x;
+    velocity[b + 1] = v.y;
+    velocity[b + 2] = v.z;
+    if (write_rho != 0) velocity[b + 3] = rho;
+  }
+}
+
+vec4 gas_src(int i, int step) {
+  int b = i * GAS_STRIDE;
+  if ((step & 1) == 0) return vec4(gas[b], gas[b + 1], gas[b + 2], gas[b + 3]);
+  return vec4(updated[b], updated[b + 1], updated[b + 2], updated[b + 3]);
+}
+
+vec4 gas_written(int i, int step) {
+  int b = i * GAS_STRIDE;
+  if ((step & 1) == 0) return vec4(updated[b], updated[b + 1], updated[b + 2], updated[b + 3]);
+  return vec4(gas[b], gas[b + 1], gas[b + 2], gas[b + 3]);
+}
+
+void store_gas(int i, int step, vec4 g) {
+  int b = i * GAS_STRIDE;
+  if ((step & 1) == 0) {
+    updated[b] = g.x;
+    updated[b + 1] = g.y;
+    updated[b + 2] = g.z;
+    updated[b + 3] = g.w;
+  } else {
+    gas[b] = g.x;
+    gas[b + 1] = g.y;
+    gas[b + 2] = g.z;
+    gas[b + 3] = g.w;
+  }
+}
+
+void temperature_from(int i, vec4 g) {
+  vec3 gas_row = properties(0, g.x);
+  vec3 solid_row = properties(int(material[i] + 0.5), cell[i * STATE_STRIDE + S_SOLID]);
+  cell[i * STATE_STRIDE + S_GT] = gas_row.x;
+  cell[i * STATE_STRIDE + S_GK] = gas_row.y;
+  cell[i * STATE_STRIDE + S_GCP] = gas_row.z;
+  cell[i * STATE_STRIDE + S_ST] = solid_row.x;
+  cell[i * STATE_STRIDE + S_SK] = solid_row.y;
+  cell[i * STATE_STRIDE + S_SCP] = solid_row.z;
+}
+
+float moisture_of(int j) {
+  if (porosity[j] != 0.0) return 0.0;
+  vec4 law = domain.chemistry[int(material[j] + 0.5)];
+  if (law.z != 0.0 || law.w <= 0.0) return 0.0;
+  return law.w * domain.timing.y / float(FACE_COUNT);
+}
+
+void radiate_cell(int i) {
+  float p = porosity[i];
+  if (p == 1.0) return;
+  ivec3 x = cell_of(i);
+  int m = int(material[i] + 0.5);
+  float e = domain.surface[m].x;
+  if (e == 0.0) return;
+  float local = fourth(cell[i * STATE_STRIDE + S_ST]);
+  float flux = 0.0;
+  for (int q = 1; q <= FACE_COUNT; q++) {
+    ivec3 ray = dir_of(q);
+    ivec3 cursor = x + ray;
+    int j = addr(cursor);
+    if (j < 0 || porosity[j] == 1.0) {
+      while (j >= 0) {
+        if (porosity[j] < 1.0) break;
+        cursor += ray;
+        j = addr(cursor);
+      }
+      float remote = fourth(domain.air.x);
+      float eff = e * (1.0 - p);
+      if (j >= 0) {
+        float other = domain.surface[int(material[j] + 0.5)].x;
+        eff = (1.0 - max(p, porosity[j])) / (1.0 / e + 1.0 / other - 1.0);
+        remote = fourth(cell[j * STATE_STRIDE + S_ST]);
+      }
+      flux += eff * (remote - local);
+    }
+  }
+  cell[i * STATE_STRIDE + S_RADIATION] = domain.moment.w * flux / domain.timing.x;
+}
+
+void flow_cell(int i, int step, vec3 breeze) {
   int count = domain.n.w;
   float p = porosity[i];
   if (p == 0.0) {
-    vec3 v = wall3(i);
-    velocity[i * VEL_STRIDE] = v.x;
-    velocity[i * VEL_STRIDE + 1] = v.y;
-    velocity[i * VEL_STRIDE + 2] = v.z;
+    store_vel(i, step, wall3(i), 0, 0.0);
     return;
   }
   ivec3 pos = cell_of(i);
@@ -221,24 +445,22 @@ void main() {
     int j = addr(src);
     float val = 0.0;
     if (j < 0) {
-      vec3 wind = domain.wind.xyz;
-      vec3 prior = prior3(i);
+      vec3 prior = vel_src(i, step);
       vec3 outward = vec3(0.0);
       bool wind_in = false;
-      if (src.x < 0) { outward.x = -1.0; wind_in = wind_in || wind.x > 0.0; }
-      else if (src.x >= domain.n.x) { outward.x = 1.0; wind_in = wind_in || wind.x < 0.0; }
-      if (src.y < 0) { outward.y = -1.0; wind_in = wind_in || wind.y > 0.0; }
-      else if (src.y >= domain.n.y) { outward.y = 1.0; wind_in = wind_in || wind.y < 0.0; }
-      if (src.z < 0) { outward.z = -1.0; wind_in = wind_in || wind.z > 0.0; }
-      else if (src.z >= domain.n.z) { outward.z = 1.0; wind_in = wind_in || wind.z < 0.0; }
-      // A still lid has no vertical wind, so it was fed its own downdraft.
-      vec3 boundary = (wind_in || dot(prior, outward) <= 0.0) ? wind : prior;
+      if (src.x < 0) { outward.x = -1.0; wind_in = wind_in || breeze.x > 0.0; }
+      else if (src.x >= domain.n.x) { outward.x = 1.0; wind_in = wind_in || breeze.x < 0.0; }
+      if (src.y < 0) { outward.y = -1.0; wind_in = wind_in || breeze.y > 0.0; }
+      else if (src.y >= domain.n.y) { outward.y = 1.0; wind_in = wind_in || breeze.y < 0.0; }
+      if (src.z < 0) { outward.z = -1.0; wind_in = wind_in || breeze.z > 0.0; }
+      else if (src.z >= domain.n.z) { outward.z = 1.0; wind_in = wind_in || breeze.z < 0.0; }
+      vec3 boundary = (wind_in || dot(prior, outward) <= 0.0) ? breeze : prior;
       val = equilibrium(e, boundary, w);
     } else if (porosity[j] == 0.0) {
       int reverse = q + 2 * (q % 2) - 1;
-      val = max(0.0, population[reverse * count + i] + domain.flow.x * w * dot(e, wall3(j)));
+      val = max(0.0, pop_src(reverse, i, step) + domain.flow.x * w * dot(e, wall3(j)));
     } else {
-      val = population[q * count + j];
+      val = pop_src(q, j, step);
     }
     rho += val;
     momentum += val * e;
@@ -277,10 +499,7 @@ void main() {
     rho = 1.0;
     relaxation = 0.0;
   }
-  velocity[i * VEL_STRIDE] = target.x;
-  velocity[i * VEL_STRIDE + 1] = target.y;
-  velocity[i * VEL_STRIDE + 2] = target.z;
-  velocity[i * VEL_STRIDE + 3] = rho;
+  store_vel(i, step, target, 1, rho);
   float factor = 1.0;
   float delta[Q_COUNT];
   for (int q = 0; q < Q_COUNT; q++) {
@@ -293,21 +512,10 @@ void main() {
       factor = min(factor, -domain.porous.w * rho * equilibrium(e, target, weight_of(q)) / dq);
   }
   for (int q = 0; q < Q_COUNT; q++)
-    streamed[q * count + i] = rho * equilibrium(vec3(dir_of(q)), target, weight_of(q)) + factor * delta[q];
-}
-""", ("porosity", "material", "wall", "jet", "velocity", "prior", "cell", "population", "streamed"))
-        self.vapor = Program(DEVOL + """
-float moisture_of(int j) {
-  if (porosity[j] != 0.0) return 0.0;
-  vec4 law = domain.chemistry[int(material[j] + 0.5)];
-  if (law.z != 0.0 || law.w <= 0.0) return 0.0;
-  return law.w * domain.timing.y / float(FACE_COUNT);
+    store_pop(q, i, step, rho * equilibrium(vec3(dir_of(q)), target, weight_of(q)) + factor * delta[q]);
 }
 
-void main() {
-  uint gid = gl_GlobalInvocationID.x;
-  if (!live(gid)) return;
-  int i = int(gid);
+void vapor_cell(int i) {
   if (porosity[i] <= 0.0) return;
   ivec3 pos = cell_of(i);
   float added = 0.0;
@@ -322,12 +530,8 @@ void main() {
   cell[i * STATE_STRIDE + S_VAPOR] += added;
   cell[i * STATE_STRIDE + S_STEAM] += moist;
 }
-""", ("porosity", "material", "cell"))
-        self.fuel = Program(DEVOL + """
-void main() {
-  uint gid = gl_GlobalInvocationID.x;
-  if (!live(gid)) return;
-  int i = int(gid);
+
+void fuel_cell(int i) {
   float amount = release_of(i);
   if (amount == 0.0) return;
   ivec3 pos = cell_of(i);
@@ -338,15 +542,11 @@ void main() {
   }
   cell[i * STATE_STRIDE + S_FUEL] -= amount * float(exposed);
 }
-""", ("porosity", "material", "cell"))
-        self.exchange = Program("""
-void main() {
-  uint gid = gl_GlobalInvocationID.x;
-  if (!live(gid)) return;
-  int i = int(gid);
+
+void exchange_cell(int i, int step) {
   float p = porosity[i];
   ivec3 pos = cell_of(i);
-  vec4 g = gas4(i);
+  vec4 g = gas_src(i, step);
   vec3 fluid = vec3(cell[i * STATE_STRIDE + S_GT], cell[i * STATE_STRIDE + S_GK], cell[i * STATE_STRIDE + S_GCP]);
   vec3 body = vec3(cell[i * STATE_STRIDE + S_ST], cell[i * STATE_STRIDE + S_SK], cell[i * STATE_STRIDE + S_SCP]);
   int m = int(material[i] + 0.5);
@@ -356,7 +556,7 @@ void main() {
   float solid_heat = cell[i * STATE_STRIDE + S_RADIATION] * domain.timing.y;
   vec4 incoming = vec4(0.0);
   float inflow = 0.0;
-  vec3 self_v = vel3(i);
+  vec3 self_v = vel_written(i, step);
   for (int q = 1; q <= FACE_COUNT; q++) {
     ivec3 axis = dir_of(q);
     int j = addr(pos + axis);
@@ -374,9 +574,9 @@ void main() {
         vec3 neighbour = vec3(cell[j * STATE_STRIDE + S_GT], cell[j * STATE_STRIDE + S_GK], cell[j * STATE_STRIDE + S_GCP]);
         float overlap = min(p, r);
         gas_heat += overlap * diff * harmonic(neighbour.y, fluid.y) * (neighbour.x - fluid.x);
-        float face = -domain.moment.x * dot(vec3(axis), self_v + vel3(j));
+        float face = -domain.moment.x * dot(vec3(axis), self_v + vel_written(j, step));
         float coeff = overlap / p * (max(face, 0.0) + domain.air.w * diff);
-        incoming += coeff * gas4(j);
+        incoming += coeff * gas_src(j, step);
         inflow += coeff;
       }
       if (p > r) {
@@ -444,72 +644,81 @@ void main() {
   }
   if (p < 1.0)
     cell[i * STATE_STRIDE + S_SOLID] += solid_heat / (1.0 - p);
-  updated[i * GAS_STRIDE] = g.x;
-  updated[i * GAS_STRIDE + 1] = g.y;
-  updated[i * GAS_STRIDE + 2] = g.z;
-  updated[i * GAS_STRIDE + 3] = g.w;
+  store_gas(i, step, g);
 }
-""", ("porosity", "material", "wall", "jet", "velocity", "gas", "updated", "cell"))
-        self.radiate = Program("""
-void main() {
-  uint gid = gl_GlobalInvocationID.x;
-  if (!live(gid)) return;
-  int i = int(gid);
-  float p = porosity[i];
-  if (p == 1.0) return;
-  ivec3 x = cell_of(i);
-  int m = int(material[i] + 0.5);
-  float e = domain.surface[m].x;
-  if (e == 0.0) return;
-  float local = fourth(cell[i * STATE_STRIDE + S_ST]);
-  float flux = 0.0;
-  for (int q = 1; q <= FACE_COUNT; q++) {
-    ivec3 ray = dir_of(q);
-    ivec3 cursor = x + ray;
-    int j = addr(cursor);
-    if (j < 0 || porosity[j] == 1.0) {
-      while (j >= 0) {
-        if (porosity[j] < 1.0) break;
-        cursor += ray;
-        j = addr(cursor);
-      }
-      float remote = fourth(domain.air.x);
-      float eff = e * (1.0 - p);
-      if (j >= 0) {
-        float other = domain.surface[int(material[j] + 0.5)].x;
-        eff = (1.0 - max(p, porosity[j])) / (1.0 / e + 1.0 / other - 1.0);
-        remote = fourth(cell[j * STATE_STRIDE + S_ST]);
-      }
-      flux += eff * (remote - local);
-    }
+
+void phase_temperature_primary() {
+  int stride = int(gl_NumWorkGroups.x) * int(gl_WorkGroupSize.x);
+  for (int i = int(gl_GlobalInvocationID.x); i < domain.n.w; i += stride) {
+    int b = i * GAS_STRIDE;
+    temperature_from(i, vec4(gas[b], gas[b + 1], gas[b + 2], gas[b + 3]));
   }
-  cell[i * STATE_STRIDE + S_RADIATION] = domain.moment.w * flux / domain.timing.x;
+  device_barrier();
 }
-""", ("porosity", "material", "cell"))
-        self.temperatures = Program("""
-vec3 properties(int m, float enthalpy) {
-  float x = enthalpy / domain.surface[m].w;
-  int k = clamp(int(x), 0, int(domain.transfer.w));
-  float blend = x - float(k);
-  int base = (m * int(domain.transfer.z) + k) * 3;
-  return mix(vec3(curves[base], curves[base + 1], curves[base + 2]),
-             vec3(curves[base + 3], curves[base + 4], curves[base + 5]), blend);
+
+void phase_radiate() {
+  int stride = int(gl_NumWorkGroups.x) * int(gl_WorkGroupSize.x);
+  for (int i = int(gl_GlobalInvocationID.x); i < domain.n.w; i += stride)
+    radiate_cell(i);
+  device_barrier();
+}
+
+void phase_flow(int step, vec3 breeze) {
+  int stride = int(gl_NumWorkGroups.x) * int(gl_WorkGroupSize.x);
+  for (int i = int(gl_GlobalInvocationID.x); i < domain.n.w; i += stride)
+    flow_cell(i, step, breeze);
+  device_barrier();
+}
+
+void phase_vapor() {
+  int stride = int(gl_NumWorkGroups.x) * int(gl_WorkGroupSize.x);
+  for (int i = int(gl_GlobalInvocationID.x); i < domain.n.w; i += stride)
+    vapor_cell(i);
+  device_barrier();
+}
+
+void phase_fuel() {
+  int stride = int(gl_NumWorkGroups.x) * int(gl_WorkGroupSize.x);
+  for (int i = int(gl_GlobalInvocationID.x); i < domain.n.w; i += stride)
+    fuel_cell(i);
+  device_barrier();
+}
+
+void phase_exchange(int step) {
+  int stride = int(gl_NumWorkGroups.x) * int(gl_WorkGroupSize.x);
+  for (int i = int(gl_GlobalInvocationID.x); i < domain.n.w; i += stride)
+    exchange_cell(i, step);
+  device_barrier();
+}
+
+void phase_temperature(int step) {
+  int stride = int(gl_NumWorkGroups.x) * int(gl_WorkGroupSize.x);
+  for (int i = int(gl_GlobalInvocationID.x); i < domain.n.w; i += stride)
+    temperature_from(i, gas_written(i, step));
+  device_barrier();
 }
 
 void main() {
-  uint gid = gl_GlobalInvocationID.x;
-  if (!live(gid)) return;
-  int i = int(gid);
-  vec3 gas_row = properties(0, gas[i * GAS_STRIDE]);
-  vec3 solid_row = properties(int(material[i] + 0.5), cell[i * STATE_STRIDE + S_SOLID]);
-  cell[i * STATE_STRIDE + S_GT] = gas_row.x;
-  cell[i * STATE_STRIDE + S_GK] = gas_row.y;
-  cell[i * STATE_STRIDE + S_GCP] = gas_row.z;
-  cell[i * STATE_STRIDE + S_ST] = solid_row.x;
-  cell[i * STATE_STRIDE + S_SK] = solid_row.y;
-  cell[i * STATE_STRIDE + S_SCP] = solid_row.z;
+  int frame0 = int(pace[0] + 0.5);
+  int frames = int(pace[1] + 0.5);
+  int steps = int(pace[2] + 0.5);
+  float fps = pace[3];
+  phase_temperature_primary();
+  for (int f = 0; f < frames; f++) {
+    phase_radiate();
+    for (int s = 0; s < steps; s++) {
+      int tick = f * steps + s;
+      float seconds = (float(frame0 + f) - 2.0 + (float(s) + 0.5) / float(steps)) / fps;
+      vec3 breeze = wind_of(seconds);
+      phase_flow(tick, breeze);
+      phase_vapor();
+      phase_fuel();
+      phase_exchange(tick);
+      phase_temperature(tick);
+    }
+  }
 }
-""", ("material", "gas", "cell", "curves"))
+""", march_names, {"sync": "int"})
         self.proof = Program("""
 void main() {
   proof[0] = float(domain.n.x);
@@ -572,6 +781,12 @@ class VulkanSolver:
         self.curves = FieldBuffer(self.tables.curves.reshape(-1))
         self.freed = FieldBuffer(np.zeros(count, np.float32))
         self.proof = FieldBuffer(np.zeros(8, np.float32))
+        self.wind_count = len(self.wind)
+        wind_flat = (np.array(self.wind, np.float32).reshape(-1) if self.wind_count
+                     else np.zeros(3, np.float32))
+        self.wind_keys = FieldBuffer(wind_flat)
+        self.pace = FieldBuffer(np.zeros(8, np.float32))
+        self.sync = IntBuffer(4 + MARCH_GROUPS)
         self.domain_values = self.pack_domain(wind_at(self.wind, 0.) / self.scale)
         self.uniform = Uniform(self.domain_values)
         self.check_domain()
@@ -648,11 +863,12 @@ class VulkanSolver:
         if not np.array_equal(got, expected):
             raise RuntimeError(f"Domain uniform layout {got.tolist()} != {expected.tolist()}")
 
-    def bindings(self) -> dict[str, FieldBuffer]:
+    def bindings(self) -> dict:
         return {"porosity": self.porosity, "material": self.material, "wall": self.wall, "jet": self.jet,
                 "velocity": self.velocity, "prior": self.prior, "gas": self.gas, "updated": self.updated,
                 "cell": self.cell, "population": self.population, "streamed": self.streamed,
-                "curves": self.curves, "freed": self.freed, "proof": self.proof}
+                "curves": self.curves, "freed": self.freed, "proof": self.proof,
+                "pace": self.pace, "wind_keys": self.wind_keys, "sync": self.sync}
 
     def set_wind(self, wind: np.ndarray, launch: float | None = None):
         self.domain_values[WIND_OFFSET:WIND_OFFSET + 3] = np.array(wind, np.float32)
@@ -699,34 +915,52 @@ class VulkanSolver:
 
         relocate_bodies(self, poses, self.expose, read, write, self.upload_geom)
 
+    def march(self, frame: int, frames: int) -> None:
+        """Run `frames` lattice frames, starting at `frame`, in one GPU dispatch."""
+        if frames <= 0:
+            return
+        self.pace.upload(np.array((frame, frames, self.steps, float(self.config.fps),
+                                   float(self.wind_count), 0., 0., 0.), np.float32))
+        self.sync.host.fill(0)
+        self.sync.upload()
+        self.shaders.march.dispatch(0, self.uniform, self.bindings(), groups=MARCH_GROUPS)
+        if int(self.sync.download()[3]):
+            raise RuntimeError("Iris Xe workgroup barrier did not complete")
+        if (frames * self.steps) & 1:
+            self.velocity, self.prior = self.prior, self.velocity
+            self.population, self.streamed = self.streamed, self.population
+            self.gas, self.updated = self.updated, self.gas
+
+    def saturate(self, wall_end: float) -> int:
+        """Keep the GPU in march dispatches until the wall clock. Returns the last finished frame."""
+        completed = 1
+        frame = 2
+        each = None
+        while time.perf_counter() < wall_end:
+            remain = wall_end - time.perf_counter()
+            per = 1
+            if each is not None and each > 0.:
+                per = max(1, min(96, int(0.30 / each), int(remain / each)))
+            started = time.perf_counter()
+            self.march(frame, per)
+            each = max(time.perf_counter() - started, 1e-6) / per
+            completed = frame + per - 1
+            frame += per
+        self.substep = self.steps
+        return completed
+
     def advance(self, poses: np.ndarray, frame: int):
         self.move(poses)
-        self.shaders.temperatures.dispatch(self.grid.count, self.uniform, self.bindings())
         self.substep = 0
         self.batch(frame)
 
     def batch(self, frame: int):
         if self.wall_end is None:
             raise RuntimeError("Simulation clock is unset")
-        end = min(self.steps, self.substep + SUBSTEPS_PER_BATCH)
-        if time.perf_counter() >= self.wall_end:
+        if time.perf_counter() >= self.wall_end or self.substep >= self.steps:
             return
-        count = self.grid.count
-        self.shaders.radiate.dispatch(count, self.uniform, self.bindings())
-        for step in range(self.substep, end):
-            if time.perf_counter() >= self.wall_end:
-                break
-            seconds = (frame - 2 + (step + .5) / self.steps) / self.config.fps
-            self.set_wind(wind_at(self.wind, seconds) / self.scale)
-            self.velocity, self.prior = self.prior, self.velocity
-            self.shaders.flow.dispatch(count, self.uniform, self.bindings())
-            self.population, self.streamed = self.streamed, self.population
-            self.shaders.vapor.dispatch(count, self.uniform, self.bindings())
-            self.shaders.fuel.dispatch(count, self.uniform, self.bindings())
-            self.shaders.exchange.dispatch(count, self.uniform, self.bindings())
-            self.gas, self.updated = self.updated, self.gas
-            self.shaders.temperatures.dispatch(count, self.uniform, self.bindings())
-            self.substep = step + 1
+        self.march(frame, 1)
+        self.substep = self.steps
 
     def snapshot(self, frame: int) -> Arrays:
         count = self.grid.count

@@ -151,6 +151,12 @@ AIR_AMBIENT_C = 14.
 # Wind keys are (time in seconds, speed in m/s, azimuth in degrees).
 # The first key is at time 0 and the last key is at a positive time. Wind is the air.
 AIR_WIND: tuple[XYZ, ...] = ((0., 2.6, 30.), (8., 3.4, 55.), (16., 2.2, 18.))
+# Sparse velocity glyphs for an imported body. The sidebar button still toggles them.
+AIR_ARROW_COUNT = 36
+AIR_ARROW_INTERIOR = 18
+AIR_ARROW_WIDTH = 3.
+AIR_ARROW_ALPHA = 0.95
+AIR_ARROW_COLOR: XYZ = (1., 0.86, 0.18)
 MESH_MARGIN_MM: XYZ = (400., 400., 400.)
 SEAT_CLEARANCE_MM = 2.
 VAPOR_SATURATION = 0.016
@@ -271,7 +277,13 @@ class Config:
     run_seconds: float = 20.
     preview_samples: int = 64
     arrow_samples: int = 6000
+    arrow_interior: int = 0
+    arrow_void: float = 0.
+    arrow_min_speed: float = 0.002
     arrow_color: XYZ = (0.25, 0.85, 1.)
+    arrow_width: float = 1.15
+    arrow_alpha: float = 0.7
+    arrow_enabled: bool = False
     timer_seconds: float = 0.02
     end_frame: int = 1_000_000
 
@@ -2764,15 +2776,48 @@ class Arrows:
     def __init__(self, config: Config):
         self.config = config
         self.vertices = np.empty((0, 3), np.float32)
-        self.enabled = False
+        self.enabled = config.arrow_enabled
         bpy.types.SpaceView3D.draw_handler_add(self.draw, (), "WINDOW", "POST_VIEW")
+
+    def select(self, grid: Grid, frame: Arrays, speed: np.ndarray) -> np.ndarray:
+        moving = (frame["void"] > self.config.arrow_void) & (speed > self.config.arrow_min_speed)
+        ids = np.flatnonzero(moving)
+        limit = self.config.arrow_samples
+        if ids.size <= limit:
+            return ids
+        interior = self.config.arrow_interior
+        if interior <= 0 or "owner" not in frame:
+            return ids[np.linspace(0, ids.size - 1, limit, dtype=int)]
+        solid = np.flatnonzero(frame["owner"] >= 0)
+        if not solid.size:
+            return ids[np.linspace(0, ids.size - 1, limit, dtype=int)]
+        box = grid.centres(solid)
+        low, high = box.min(0), box.max(0)
+        centre = grid.centres(ids)
+        inside = np.all((centre >= low) & (centre <= high), axis=1)
+        return self.fill(ids[inside], ids[~inside], limit, interior)
+
+    @staticmethod
+    def fill(inner: np.ndarray, outer: np.ndarray, limit: int, interior: int) -> np.ndarray:
+        keep_in = min(int(inner.size), interior, limit)
+        keep_out = min(int(outer.size), limit - keep_in)
+        if keep_in + keep_out < limit:
+            keep_in = min(int(inner.size), limit - keep_out)
+
+        def take(pool: np.ndarray, count: int) -> np.ndarray:
+            if pool.size <= count:
+                return pool
+            return pool[np.linspace(0, pool.size - 1, count, dtype=int)]
+
+        return np.concatenate((take(inner, keep_in), take(outer, keep_out)))
 
     def update(self, grid: Grid, frame: Arrays):
         u = frame["velocity"]
         speed = np.linalg.norm(u, axis=1)
-        ids = np.flatnonzero((frame["void"] > 0) & (speed > .002))
-        if ids.size > self.config.arrow_samples:
-            ids = ids[np.linspace(0, ids.size - 1, self.config.arrow_samples, dtype=int)]
+        ids = self.select(grid, frame, speed)
+        if not ids.size:
+            self.vertices = np.empty((0, 3), np.float32)
+            return
         base = grid.centres(ids) * MM
         axis = u[ids] / speed[ids, None]
         perpendicular = np.cross(axis, np.eye(3)[np.argmin(np.abs(axis), axis=1)])
@@ -2795,8 +2840,8 @@ class Arrows:
         gpu.state.blend_set("ALPHA")
         shader.bind()
         shader.uniform_float("viewportSize", gpu.state.viewport_get()[2:])
-        shader.uniform_float("lineWidth", 1.15)
-        shader.uniform_float("color", (*self.config.arrow_color, .7))
+        shader.uniform_float("lineWidth", self.config.arrow_width)
+        shader.uniform_float("color", (*self.config.arrow_color, self.config.arrow_alpha))
         lines.draw(shader)
         gpu.state.blend_set(blend)
         gpu.state.depth_test_set(depth)
@@ -3105,7 +3150,11 @@ class Application:
             self.calm = args.calm
             if args.mesh:
                 self.earth = True
-                self.config = Config(cell_mm=args.cell, ambient_c=AIR_AMBIENT_C)
+                self.config = Config(
+                    cell_mm=args.cell, ambient_c=AIR_AMBIENT_C,
+                    arrow_samples=AIR_ARROW_COUNT, arrow_interior=AIR_ARROW_INTERIOR,
+                    arrow_void=HALF, arrow_color=AIR_ARROW_COLOR, arrow_width=AIR_ARROW_WIDTH,
+                    arrow_alpha=AIR_ARROW_ALPHA, arrow_enabled=True)
                 scene, variant = mesh_scene(args.mesh, self.config), ""
             else:
                 self.config = Config(cell_mm=args.cell)

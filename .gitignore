@@ -1,11 +1,6 @@
-*
-!/.gitignore
-!/forgecad.py
-!/engine.py
-!/iris.py
-!/nvidia.py
-!/house.obj
-!/meshes/
-!/meshes/**
-!/proof/
-!/proof/**
+*.obj
+*.png
+*.npz
+out/
+meshes/
+proof/

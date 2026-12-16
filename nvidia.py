@@ -56,6 +56,30 @@ class Fields:
     density: wp.array(dtype=float)
 
 
+@wp.struct
+class Published:
+    velocity: wp.vec3
+    gas: wp.vec4
+    temperature: float
+    rho: float
+    surface: float
+    flame: float
+    power: float
+    fuel: wp.float64
+    burned: wp.float64
+
+
+@wp.kernel
+def publish_state(velocity: wp.array(dtype=wp.vec3), gas: wp.array(dtype=wp.vec4),
+                   props: wp.array(dtype=wp.vec3), density: wp.array(dtype=float),
+                   solid: wp.array(dtype=wp.vec3), emission: wp.array(dtype=float),
+                   power: wp.array(dtype=float), fuel: wp.array(dtype=wp.float64),
+                   burned: wp.array(dtype=wp.float64), out: wp.array(dtype=Published)):
+    i = wp.tid()
+    out[i] = Published(velocity[i], gas[i], props[i][0], density[i], solid[i][0],
+                       emission[i], power[i], fuel[i], burned[i])
+
+
 @wp.func
 def coord(i: int, n: wp.vec3i):
     return wp.vec3i(i % n[0], i // n[0] % n[1], i // (n[0] * n[1]))
@@ -137,9 +161,11 @@ Populations = wp.types.vector(length=19, dtype=wp.float32)
 
 
 @wp.kernel
-def flow(d: Domain, geom: Geometry, mat: Substance, state: Fields, wind: wp.vec3,
+def flow(d: Domain, geom: Geometry, mat: Substance, state: Fields,
+         gust: wp.array(dtype=wp.vec3), gust_i: int,
          f: wp.array(dtype=float), out: wp.array(dtype=float), previous: wp.array(dtype=wp.vec3)):
     i = wp.tid()
+    wind = gust[gust_i]
     p = geom.porosity[i]
     if p == 0.0:
         state.velocity[i] = geom.wall[i]
@@ -481,6 +507,17 @@ class Solver:
         wind = wp.vec3(*(wind_at(self.wind, 0.) / self.scale))
         wp.launch(initialize_flow, n, [self.d, self.geo.device, wind, self.f, s.velocity])
         wp.launch(temperatures, n, [self.geo.device, self.tables.device, s])
+        self.gust = wp.zeros(self.steps, dtype=wp.vec3)
+        self.published = (wp.empty(n, dtype=Published), wp.empty(n, dtype=Published))
+        self.host_pub = wp.empty(n, dtype=Published, device="cpu")
+        self.copy_stream = wp.Stream("cuda:0")
+        self.copied = wp.Event()
+        wp.launch(publish_state, n, [s.velocity, s.gas, s.gas_props, s.density, s.solid_props,
+                  s.emission, s.power, s.fuel, s.burned, self.published[0]])
+        self._posed = None
+        self._busy = None
+        self._slot = 0
+        self._record()
 
     def carry_fields(self, shift: tuple[int, int, int]):
         def bind(array, stride: int, population: bool = False):
@@ -507,39 +544,99 @@ class Solver:
 
         relocate_bodies(self, poses, expose_freed, read, write)
 
+    def _record(self):
+        """Two CUDA graphs for a frame. The idle graph's copy overlaps the next replay."""
+        n, g, db, s = self.grid.count, self.geo.device, self.tables.device, self.s
+        pop = (self.f, self.next_f)
+        vel = (s.velocity, self.old_u)
+        gas = (s.gas, self.next_gas)
+        wp.load_module(device="cuda:0")
+        self.graphs = []
+        for slot in range(2):
+            s.velocity = vel[0]
+            s.gas = gas[0]
+            with wp.ScopedCapture(device="cuda:0") as capture:
+                wp.launch(temperatures, n, [g, db, s], device="cuda:0")
+                step = 0
+                while step < self.steps:
+                    s.velocity = vel[step % 2]
+                    s.gas = gas[step % 2]
+                    wp.launch(radiate, n, [self.d, g, db, s], device="cuda:0")
+                    end = min(self.steps, step + SUBSTEPS_PER_BATCH)
+                    while step < end:
+                        src = step % 2
+                        dst = 1 - src
+                        s.velocity = vel[dst]
+                        s.gas = gas[src]
+                        wp.launch(flow, n, [self.d, g, db, s, self.gust, step, pop[src], pop[dst], vel[src]],
+                                  device="cuda:0")
+                        wp.launch(devolatilize, n, [self.d, g, db, s], device="cuda:0")
+                        wp.launch(exchange, n, [self.d, g, db, s, gas[dst]], device="cuda:0")
+                        s.gas = gas[dst]
+                        wp.launch(temperatures, n, [g, db, s], device="cuda:0")
+                        step += 1
+                if self.steps % 2:
+                    wp.copy(pop[0], pop[1])
+                    wp.copy(vel[0], vel[1])
+                    wp.copy(gas[0], gas[1])
+                wp.launch(publish_state, n, [vel[0], gas[0], s.gas_props, s.density, s.solid_props,
+                          s.emission, s.power, s.fuel, s.burned, self.published[slot]], device="cuda:0")
+            self.graphs.append(capture.graph)
+        s.velocity = vel[0]
+        s.gas = gas[0]
+        self.f, self.next_f = pop
+        self.old_u = vel[1]
+        self.next_gas = gas[1]
+
+    def _gusts(self, frame: int):
+        values = np.empty((self.steps, 3), np.float32)
+        scale = self.scale
+        for step in range(self.steps):
+            seconds = (frame - 2 + (step + .5) / self.steps) / self.config.fps
+            values[step] = wind_at(self.wind, seconds) / scale
+        self.gust.assign(values)
+
     def advance(self, poses: np.ndarray, frame: int):
-        self.move(poses)
-        wp.launch(temperatures, self.grid.count, [self.geo.device, self.tables.device, self.s])
+        held = self._posed is not None and poses.shape == self._posed.shape and np.allclose(poses, self._posed, rtol=0., atol=1e-3)
+        self._posed = np.array(poses, copy=True)
+        if not held:
+            self.move(poses)
         self.substep = 0
         self.batch(frame)
 
     def batch(self, frame: int):
-        # Bound the amount of work queued before returning control to Blender.
-        n, g, db, s = self.grid.count, self.geo.device, self.tables.device, self.s
-        end = min(self.steps, self.substep + SUBSTEPS_PER_BATCH)
-        wp.launch(radiate, n, [self.d, g, db, s])
-        for k in range(self.substep, end):
-            seconds = (frame - 2 + (k + .5) / self.steps) / self.config.fps
-            wind = wp.vec3(*(wind_at(self.wind, seconds) / self.scale))
-            self.old_u, s.velocity = s.velocity, self.old_u
-            wp.launch(flow, n, [self.d, g, db, s, wind, self.f, self.next_f, self.old_u])
-            self.f, self.next_f = self.next_f, self.f
-            wp.launch(devolatilize, n, [self.d, g, db, s])
-            wp.launch(exchange, n, [self.d, g, db, s, self.next_gas])
-            s.gas, self.next_gas = self.next_gas, s.gas
-            wp.launch(temperatures, n, [g, db, s])
-        self.substep = end
+        if self.substep:
+            self.substep = self.steps
+            return
+        self._gusts(frame)
+        self._busy = self._slot
+        wp.capture_launch(self.graphs[self._slot])
+        self._slot ^= 1
+        self.substep = self.steps
         wp.record_event(self.done)
 
-    def snapshot(self, frame: int) -> Arrays:
-        s = self.s
+    def _readout(self, raw, frame: int) -> Arrays:
         data = dict(pose=self.geo.poses, void=self.geo.p, owner=self.geo.owner,
-                    material=self.geo.mid, velocity=s.velocity.numpy() * self.scale,
-                    gas=s.gas.numpy(), temperature=s.gas_props.numpy()[:, 0], rho=s.density.numpy(),
-                    surface=s.solid_props.numpy()[:, 0], flame=s.emission.numpy(),
-                    power=s.power.numpy(), fuel=s.fuel.numpy(), oxygen_used=s.burned.numpy(),
+                    material=self.geo.mid, velocity=raw["velocity"] * self.scale,
+                    gas=raw["gas"], temperature=raw["temperature"], rho=raw["rho"],
+                    surface=raw["surface"], flame=raw["flame"], power=raw["power"],
+                    fuel=raw["fuel"], oxygen_used=raw["burned"],
                     wind=wind_at(self.wind, (frame - 1) / self.config.fps))
         return require_physical(frame, data)
+
+    def pull(self):
+        """Copy the finished frame off the device while the next frame can run."""
+        with wp.ScopedStream(self.copy_stream, sync_enter=True, sync_exit=False):
+            wp.copy(self.host_pub, self.published[self._busy])
+            wp.record_event(self.copied)
+
+    def take(self, frame: int) -> Arrays:
+        wp.synchronize_event(self.copied)
+        return self._readout(self.host_pub.numpy(), frame)
+
+    def snapshot(self, frame: int) -> Arrays:
+        slot = 0 if self._busy is None else self._busy
+        return self._readout(self.published[slot].numpy(), frame)
 
 
 def bind_tables(tables: Tables):

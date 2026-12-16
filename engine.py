@@ -2101,9 +2101,17 @@ class Recording:
                             variant=variant, config=json.dumps(asdict(config)), calm=calm,
                             low=grid.low, shape=grid.shape, step=grid.step)
         print(f"Recording to {self.folder.relative_to(ROOT)}", flush=True)
+        self._frames = []
 
     def write(self, frame: int, data: Arrays):
-        np.savez_compressed(self.folder / f"{frame:08d}.npz", **data)
+        alias = ("pose", "void", "owner", "material")
+        held = {key: np.array(value, copy=True) if key in alias else value for key, value in data.items()}
+        self._frames.append((frame, held))
+
+    def close(self):
+        for frame, data in self._frames:
+            np.savez(self.folder / f"{frame:08d}.npz", **data)
+        self._frames.clear()
 
 
 class Replay:
@@ -2299,17 +2307,32 @@ class Application:
         self.publish()
 
     def publish(self):
+        pipelined = False
         if self.replay:
             bpy.context.scene.frame_set(self.frame)
             data = self.replay.read(self.frame)
+        elif self.pending and NVIDIA and bpy.app.background:
+            self.solver.pull()
+            if self.phase == Phase.RUNNING and not self.expired() and self.frame != self.last:
+                nxt = self.frame + 1
+                opened = time.perf_counter()
+                self.solver.advance(self.motion.advance(nxt), nxt)
+                pipelined = True
+            data = self.solver.take(self.frame)
         else:
             data = self.solver.snapshot(self.frame)
-        self.view.present(self.grid, data)
+        if not (NVIDIA and bpy.app.background):
+            self.view.present(self.grid, data)
         if self.recording:
             self.recording.write(self.frame, data)
         self.measure(data)
-        self.deadline = time.perf_counter() + self.config.render_seconds
+        pause = 0. if NVIDIA and bpy.app.background else self.config.render_seconds
+        self.deadline = time.perf_counter() + pause
         self.pending = False
+        if pipelined:
+            self.frame = nxt
+            self.started = opened
+            self.pending = True
 
     def measure(self, data: Arrays):
         dt = time.perf_counter() - self.started
@@ -2385,6 +2408,8 @@ class Application:
         print(f"Frames {self.frame}", flush=True)
         print("State stayed finite", flush=True)
         print(f"Elapsed {time.perf_counter() - self.clock:.3f} s", flush=True)
+        if self.recording:
+            self.recording.close()
         solver = getattr(self, "solver", None)
         if solver is not None and len(solver.geo.poses):
             print(f"Body centre {solver.geo.poses[0, :3].tolist()} mm", flush=True)

@@ -121,6 +121,20 @@ TEMPERATURE_RAMP: tuple[XYZ, ...] = (
     (0.72, 0.07, 0.04),
 )
 PRESSURE_RAMP: tuple[XYZ, ...] = ((0.04, 0.14, 0.38), (0.86, 0.72, 0.18))
+VAPOR_COLOR: XYZ = (0.80, 0.85, 0.88)
+OXYGEN_COLOR: XYZ = (0.25, 0.78, 0.42)
+HEAT_COLOR: XYZ = (0.95, 0.32, 0.06)
+AIR_BLUE_HUE = 0.61
+TURBULENCE_HUE = 0.42
+AIR_MAPS = (
+    ("speed", "Speed"),
+    ("pressure", "Pressure"),
+    ("temperature", "Temperature"),
+    ("vapor", "Vapor"),
+    ("oxygen", "Oxygen used"),
+    ("heat", "Heat"),
+    ("turbulence", "Turbulence"),
+)
 SHOT_WIDTH = 1600
 SHOT_HEIGHT = 900
 MESH_MARGIN_MM: XYZ = (400., 400., 400.)
@@ -1602,6 +1616,44 @@ def cover(fraction: np.ndarray) -> np.ndarray:
     return AIR_ALPHA_STILL + (AIR_ALPHA_FAST - AIR_ALPHA_STILL) * np.clip(fraction, 0., 1.)
 
 
+def from_dark(fraction: np.ndarray, color: XYZ) -> np.ndarray:
+    still = np.array(AIR_STILL, np.float32)
+    rgb = still * (1. - fraction)[:, None] + np.array(color, np.float32) * fraction[:, None]
+    return np.concatenate((rgb.astype(np.float32), cover(fraction)[:, None]), axis=1)
+
+
+def rising(values: np.ndarray) -> tuple[np.ndarray, float, float]:
+    values = np.asarray(values, np.float64)
+    low, high = float(values.min()), float(values.max())
+    peak = max(high, 0.)
+    if peak <= 1e-12:
+        return np.zeros(values.shape, np.float32), low, high
+    return np.clip(values / peak, 0., 1.).astype(np.float32), low, high
+
+
+def neighbor_gap(grid: Grid, velocity: np.ndarray, fluid: np.ndarray, ids: np.ndarray) -> np.ndarray:
+    """Mean speed difference from fluid face neighbors. Display only, never recorded."""
+    nx, ny, nz = (int(v) for v in grid.shape)
+    x = ids % nx
+    y = (ids // nx) % ny
+    z = ids // (nx * ny)
+    here = velocity[ids]
+    total = np.zeros(ids.shape[0], np.float64)
+    seen = np.zeros(ids.shape[0], np.float64)
+    for dx, dy, dz in ((1, 0, 0), (-1, 0, 0), (0, 1, 0), (0, -1, 0), (0, 0, 1), (0, 0, -1)):
+        xx, yy, zz = x + dx, y + dy, z + dz
+        inside = (xx >= 0) & (xx < nx) & (yy >= 0) & (yy < ny) & (zz >= 0) & (zz < nz)
+        neighbor = np.where(inside, xx + nx * (yy + ny * zz), 0)
+        live = inside & fluid[neighbor]
+        gap = np.linalg.norm(here - velocity[neighbor], axis=1)
+        total += np.where(live, gap, 0.)
+        seen += live
+    out = np.zeros(ids.shape[0], np.float64)
+    has = seen > 0.
+    out[has] = total[has] / seen[has]
+    return out
+
+
 class Air:
     """One instanced cube per fluid cell, scaled to the lattice step."""
 
@@ -1663,11 +1715,17 @@ class Air:
         self.cube.inputs["Size"].default_value = (size, size, size)
 
     def use(self, mode: str):
-        if mode not in ("speed", "pressure", "temperature"):
+        if mode not in {name for name, _label in AIR_MAPS}:
             return
         self.mode = mode
         if self.grid is not None and self.frame is not None:
             self.update(self.grid, self.frame)
+
+    def map_label(self) -> str:
+        for name, label in AIR_MAPS:
+            if name == self.mode:
+                return label
+        return self.mode
 
     def update(self, grid: Grid, frame: Arrays):
         self.grid, self.frame = grid, frame
@@ -1676,7 +1734,7 @@ class Air:
         count = int(ids.size)
         self.cloud.resize(count)
         if not count:
-            self.caption = f"{self.mode.capitalize()}"
+            self.caption = self.map_label()
             self.cloud.update_tag()
             self.object.update_tag()
             return
@@ -1704,6 +1762,31 @@ class Air:
             fraction, low, high = self.stretch(np.asarray(source)[ids])
             self.caption = f"Pressure  {low:.4f} - {high:.4f}"
             return ramp_rgba(fraction, PRESSURE_RAMP, cover(fraction))
+        if self.mode == "vapor":
+            vapor = np.maximum(frame["gas"][ids, GAS_VAPOR], 0.)
+            fraction, low, high = rising(vapor)
+            self.caption = f"Vapor  {low * 1000:.1f} - {high * 1000:.1f} g/m³"
+            return from_dark(fraction, VAPOR_COLOR)
+        if self.mode == "oxygen":
+            used = np.maximum(frame["oxygen_used"][ids], 0.)
+            fraction, low, high = rising(used)
+            self.caption = f"Oxygen used  {low * 1000:.3f} - {high * 1000:.3f} g/m³"
+            return from_dark(fraction, OXYGEN_COLOR)
+        if self.mode == "heat":
+            power = frame["power"][ids]
+            fraction, low, high = rising(power)
+            self.caption = f"Heat  {low:.3f} - {high:.3f} W/m³"
+            return from_dark(fraction, HEAT_COLOR)
+        if self.mode == "turbulence":
+            gap = neighbor_gap(self.grid, frame["velocity"], frame["void"] > 0., ids)
+            low, high = float(gap.min()), float(gap.max())
+            fraction = np.clip(gap / max(high, 1e-6), 0., 1.).astype(np.float32)
+            hue = np.mod(AIR_BLUE_HUE + TURBULENCE_HUE * fraction, 1.)
+            shifted = hue_rgb(hue, 0.82, 0.2 + 0.8 * fraction)
+            still = np.array(AIR_STILL, np.float32)
+            rgb = still * (1. - fraction)[:, None] + shifted * fraction[:, None]
+            self.caption = f"Turbulence  {low:.2f} - {high:.2f} m/s"
+            return np.concatenate((rgb.astype(np.float32), cover(fraction)[:, None]), axis=1)
         velocity = frame["velocity"][ids]
         speed = np.linalg.norm(velocity, axis=1)
         low = float(speed.min())
@@ -2371,9 +2454,9 @@ class Sidebar(bpy.types.Panel):
         air = APP.view.air
         if air is not None:
             layout.label(text=air.caption)
-            row = layout.row(align=True)
-            for mode in ("speed", "pressure", "temperature"):
-                op = row.operator(SetAirMap.bl_idname, text=mode.capitalize(), depress=air.mode == mode)
+            maps = layout.column(align=True)
+            for mode, text in AIR_MAPS:
+                op = maps.operator(SetAirMap.bl_idname, text=text, depress=air.mode == mode)
                 op.mode = mode
         layout.operator(ToggleVectors.bl_idname, depress=APP.view.arrows.enabled)
         column = layout.column(align=True)

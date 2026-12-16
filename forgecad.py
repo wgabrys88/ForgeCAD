@@ -1,4 +1,4 @@
-"""ForgeCAD | Interactive multiphysics in Blender. Scene declarations follow the data model."""
+"""ForgeCAD | Any mesh in open air: warm ground, wind, and heat, solved in Blender."""
 
 import argparse
 import json
@@ -7,7 +7,7 @@ import os
 import shutil
 import sys
 import time
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from enum import StrEnum, auto
 from pathlib import Path
 
@@ -119,30 +119,99 @@ NUSSELT_RE = 1.1
 NUSSELT_EXP = 0.6
 PR_EXP = 1. / 3.
 SPECIFIC_AREA = 6.
+# Imported bodies are inert masonry. Earth is warm soil. Neither has a heating value.
 SOLID_NAME = "Solid"
-SOLID_DENSITY = 1000.
-SOLID_CP = 900.
-SOLID_CONDUCTIVITY = 1.4
-SOLID_COLOR = (0.64, 0.60, 0.52)
-SOLID_ROUGHNESS = 0.48
-SOLID_EMISSIVITY = .9
-# Every file passed after -- gets this wind, this start temperature, and this fuel.
+SOLID_DENSITY = 1760.
+SOLID_CP = 880.
+SOLID_CONDUCTIVITY = 0.62
+SOLID_COLOR = (0.62, 0.24, 0.14)
+SOLID_ROUGHNESS = 0.84
+SOLID_EMISSIVITY = 0.91
+SOLID_INITIAL_C = 18.
+SOLID_GRAIN_MM = 80.
+SOLID_HEATING_VALUE = 0.
+SOLID_BURN_RATE = 0.
+SOLID_MOISTURE = 0.
+SOLID_SOOT = 0.
+EARTH_NAME = "Earth"
+EARTH_DENSITY = 1550.
+EARTH_CP = 1260.
+EARTH_CONDUCTIVITY = 0.85
+EARTH_COLOR = (0.40, 0.26, 0.12)
+EARTH_ROUGHNESS = 0.96
+EARTH_EMISSIVITY = 0.95
+EARTH_GRAIN_MM = 240.
+EARTH_INITIAL_C = 22.
+EARTH_DEPTH_MM = 2000.
+EARTH_APRON_MM = 12000.
+EARTH_HEATING_VALUE = 0.
+EARTH_BURN_RATE = 0.
+EARTH_MOISTURE = 0.30
+AIR_AMBIENT_C = 14.
 # Wind keys are (time in seconds, speed in m/s, azimuth in degrees).
-OBJ_WIND: tuple[XYZ, ...] = ((0., 3., 180.), (6., 4., 90.), (12., 2.5, 0.))
-OBJ_INITIAL_C = 240.
-# Ignition sits below the start temperature. The hot point is where the rate saturates.
-SOLID_HEATING_VALUE = 18_000_000.
-SOLID_IGNITION_C = 100.
-SOLID_HOT_C = 700.
-SOLID_RATE = 40.
-SOLID_VOLATILE_SHARE = .25
-SOLID_SOOT_YIELD = .04
-DEFAULT_SUN = (48., -32., 5.)
+# The first key is at time 0 and the last key is at a positive time. Wind is the air.
+AIR_WIND: tuple[XYZ, ...] = ((0., 2.6, 30.), (8., 3.4, 55.), (16., 2.2, 18.))
+MESH_MARGIN_MM: XYZ = (400., 400., 400.)
+SEAT_CLEARANCE_MM = 2.
+VAPOR_SATURATION = 0.016
+VAPOR_LAYER = 0.011
+VAPOR_VISUAL = 28.
+VAPOR_DENSITY_CAP = 0.45
+COURSED = "coursed"
+GRAIN = "grain"
+SOIL = "soil"
+SOIL_DARK = (0.22, 0.12, 0.05)
+SOIL_LIGHT = (0.40, 0.24, 0.10)
+SOIL_SCALE = 0.55
+SOIL_DETAIL = 2.
+SOIL_BUMP = 0.12
+BRICK_SCALE = 1.
+BRICK_WIDTH = 0.28
+BRICK_ROW = 0.12
+BRICK_MORTAR = 0.008
+BRICK_MORTAR_SMOOTH = 0.04
+BRICK_LIGHT_GAIN = 1.12
+BRICK_DARK_GAIN = 0.55
+BRICK_BUMP = 0.32
+TILE_COLOR = (0.30, 0.18, 0.13)
+TILE_SCALE = 1.
+TILE_WIDTH = 0.34
+TILE_ROW = 0.15
+TILE_MORTAR = 0.012
+TILE_LIGHT_GAIN = 1.
+TILE_DARK_GAIN = 0.62
+TILE_BUMP = 0.18
+MORTAR_COLOR = (0.48, 0.45, 0.41)
+ROOF_NORMAL_Z = 0.45
+BRICK_BUMP_M = 0.01
+GRAIN_STOPS = (0.24, 0.76)
+GRAIN_GAINS = (0.28, 1.65)
+GRAIN_DETAIL = 5.
+GRAIN_NOISE_ROUGHNESS = 0.68
+GRAIN_BUMP = 0.42
+GRAIN_RELIEF = 0.00035
+PLANCK_SLOPE = -22135.
+INCANDESCENT_GAIN = 1.4e9
+FLAME_VIEW_GAIN = 2.e-7
+STEAM_COLOR = (0.80, 0.85, 0.88, 1.)
+STEAM_ANISOTROPY = 0.08
+# Altitude in degrees, azimuth in degrees, irradiance in W/m^2.
+DEFAULT_SUN = (38., 196., 5.)
+SUN_DISC_DEG = 0.53
+SKY_STRENGTH = 0.045
+SKY_VIEW = 0.85
+VIEW_EXPOSURE = 0.
+SHOT_SETTLE_S = 0.45
+EEVEE_SHADOW_RAYS = 4
+EEVEE_SHADOW_SCALE = 1.
 FALL_HALF = 0.5
 SENSOR_HEIGHT_MM = 24.
-VIEW_MARGIN = 1.35
-VIEW_ELEVATION = 68.
-VIEW_AZIMUTH = 32.
+VIEW_MARGIN = 1.08
+VIEW_ELEVATION = 64.
+VIEW_AZIMUTH = -36.
+SUBJECT_DISTANCE_M = 10.5
+SUBJECT_LENS_MM = 58.
+SUBJECT_AIM = 0.40
 CLIP_START = 0.01
 CLIP_END = 1000.
 STATE_STRIDE = 16
@@ -155,6 +224,8 @@ S_SOLID, S_FUEL, S_VAPOR, S_RADIATION = 0, 1, 2, 3
 S_GT, S_GK, S_GCP = 4, 5, 6
 S_ST, S_SK, S_SCP = 7, 8, 9
 S_POWER, S_EMISSION, S_BURNED = 10, 11, 12
+S_STEAM = 13
+GAS_ENTHALPY, GAS_OXYGEN, GAS_FUEL, GAS_VAPOR = 0, 1, 2, 3
 G_MATERIAL, G_POROSITY, G_WALL, G_JET = 0, 1, 2, 5
 
 
@@ -224,6 +295,7 @@ class Material:
     rate: float = 0.
     volatile_share: float = 0.
     soot_yield: float = 0.
+    finish: str = GRAIN
 
 
 class Shape(StrEnum):
@@ -253,6 +325,7 @@ class Environment:
     terrain: bool = False
     materials: tuple[Region, ...] = ()
     replace: tuple[Region, ...] = ()
+    initial_c: float = 20.
 
 
 @dataclass(frozen=True, slots=True)
@@ -376,17 +449,24 @@ SCENES = {s.name: s for s in (outdoor(),)}
 
 
 def mesh_scene(path: Path, config: Config) -> Scene:
-    """One imported body. The same wind, heat, and fuel wrap every OBJ."""
+    """Any imported body. Warm soil, gravity, and the wind. No blower and no fuel."""
     relative = path.resolve().relative_to(ROOT).as_posix()
+    earth = Material(
+        EARTH_NAME, EARTH_DENSITY, ((config.ambient_c, EARTH_CP),),
+        ((config.ambient_c, EARTH_CONDUCTIVITY),), EARTH_COLOR, EARTH_ROUGHNESS,
+        emissivity=EARTH_EMISSIVITY, grain_mm=EARTH_GRAIN_MM,
+        heating_value=EARTH_HEATING_VALUE, rate=EARTH_BURN_RATE,
+        volatile_share=EARTH_MOISTURE, finish=SOIL)
     solid = Material(
         SOLID_NAME, SOLID_DENSITY, ((config.ambient_c, SOLID_CP),),
         ((config.ambient_c, SOLID_CONDUCTIVITY),), SOLID_COLOR, SOLID_ROUGHNESS,
-        emissivity=SOLID_EMISSIVITY, heating_value=SOLID_HEATING_VALUE,
-        ignition_c=SOLID_IGNITION_C, hot_c=SOLID_HOT_C, rate=SOLID_RATE,
-        volatile_share=SOLID_VOLATILE_SHARE, soot_yield=SOLID_SOOT_YIELD)
+        emissivity=SOLID_EMISSIVITY, grain_mm=SOLID_GRAIN_MM, finish=COURSED,
+        heating_value=SOLID_HEATING_VALUE, rate=SOLID_BURN_RATE,
+        volatile_share=SOLID_MOISTURE, soot_yield=SOLID_SOOT)
     body = Item(Path(relative).stem, SOLID_NAME, (0., 0., 0.), (0., 0., 0.), Shape.MESH,
-                initial_c=OBJ_INITIAL_C, file=relative)
-    return Scene(path.stem, Environment("", SOLID_NAME), (solid,), (body,), (), (), OBJ_WIND, (), DEFAULT_SUN)
+                initial_c=SOLID_INITIAL_C, file=relative)
+    ground = Environment("", EARTH_NAME, terrain=True, initial_c=EARTH_INITIAL_C)
+    return Scene(path.stem, ground, (earth, solid), (body,), (), (), AIR_WIND, (), DEFAULT_SUN)
 
 
 # Geometry and units
@@ -425,12 +505,17 @@ class Grid:
     step: float
 
     @classmethod
-    def around(cls, items: tuple[Item, ...], config: Config, calm: bool, local_bounds=()):
+    def around(cls, items: tuple[Item, ...], config: Config, calm: bool, local_bounds=(),
+               margin: XYZ | None = None, sink_mm: float = 0.):
         boxes = np.stack([bounds(item, rest(item), local_bounds[index] if index < len(local_bounds) else None)
                           for index, item in enumerate(items)])
-        x, y, z = config.calm_margin_mm if calm else config.margin_mm
+        if margin is None:
+            x, y, z = config.calm_margin_mm if calm else config.margin_mm
+        else:
+            x, y, z = margin
         h = config.cell_mm
-        lo = np.floor((boxes[:, 0].min(0) - (x, y, min(x, y))) / h)
+        below = sink_mm if sink_mm else min(x, y)
+        lo = np.floor((boxes[:, 0].min(0) - (x, y, below)) / h)
         hi = np.ceil((boxes[:, 1].max(0) + (x, y, z)) / h)
         return cls(lo * h, (hi - lo).astype(int), h)
 
@@ -483,6 +568,7 @@ class Domain:
     energy: float
     oxidation: wp.vec3
     aerosol: wp.vec2
+    vapor_cap: float
     directions: wp.array(dtype=wp.vec3i)
     weights: wp.array(dtype=float)
 
@@ -507,13 +593,14 @@ class Substance:
 @wp.struct
 class Fields:
     velocity: wp.array(dtype=wp.vec3)
-    gas: wp.array(dtype=wp.vec4)     # enthalpy, oxygen, fuel in O2 equivalents, aerosol
+    gas: wp.array(dtype=wp.vec4)     # enthalpy, oxygen, fuel in O2 equivalents, vapor or aerosol
     solid: wp.array(dtype=wp.float64)  # energy per occupied volume
     fuel: wp.array(dtype=wp.float64)   # remaining oxidation capacity per occupied volume
     gas_props: wp.array(dtype=wp.vec3)
     solid_props: wp.array(dtype=wp.vec3)
     radiation: wp.array(dtype=float)
     vapor: wp.array(dtype=float)
+    steam: wp.array(dtype=float)
     power: wp.array(dtype=float)
     emission: wp.array(dtype=float)
     burned: wp.array(dtype=wp.float64)
@@ -745,17 +832,29 @@ def harmonic(a: float, b: float):
 
 @wp.kernel
 def devolatilize(d: Domain, geom: Geometry, db: Substance, s: Fields):
-    # Impermeable fuels release vapour at exposed faces. Porous fuels react in situ.
+    # Moist soil releases steam. Fuel, when a material actually has a burn rate, still
+    # releases combustible vapour. Steam never enters the fuel channel.
     i = wp.tid()
-    if geom.void[i] != 0.0 or float(s.fuel[i]) <= 0.0:
+    if geom.void[i] != 0.0:
         return
     law = db.chemistry[geom.material[i]]
+    pos = coord(i, d.n)
+    if law[2] == 0.0:
+        if law[3] <= 0.0:
+            return
+        amount = law[3] * d.dt / float(FACE_LINKS)
+        for q in range(1, FACE_LINKS + 1):
+            j = address(pos + d.directions[q], d.n)
+            if j >= 0 and geom.void[j] > 0.0:
+                wp.atomic_add(s.steam, j, amount)
+        return
+    if float(s.fuel[i]) <= 0.0:
+        return
     activation = wp.clamp((s.solid_props[i][0] - law[0]) * law[1], 0.0, 1.0)
     if activation == 0.0:
         return
-    pos = coord(i, d.n)
-    amount = wp.min(float(s.fuel[i]) / 6.0, d.air[2] * law[2] * activation * d.dt / 6.0)
-    for q in range(1, 7):
+    amount = wp.min(float(s.fuel[i]) / float(FACE_LINKS), d.air[2] * law[2] * activation * d.dt / float(FACE_LINKS))
+    for q in range(1, FACE_LINKS + 1):
         j = address(pos + d.directions[q], d.n)
         if j >= 0 and geom.void[j] > 0.0:
             wp.atomic_add(s.vapor, j, amount)
@@ -809,7 +908,12 @@ def exchange(d: Domain, geom: Geometry, db: Substance, s: Fields, updated: wp.ar
         g = (g + incoming) / (1.0 + weight)
         g[0] += gas_heat / p
         g[2] += s.vapor[i] / p
+        steam = s.steam[i] / p
+        if steam > 0.0:
+            room = wp.max(0.0, d.vapor_cap - g[3])
+            g[3] = g[3] + wp.min(steam, room)
         s.vapor[i] = 0.0
+        s.steam[i] = 0.0
         if p < 1.0:
             diameter = db.surface[m][1]
             if diameter == 0.0:
@@ -1132,6 +1236,44 @@ def paces(config: Config, grid: Grid, keys: tuple[XYZ, ...], items: tuple[Item, 
     return dx, 1. / (config.fps * steps), steps
 
 
+def lay_vapor(gas: np.ndarray, geo: Occupancy, earth: int) -> int:
+    """A thin layer of vapor in the air cells that sit on soil."""
+    nx, ny, nz = (int(axis) for axis in geo.grid.shape)
+    void = geo.p.reshape(nz, ny, nx)
+    mid = geo.mid.reshape(nz, ny, nx)
+    solid = (mid == earth) & (void < HALF)
+    air = void > HALF
+    below = np.zeros_like(solid)
+    if nz > 1:
+        below[1:] = solid[:-1]
+    layer = (air & below).ravel()
+    gas[layer, GAS_VAPOR] = VAPOR_LAYER
+    return int(layer.sum())
+
+
+def prime_state(gas: np.ndarray, solid: np.ndarray, geo: Occupancy, scene: Scene) -> None:
+    """Temperatures of the imported body and the ground. Moisture is not fuel."""
+    tables = geo.db
+    for item, ids in zip(geo.items, geo.cells):
+        if len(ids) == 0:
+            continue
+        solid[ids] = tables.enthalpy(tables.ids[item.material], item.initial_c)
+        gas[ids, GAS_ENTHALPY] = tables.enthalpy(0, item.initial_c)
+    name = scene.environment.material
+    if not name or name not in tables.ids:
+        return
+    earth = tables.ids[name]
+    row = tables.rows[earth]
+    body = np.flatnonzero((geo.mid == earth) & (geo.owner < 0) & (geo.p < 1.))
+    if body.size:
+        solid[body] = tables.enthalpy(earth, scene.environment.initial_c)
+        pores = body[geo.p[body] > 0.]
+        gas[pores, GAS_ENTHALPY] = tables.enthalpy(0, scene.environment.initial_c)
+    if row.rate == 0. and row.volatile_share > 0.:
+        seeded = lay_vapor(gas, geo, earth)
+        print(f"Ground cells {body.size}  vapor cells {seeded}", flush=True)
+
+
 def lattice(config: Config, grid: Grid, keys: tuple[XYZ, ...], items: tuple[Item, ...]) -> tuple[Domain, int]:
     dx, dt, steps = paces(config, grid, keys, items)
     d = Domain()
@@ -1148,6 +1290,7 @@ def lattice(config: Config, grid: Grid, keys: tuple[XYZ, ...], items: tuple[Item
     d.oxidation = wp.vec3(config.gas_ignition_c + K0, 1. / (config.gas_hot_c - config.gas_ignition_c),
                           config.oxidation_rate)
     d.aerosol = wp.vec2(config.gas_soot_yield, config.soot_oxidation)
+    d.vapor_cap = VAPOR_SATURATION
     return d, steps
 
 
@@ -1173,11 +1316,9 @@ class Solver:
         s.velocity = wp.zeros(n, dtype=wp.vec3)
         self.old_u = wp.empty_like(s.velocity)
         gas = np.zeros((n, 4), np.float32)
-        gas[:, 1] = self.d.air[2]
+        gas[:, GAS_OXYGEN] = self.d.air[2]
         solid = np.zeros(n, np.float32)
-        for item, ids in zip(items, self.geo.cells):
-            solid[ids] = self.tables.enthalpy(self.tables.ids[item.material], item.initial_c)
-            gas[ids, 0] = self.tables.enthalpy(0, item.initial_c)
+        prime_state(gas, solid, self.geo, scene)
         s.solid = wp.array(solid, dtype=wp.float64)
         s.fuel = wp.array(self.tables.capacity[self.geo.mid], dtype=wp.float64)
         s.gas = wp.array(gas, dtype=wp.vec4)
@@ -1186,6 +1327,7 @@ class Solver:
         s.solid_props = wp.empty_like(s.gas_props)
         s.radiation = wp.zeros(n, dtype=float)
         s.vapor = wp.zeros(n, dtype=float)
+        s.steam = wp.zeros(n, dtype=float)
         s.power = wp.zeros(n, dtype=float)
         s.emission = wp.zeros(n, dtype=float)
         s.burned = wp.zeros(n, dtype=wp.float64)
@@ -1313,7 +1455,8 @@ COMMON = (
     f"const int S_RADIATION = {S_RADIATION};\nconst int S_GT = {S_GT};\nconst int S_GK = {S_GK};\n"
     f"const int S_GCP = {S_GCP};\nconst int S_ST = {S_ST};\nconst int S_SK = {S_SK};\n"
     f"const int S_SCP = {S_SCP};\nconst int S_POWER = {S_POWER};\nconst int S_EMISSION = {S_EMISSION};\n"
-    f"const int S_BURNED = {S_BURNED};\n"
+    f"const int S_BURNED = {S_BURNED};\nconst int S_STEAM = {S_STEAM};\n"
+    f"const float VAPOR_SATURATION = {VAPOR_SATURATION:.6f};\n"
     + """
 int addr(ivec3 p) {
   if (p.x < 0 || p.y < 0 || p.z < 0 || p.x >= domain.n.x || p.y >= domain.n.y || p.z >= domain.n.z)
@@ -1563,6 +1706,13 @@ void main() {
 }
 """, ("porosity", "material", "wall", "jet", "velocity", "prior", "cell", "population", "streamed"))
         self.vapor = Program(DEVOL + """
+float moisture_of(int j) {
+  if (porosity[j] != 0.0) return 0.0;
+  vec4 law = domain.chemistry[int(material[j] + 0.5)];
+  if (law.z != 0.0 || law.w <= 0.0) return 0.0;
+  return law.w * domain.timing.y / float(FACE_COUNT);
+}
+
 void main() {
   uint gid = gl_GlobalInvocationID.x;
   if (!live(gid)) return;
@@ -1570,11 +1720,16 @@ void main() {
   if (porosity[i] <= 0.0) return;
   ivec3 pos = cell_of(i);
   float added = 0.0;
+  float moist = 0.0;
   for (int q = 1; q <= FACE_COUNT; q++) {
     int j = addr(pos + dir_of(q));
-    if (j >= 0) added += release_of(j);
+    if (j >= 0) {
+      added += release_of(j);
+      moist += moisture_of(j);
+    }
   }
   cell[i * STATE_STRIDE + S_VAPOR] += added;
+  cell[i * STATE_STRIDE + S_STEAM] += moist;
 }
 """, ("porosity", "material", "cell"))
         self.fuel = Program(DEVOL + """
@@ -1646,7 +1801,13 @@ void main() {
     g = (g + incoming) / (1.0 + inflow);
     g.x += gas_heat / p;
     g.z += cell[i * STATE_STRIDE + S_VAPOR] / p;
+    float steam = cell[i * STATE_STRIDE + S_STEAM] / p;
+    if (steam > 0.0) {
+      float room = max(0.0, VAPOR_SATURATION - g.w);
+      g.w += min(steam, room);
+    }
     cell[i * STATE_STRIDE + S_VAPOR] = 0.0;
+    cell[i * STATE_STRIDE + S_STEAM] = 0.0;
     if (p < 1.0) {
       float diameter = domain.surface[m].y;
       if (diameter == 0.0) diameter = domain.timing.x;
@@ -1798,10 +1959,8 @@ class VulkanSolver:
         cell = np.zeros((count, STATE_STRIDE), np.float32)
         cell[:, S_FUEL] = self.tables.capacity[self.geo.mid]
         gas = np.zeros((count, GAS_STRIDE), np.float32)
-        gas[:, 1] = config.air_density * config.oxygen
-        for item, ids in zip(items, self.geo.cells):
-            cell[ids, S_SOLID] = self.tables.enthalpy(self.tables.ids[item.material], item.initial_c)
-            gas[ids, 0] = self.tables.enthalpy(0, item.initial_c)
+        gas[:, GAS_OXYGEN] = config.air_density * config.oxygen
+        prime_state(gas, cell[:, S_SOLID], self.geo, scene)
         velocity = np.zeros((count, VEL_STRIDE), np.float32)
         velocity[:, 3] = 1.
         self.host_cell = cell
@@ -2123,7 +2282,14 @@ def imported_mesh(item: Item) -> tuple[bpy.types.Mesh, float]:
     bm.from_mesh(mesh)
     bm.normal_update()
     volume = float(bm.calc_volume())
+    if volume < 0.:
+        bmesh.ops.recalc_face_normals(bm, faces=list(bm.faces))
+        volume = float(bm.calc_volume())
+    for face in bm.faces:
+        face.smooth = False
+    bm.to_mesh(mesh)
     bm.free()
+    mesh.update()
     if volume <= 0. or not math.isfinite(volume):
         raise ValueError(f"Non-positive volume for {path.name}")
     for obj in added:
@@ -2258,11 +2424,150 @@ def incandescence(nodes: Nodes, emissivity: float):
     # Visible-band approximation to Planck radiance near the red end of the spectrum.
     ratio = nodes.node("ShaderNodeMath")
     ratio.operation = "DIVIDE"
-    ratio.inputs[0].default_value = -22135.
+    ratio.inputs[0].default_value = PLANCK_SLOPE
     nodes.wire(temperature, "Fac", ratio, 1)
     intensity = nodes.scalar("EXPONENT", ratio, 0, 0.)
-    strength = nodes.scalar("MULTIPLY", intensity, 0, emissivity * 1.4e9)
+    strength = nodes.scalar("MULTIPLY", intensity, 0, emissivity * INCANDESCENT_GAIN)
     return color, strength
+
+
+def rgba(color: XYZ, gain: float = 1.) -> tuple[float, float, float, float]:
+    red, green, blue = np.clip(np.multiply(color, gain), 0., 1.)
+    return (float(red), float(green), float(blue), 1.)
+
+
+def course_vector(nodes: Nodes):
+    """Brick rows follow the face. Object XY would stripe a vertical wall."""
+    coord = nodes.node("ShaderNodeTexCoord")
+    geom = nodes.node("ShaderNodeNewGeometry")
+    absolute = nodes.node("ShaderNodeVectorMath")
+    absolute.operation = "ABSOLUTE"
+    nodes.wire(geom, "Normal", absolute, 0)
+    parts = nodes.node("ShaderNodeSeparateXYZ")
+    nodes.wire(coord, "Object", parts, "Vector")
+    weights = nodes.node("ShaderNodeSeparateXYZ")
+    nodes.wire(absolute, "Vector", weights, "Vector")
+    span = nodes.node("ShaderNodeMath")
+    span.operation = "ADD"
+    span_y = nodes.node("ShaderNodeMath")
+    span_y.operation = "ADD"
+    nodes.wire(weights, "Y", span_y, 0)
+    nodes.wire(weights, "Z", span_y, 1)
+    nodes.wire(weights, "X", span, 0)
+    nodes.wire(span_y, "Value", span, 1)
+    total = None
+    for weight, along, up in (("X", "Y", "Z"), ("Y", "X", "Z"), ("Z", "X", "Y")):
+        share = nodes.node("ShaderNodeMath")
+        share.operation = "DIVIDE"
+        nodes.wire(weights, weight, share, 0)
+        nodes.wire(span, "Value", share, 1)
+        made = nodes.node("ShaderNodeCombineXYZ")
+        nodes.wire(parts, along, made, "X")
+        nodes.wire(parts, up, made, "Y")
+        scaled = nodes.node("ShaderNodeVectorMath")
+        scaled.operation = "SCALE"
+        nodes.wire(made, "Vector", scaled, 0)
+        nodes.wire(share, "Value", scaled, "Scale")
+        if total is None:
+            total = scaled
+            continue
+        added = nodes.node("ShaderNodeVectorMath")
+        added.operation = "ADD"
+        nodes.wire(total, "Vector", added, 0)
+        nodes.wire(scaled, "Vector", added, 1)
+        total = added
+    return total
+
+
+def brick_node(nodes: Nodes, vector, scale: float, width: float, row: float, mortar: float,
+               primary: tuple[float, float, float, float], secondary: tuple[float, float, float, float],
+               mortar_color: tuple[float, float, float, float]):
+    brick = nodes.node("ShaderNodeTexBrick", Scale=scale, Mortar_Size=mortar,
+                       Mortar_Smooth=BRICK_MORTAR_SMOOTH, Brick_Width=width, Row_Height=row)
+    brick.inputs["Color1"].default_value = primary
+    brick.inputs["Color2"].default_value = secondary
+    brick.inputs["Mortar"].default_value = mortar_color
+    nodes.wire(vector, "Vector", brick, "Vector")
+    return brick
+
+
+def patterned_bsdf(nodes: Nodes, data: Material, texture, bump: float):
+    bsdf = nodes.node("ShaderNodeBsdfPrincipled", Roughness=data.roughness, Metallic=data.metallic)
+    nodes.wire(texture, "Color", bsdf, "Base Color")
+    relief = nodes.node("ShaderNodeBump", Strength=bump, Distance=BRICK_BUMP_M)
+    nodes.wire(texture, "Fac", relief, "Height")
+    nodes.wire(relief, "Normal", bsdf, "Normal")
+    color, strength = incandescence(nodes, data.emissivity)
+    nodes.wire(color, "Color", bsdf, "Emission Color")
+    nodes.wire(strength, 0, bsdf, "Emission Strength")
+    return bsdf
+
+
+def grain_surface(nodes: Nodes, data: Material, output) -> None:
+    bsdf = nodes.node("ShaderNodeBsdfPrincipled", Roughness=data.roughness, Metallic=data.metallic)
+    nodes.wire(bsdf, "BSDF", output, "Surface")
+    coords = nodes.node("ShaderNodeTexCoord")
+    texture = nodes.node("ShaderNodeTexNoise", Scale=1. / (data.grain_mm * MM),
+                         Detail=GRAIN_DETAIL, Roughness=GRAIN_NOISE_ROUGHNESS)
+    nodes.wire(coords, "Object", texture, "Vector")
+    tone = nodes.node("ShaderNodeValToRGB")
+    for marker, level, gain in zip(tone.color_ramp.elements, GRAIN_STOPS, GRAIN_GAINS):
+        marker.position = level
+        marker.color = rgba(data.color, gain)
+    nodes.wire(texture, "Fac", tone, "Fac")
+    nodes.wire(tone, "Color", bsdf, "Base Color")
+    relief = nodes.node("ShaderNodeBump", Strength=GRAIN_BUMP, Distance=data.grain_mm * GRAIN_RELIEF)
+    nodes.wire(texture, "Fac", relief, "Height")
+    nodes.wire(relief, "Normal", bsdf, "Normal")
+    color, strength = incandescence(nodes, data.emissivity)
+    nodes.wire(color, "Color", bsdf, "Emission Color")
+    nodes.wire(strength, 0, bsdf, "Emission Strength")
+
+
+def soil_surface(nodes: Nodes, data: Material, output) -> None:
+    bsdf = nodes.node("ShaderNodeBsdfPrincipled", Roughness=data.roughness, Metallic=data.metallic)
+    nodes.wire(bsdf, "BSDF", output, "Surface")
+    coords = nodes.node("ShaderNodeTexCoord")
+    texture = nodes.node("ShaderNodeTexNoise", Scale=SOIL_SCALE, Detail=SOIL_DETAIL,
+                         Roughness=GRAIN_NOISE_ROUGHNESS)
+    nodes.wire(coords, "Object", texture, "Vector")
+    tone = nodes.node("ShaderNodeValToRGB")
+    tone.color_ramp.elements[0].position = GRAIN_STOPS[0]
+    tone.color_ramp.elements[0].color = rgba(SOIL_DARK)
+    tone.color_ramp.elements[1].position = GRAIN_STOPS[1]
+    tone.color_ramp.elements[1].color = rgba(SOIL_LIGHT)
+    nodes.wire(texture, "Fac", tone, "Fac")
+    nodes.wire(tone, "Color", bsdf, "Base Color")
+    relief = nodes.node("ShaderNodeBump", Strength=SOIL_BUMP, Distance=BRICK_BUMP_M)
+    nodes.wire(texture, "Fac", relief, "Height")
+    nodes.wire(relief, "Normal", bsdf, "Normal")
+    color, strength = incandescence(nodes, data.emissivity)
+    nodes.wire(color, "Color", bsdf, "Emission Color")
+    nodes.wire(strength, 0, bsdf, "Emission Strength")
+
+
+def coursed_surface(nodes: Nodes, data: Material, output) -> None:
+    """Steep faces read as brick. Shallow upward faces read as darker tile."""
+    geom = nodes.node("ShaderNodeNewGeometry")
+    split = nodes.node("ShaderNodeSeparateXYZ")
+    nodes.wire(geom, "Normal", split, "Vector")
+    slope = nodes.node("ShaderNodeMath")
+    slope.operation = "GREATER_THAN"
+    nodes.wire(split, "Z", slope, 0)
+    slope.inputs[1].default_value = ROOF_NORMAL_Z
+    mortar = rgba(MORTAR_COLOR)
+    vector = course_vector(nodes)
+    brick = brick_node(nodes, vector, BRICK_SCALE, BRICK_WIDTH, BRICK_ROW, BRICK_MORTAR,
+                       rgba(data.color, BRICK_LIGHT_GAIN), rgba(data.color, BRICK_DARK_GAIN), mortar)
+    tile = brick_node(nodes, vector, TILE_SCALE, TILE_WIDTH, TILE_ROW, TILE_MORTAR,
+                      rgba(TILE_COLOR, TILE_LIGHT_GAIN), rgba(TILE_COLOR, TILE_DARK_GAIN), mortar)
+    wall = patterned_bsdf(nodes, data, brick, BRICK_BUMP)
+    roof = patterned_bsdf(nodes, data, tile, TILE_BUMP)
+    mix = nodes.node("ShaderNodeMixShader")
+    nodes.wire(slope, "Value", mix, 0)
+    nodes.wire(wall, "BSDF", mix, 1)
+    nodes.wire(roof, "BSDF", mix, 2)
+    nodes.wire(mix, "Shader", output, "Surface")
 
 
 def surface_material(data: Material) -> bpy.types.Material:
@@ -2271,23 +2576,12 @@ def surface_material(data: Material) -> bpy.types.Material:
     nodes = Nodes(material.node_tree)
     nodes.tree.nodes.clear()
     output = nodes.node("ShaderNodeOutputMaterial")
-    bsdf = nodes.node("ShaderNodeBsdfPrincipled", Roughness=data.roughness, Metallic=data.metallic)
-    nodes.wire(bsdf, "BSDF", output, "Surface")
-    coords = nodes.node("ShaderNodeTexCoord")
-    texture = nodes.node("ShaderNodeTexNoise", Scale=1. / (data.grain_mm * MM), Detail=5., Roughness=.68)
-    nodes.wire(coords, "Object", texture, "Vector")
-    tone = nodes.node("ShaderNodeValToRGB")
-    for marker, level, gain in zip(tone.color_ramp.elements, (.24, .76), (.28, 1.65)):
-        marker.position = level
-        marker.color = (*np.multiply(data.color, gain), 1.)
-    nodes.wire(texture, "Fac", tone, "Fac")
-    nodes.wire(tone, "Color", bsdf, "Base Color")
-    relief = nodes.node("ShaderNodeBump", Strength=.42, Distance=data.grain_mm * .00035)
-    nodes.wire(texture, "Fac", relief, "Height")
-    nodes.wire(relief, "Normal", bsdf, "Normal")
-    color, strength = incandescence(nodes, data.emissivity)
-    nodes.wire(color, "Color", bsdf, "Emission Color")
-    nodes.wire(strength, 0, bsdf, "Emission Strength")
+    if data.finish == COURSED:
+        coursed_surface(nodes, data, output)
+    elif data.finish == SOIL:
+        soil_surface(nodes, data, output)
+    else:
+        grain_surface(nodes, data, output)
     return material
 
 
@@ -2344,42 +2638,46 @@ class EnvironmentHeat:
 
 def lighting(spec: Scene, config: Config):
     scene = bpy.context.scene
-    scene.render.engine = "CYCLES"
-    prefs = bpy.context.preferences.addons["cycles"].preferences
-    prefs.compute_device_type = "NONE"
-    prefs.refresh_devices()
-    for device in prefs.devices:
-        device.use = device.type == "CPU"
-    scene.cycles.device = "CPU"
-    scene.cycles.preview_samples = config.preview_samples
-    scene.cycles.use_preview_denoising = True
-    scene.cycles.preview_denoiser = "OPENIMAGEDENOISE"
-    scene.cycles.preview_denoising_start_sample = 2
+    # The field stays on Vulkan compute. The viewport is EEVEE so this Iris Xe
+    # shows the mesh, the sun, and a shadow without a path-traced sample cloud.
+    scene.render.engine = "BLENDER_EEVEE"
+    scene.eevee.use_shadows = True
+    scene.eevee.shadow_ray_count = EEVEE_SHADOW_RAYS
+    scene.eevee.shadow_resolution_scale = EEVEE_SHADOW_SCALE
     scene.view_settings.view_transform = "AgX"
+    scene.view_settings.exposure = VIEW_EXPOSURE
     scene.world = bpy.data.worlds.new("Atmosphere")
     scene.world.use_nodes = True
     nodes = Nodes(scene.world.node_tree)
     nodes.tree.nodes.clear()
     altitude, azimuth, power = spec.sun
     sun = bpy.data.lights.new("Sun", "SUN")
-    sun.energy, sun.angle = power, math.radians(.53)
+    sun.energy, sun.angle = power, math.radians(SUN_DISC_DEG)
+    if hasattr(sun, "use_shadow"):
+        sun.use_shadow = True
     lamp = link("Sun", sun)
     lamp.rotation_euler = (math.radians(90 - altitude), 0., math.radians(azimuth))
     sky = nodes.node("ShaderNodeTexSky")
     sky.sky_type = "MULTIPLE_SCATTERING"
     sky.sun_elevation, sky.sun_rotation = math.radians(altitude), math.radians(azimuth)
     sky.sun_disc = False
-    background = nodes.node("ShaderNodeBackground", Strength=.35)
-    nodes.wire(sky, "Color", background, "Color")
-    nodes.wire(background, "Background", nodes.node("ShaderNodeOutputWorld"), "Surface")
+    # Camera rays see a blue sky. Bounce light stays dim so the soil keeps its colour.
+    seen = nodes.node("ShaderNodeBackground", Strength=SKY_VIEW)
+    bounce = nodes.node("ShaderNodeBackground", Strength=SKY_STRENGTH)
+    nodes.wire(sky, "Color", seen, "Color")
+    nodes.wire(sky, "Color", bounce, "Color")
+    path = nodes.node("ShaderNodeLightPath")
+    mix = nodes.node("ShaderNodeMixShader")
+    nodes.wire(path, "Is Camera Ray", mix, 0)
+    nodes.wire(bounce, "Background", mix, 1)
+    nodes.wire(seen, "Background", mix, 2)
+    nodes.wire(mix, "Shader", nodes.node("ShaderNodeOutputWorld"), "Surface")
 
 
 class Volume:
     """One reusable geometry node tree evaluates the lattice into named VDB grids."""
 
     def __init__(self, grid: Grid, config: Config):
-        self.extinction = config.smoke_extinction
-        self.ambient = config.ambient_c + K0
         self.cloud = bpy.data.pointclouds.new("Samples")
         self.cloud.resize(grid.count)
         holder = link("Samples", self.cloud)
@@ -2446,7 +2744,7 @@ class Volume:
         nodes = Nodes(material.node_tree)
         nodes.tree.nodes.clear()
         shader = nodes.node("ShaderNodeVolumePrincipled", Density_Attribute="density",
-                            Temperature_Attribute="", Color=(.46, .43, .40, 1.), Anisotropy=.32)
+                            Temperature_Attribute="", Color=STEAM_COLOR, Anisotropy=STEAM_ANISOTROPY)
         nodes.wire(nodes.attribute("gas_kelvin"), "Fac", shader, "Temperature")
         nodes.wire(nodes.attribute("reaction"), "Fac", shader, "Blackbody Intensity")
         nodes.wire(shader, "Volume", nodes.node("ShaderNodeOutputMaterial"), "Volume")
@@ -2454,9 +2752,9 @@ class Volume:
 
     def update(self, frame: Arrays):
         gas, t, p = frame["gas"], frame["temperature"], frame["void"]
-        rise = np.maximum(0., t - self.ambient)
-        density = p * (self.extinction * gas[:, 3] + .00008 * rise)
-        emission = frame["flame"] * 2.e-7 + p * gas[:, 3] * 4.
+        vapor = np.maximum(gas[:, GAS_VAPOR], 0.)
+        density = np.minimum(p * VAPOR_VISUAL * vapor, VAPOR_DENSITY_CAP)
+        emission = frame["flame"] * FLAME_VIEW_GAIN
         for key, array in (("density", density), ("gas_kelvin", t), ("reaction", emission)):
             self.cloud.attributes[key].data.foreach_set("value", np.ascontiguousarray(array, np.float32))
         self.cloud.update_tag()
@@ -2537,6 +2835,8 @@ class View:
         self.space.clip_start = CLIP_START
         self.space.clip_end = CLIP_END
         self.space.shading.type = "RENDERED"
+        self.space.shading.use_scene_lights = True
+        self.space.shading.use_scene_world = True
         self.space.shading.use_scene_lights_render = True
         self.space.shading.use_scene_world_render = True
 
@@ -2593,6 +2893,58 @@ class View:
         region.view_rotation = Euler((math.radians(VIEW_ELEVATION), 0., math.radians(VIEW_AZIMUTH)),
                                      "XYZ").to_quaternion()
         self.area.tag_redraw()
+
+    def frame_subject(self, items: tuple[Item, ...]) -> None:
+        boxes = [bounds(item, rest(item), self.local_bounds[index]) for index, item in enumerate(items)]
+        lo = np.min([box[0] for box in boxes], axis=0)
+        hi = np.max([box[1] for box in boxes], axis=0)
+        center = (lo + hi) * HALF
+        center = np.array((center[0], center[1], lo[2] + (hi[2] - lo[2]) * SUBJECT_AIM), float)
+        self.space.lens = SUBJECT_LENS_MM
+        region = self.space.region_3d
+        region.view_perspective = "PERSP"
+        region.view_location = Vector((center * MM).tolist())
+        region.view_distance = SUBJECT_DISTANCE_M
+        region.view_rotation = Euler((math.radians(VIEW_ELEVATION), 0., math.radians(VIEW_AZIMUTH)),
+                                     "XYZ").to_quaternion()
+        self.area.tag_redraw()
+        print(f"Camera {SUBJECT_DISTANCE_M:.1f} m  lens {SUBJECT_LENS_MM:.0f} mm", flush=True)
+
+    def clear_earth(self) -> None:
+        kept = []
+        for obj in self.environment:
+            if obj.name != EARTH_NAME:
+                kept.append(obj)
+                continue
+            mesh = obj.data
+            bpy.data.objects.remove(obj, do_unlink=True)
+            if mesh.users == 0:
+                bpy.data.meshes.remove(mesh)
+        self.environment = kept
+
+    def build_earth(self, items: tuple[Item, ...]) -> None:
+        boxes = [bounds(item, rest(item), self.local_bounds[index]) for index, item in enumerate(items)]
+        lo = np.min([box[0] for box in boxes], axis=0)
+        hi = np.max([box[1] for box in boxes], axis=0)
+        low = np.array((lo[0] - EARTH_APRON_MM, lo[1] - EARTH_APRON_MM, -EARTH_DEPTH_MM), float)
+        high = np.array((hi[0] + EARTH_APRON_MM, hi[1] + EARTH_APRON_MM, 0.), float)
+        mesh = bpy.data.meshes.new(EARTH_NAME)
+        bm = bmesh.new()
+        bmesh.ops.create_cube(bm, size=1.)
+        size = (high - low) * MM
+        centre = (high + low) * 0.5 * MM
+        bmesh.ops.scale(bm, vec=Vector((float(size[0]), float(size[1]), float(size[2]))), verts=list(bm.verts))
+        bmesh.ops.translate(bm, vec=Vector((float(centre[0]), float(centre[1]), float(centre[2]))), verts=list(bm.verts))
+        for face in bm.faces:
+            face.smooth = False
+        bm.to_mesh(mesh)
+        bm.free()
+        mesh.update()
+        kelvin = mesh.attributes.new("kelvin", "FLOAT", "POINT")
+        kelvin.data.foreach_set("value", np.full(len(mesh.vertices), EARTH_INITIAL_C + K0, np.float32))
+        mesh.materials.append(self.materials[EARTH_NAME][1])
+        self.environment.append(link(EARTH_NAME, mesh))
+        bpy.context.view_layer.update()
 
     def present(self, grid: Grid, data: Arrays):
         self.environment_heat.update(data)
@@ -2740,6 +3092,7 @@ class Application:
         self.replay = Replay(args.replay) if args.replay else None
         self.recording = None
         self.pending = False
+        self.earth = False
         self.frame = 0
         self.rows = []
         self.shots = {}
@@ -2749,10 +3102,13 @@ class Application:
             self.config, self.calm = self.replay.config, self.replay.calm
             scene, variant = self.replay.spec, self.replay.variant
         else:
-            self.config, self.calm = Config(cell_mm=args.cell), args.calm
+            self.calm = args.calm
             if args.mesh:
+                self.earth = True
+                self.config = Config(cell_mm=args.cell, ambient_c=AIR_AMBIENT_C)
                 scene, variant = mesh_scene(args.mesh, self.config), ""
             else:
+                self.config = Config(cell_mm=args.cell)
                 scene, variant = SCENES[args.scene], args.variant
         self.last = len(self.replay.files) if self.replay else self.config.end_frame
         if args.stop_at:
@@ -2774,6 +3130,26 @@ class Application:
         self.spec, self.variant = scene, variant.name
         self.items = scene.items + variant.items
         self.view.assemble(self.items)
+        if self.earth:
+            self.items = self.seat_imported(self.items)
+            self.view.clear_earth()
+            self.view.build_earth(self.items)
+
+    def seat_imported(self, items: tuple[Item, ...]) -> tuple[Item, ...]:
+        seated = []
+        for item, local in zip(items, self.view.local_bounds):
+            if local is None:
+                seated.append(item)
+                continue
+            lo, hi = local
+            mid = (lo + hi) * HALF
+            position = (float(-mid[0]), float(-mid[1]), float(-lo[2] + SEAT_CLEARANCE_MM))
+            seated.append(replace(item, position=position))
+            print(f"Seated {item.name} at {position[0]:.1f} {position[1]:.1f} {position[2]:.1f} mm",
+                  flush=True)
+        for item, obj in zip(seated, self.view.bodies):
+            place(obj, rest(item))
+        return tuple(seated)
 
     def start(self):
         self.phase = Phase.RUNNING
@@ -2784,7 +3160,9 @@ class Application:
             self.grid = self.replay.grid
         else:
             local = self.view.local_bounds
-            self.grid = Grid.around(self.items, self.config, self.calm, local)
+            margin = MESH_MARGIN_MM if self.earth else None
+            sink = EARTH_DEPTH_MM if self.earth else 0.
+            self.grid = Grid.around(self.items, self.config, self.calm, local, margin, sink)
             print(f"Grid {'x'.join(str(int(v)) for v in self.grid.shape)} at {self.grid.step:g} mm", flush=True)
             self.motion = Dynamics(self.view, self.items, self.config)
             if NVIDIA:
@@ -2798,7 +3176,10 @@ class Application:
             if self.args.save:
                 self.recording = Recording(self.spec, self.variant, self.config, self.grid, self.calm)
         if not self.spec.view:
-            self.view.frame_grid(self.grid, self.config)
+            if self.earth:
+                self.view.frame_subject(self.items)
+            else:
+                self.view.frame_grid(self.grid, self.config)
         self.view.volume = Volume(self.grid, self.config)
         self.view.environment_heat = EnvironmentHeat(
             self.view.environment, self.grid, self.view.materials[self.spec.environment.material],
@@ -2834,6 +3215,16 @@ class Application:
                 f"Surface peak  {body[p < 1].max():.1f} °C",
                 f"Release  {data['power'].sum() * volume / 1000:.3f} kW",
                 f"O₂ used  {data['oxygen_used'].sum() * volume * 1000:.3f} g"]
+        if self.earth:
+            earth_id = self.solver.tables.ids[self.spec.environment.material]
+            ground = (data["material"] == earth_id) & (data["owner"] < 0) & (p < 1.)
+            if ground.any():
+                rows.append(f"{self.spec.environment.material}  {float(body[ground].mean()):.1f} °C")
+            for index, item in enumerate(self.items):
+                owned = data["owner"] == index
+                if owned.any():
+                    rows.append(f"{item.name}  {float(body[owned].mean()):.1f} °C")
+            rows.append(f"Vapor  {float(data['gas'][:, GAS_VAPOR].max()) * 1000.:.1f} g/m³")
         for item in self.items:
             if item.source:
                 rows.append(f"{item.name}  {item.source.flow_m3_h:g} m³/h")
@@ -2846,13 +3237,14 @@ class Application:
             if occupied.size:
                 rows.append(f"  Solid  {body[occupied].mean():.1f} °C")
         self.rows = rows
+        print(" | ".join(rows), flush=True)
         print(
             f"Readout wind {np.linalg.norm(data['wind']):.2f} m/s "
             f"gas {float(t[p > 0].max()):.1f} C "
             f"surface {float(body[p < 1].max()):.1f} C "
             f"release {float(data['power'].sum() * volume / 1000):.3f} kW "
             f"oxygen {float(data['oxygen_used'].sum() * volume * 1000):.3f} g "
-            f"soot {float(data['gas'][:, 3].max()):.6f}",
+            f"vapor {float(data['gas'][:, GAS_VAPOR].max()):.6f}",
             flush=True)
         self.view.ui.tag_redraw()
 
@@ -2864,9 +3256,13 @@ class Application:
             return
         self.phase = Phase.FINISHED
         self.view.area.tag_redraw()
-        bpy.ops.wm.redraw_timer(type="DRAW_WIN_SWAP", iterations=1)
         if self.args.shot:
+            settle = time.perf_counter() + SHOT_SETTLE_S
+            while time.perf_counter() < settle:
+                bpy.ops.wm.redraw_timer(type="DRAW_WIN_SWAP", iterations=1)
             self.view.screenshot(self.args.shot)
+        else:
+            bpy.ops.wm.redraw_timer(type="DRAW_WIN_SWAP", iterations=1)
         print(f"Frames {self.frame}", flush=True)
         print("State stayed finite", flush=True)
         print(f"Elapsed {time.perf_counter() - self.clock:.3f} s", flush=True)

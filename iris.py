@@ -661,13 +661,15 @@ class VulkanSolver:
         self.uniform.upload()
 
     def carry_fields(self, shift: tuple[int, int, int]):
-        if shift == (0, 0, 0):
-            return
-        grid = self.grid
-        self.velocity.upload(shift_lattice(self.velocity.download(), grid, shift, VEL_STRIDE))
-        self.prior.upload(shift_lattice(self.prior.download(), grid, shift, VEL_STRIDE))
-        self.gas.upload(shift_lattice(self.gas.download(), grid, shift, GAS_STRIDE))
-        self.population.upload(shift_lattice(self.population.download(), grid, shift, Q, population=True))
+        def bind(buffer, stride: int, population: bool = False):
+            return buffer.download, buffer.upload, stride, population
+
+        shift_stored(self.grid, shift, (
+            bind(self.velocity, VEL_STRIDE),
+            bind(self.prior, VEL_STRIDE),
+            bind(self.gas, GAS_STRIDE),
+            bind(self.population, Q, True),
+        ))
 
     def upload_geom(self):
         geo = self.geo
@@ -686,44 +688,16 @@ class VulkanSolver:
         self.set_wind(wind)
 
     def move(self, poses: np.ndarray):
-        geo = self.geo
-        old_cells, old_p, old_poses, old_owner = geo.cells, geo.p, geo.poses, geo.owner
-        geo.update(poses, 1. / self.config.fps)
-        poses = geo.poses
-        self.carry_fields(geo.carry)
-        self.upload_geom()
-        freed = np.flatnonzero((old_p == 0) & (geo.p > 0))
-        if freed.size:
-            self.expose(freed)
-        energy, fuel = self.solid.copy(), self.fuel.copy()
-        previous = np.column_stack((energy, fuel))
-        covered = (old_owner < 0) & (geo.owner >= 0)
-        self.buried[covered] = previous[covered]
-        uncovered = (old_owner >= 0) & (geo.owner < 0)
-        energy[uncovered], fuel[uncovered] = self.buried[uncovered].T
-        for old, new, before, now in zip(old_cells, geo.cells, old_poses, poses):
-            if not len(new):
-                continue
-            if not len(old):
-                energy[new] = 0.
-                fuel[new] = self.tables.capacity[geo.mid[new]]
-                continue
-            points = (self.grid.centres(new) - now[:3]) @ basis(now) @ basis(before).T + before[:3]
-            sample = nearest_occupied(self.grid, old, points)
-            values = previous[sample]
-            total = (1. - old_p[old]).astype(float) @ previous[old]
-            weight = 1. - geo.p[new]
-            for k in range(2):
-                integral = weight.astype(float) @ values[:, k]
-                if integral > 0.:
-                    values[:, k] *= total[k] / integral
-                else:
-                    values[:, k] = total[k] / weight.sum()
-            energy[new], fuel[new] = values.T
-        self.solid, self.fuel = energy, fuel
-        self.host_cell[:, S_SOLID] = energy
-        self.host_cell[:, S_FUEL] = fuel
-        self.cell.upload(self.host_cell)
+        def read():
+            return self.solid.copy(), self.fuel.copy()
+
+        def write(energy, fuel):
+            self.solid, self.fuel = energy, fuel
+            self.host_cell[:, S_SOLID] = energy
+            self.host_cell[:, S_FUEL] = fuel
+            self.cell.upload(self.host_cell)
+
+        relocate_bodies(self, poses, self.expose, read, write, self.upload_geom)
 
     def advance(self, poses: np.ndarray, frame: int):
         self.move(poses)
@@ -767,10 +741,4 @@ class VulkanSolver:
                     rho=velocity[:, 3], surface=cell[:, S_ST], flame=cell[:, S_EMISSION],
                     power=cell[:, S_POWER], fuel=self.fuel, oxygen_used=cell[:, S_BURNED].astype(np.float64),
                     wind=wind_at(self.wind, (frame - 1) / self.config.fps))
-        if not all(np.isfinite(v).all() for v in data.values()):
-            raise FloatingPointError(f"Nonfinite physical state at frame {frame}")
-        if min(data["temperature"].min(), data["surface"].min()) <= 0.:
-            raise FloatingPointError(f"Invalid absolute temperature at frame {frame}")
-        if data["rho"].min() <= 0. or data["gas"][:, 1:].min() < -1.e-6:
-            raise FloatingPointError(f"Invalid density or concentration at frame {frame}")
-        return data
+        return require_physical(frame, data)

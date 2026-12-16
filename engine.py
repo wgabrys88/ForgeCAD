@@ -651,6 +651,15 @@ def shift_lattice(values: np.ndarray, grid: Grid, shift: tuple[int, int, int], s
     return np.ascontiguousarray(translate_cells(vol, shift)).reshape(np.shape(values))
 
 
+def shift_stored(grid: Grid, shift: tuple[int, int, int], fields) -> None:
+    """Slide each stored field with the window. An entry is read, write, stride, and population order."""
+    if shift == (0, 0, 0):
+        return
+    for read, write, stride, population in fields:
+        data = read()
+        write(shift_lattice(data, grid, shift, stride, population).reshape(np.shape(data)))
+
+
 def nearest_occupied(grid: Grid, occupied: np.ndarray, points: np.ndarray) -> np.ndarray:
     """Cell of `occupied` nearest each point. A point that already lies in one stays there."""
     guess = grid.indices(np.asarray(points, np.float64))
@@ -696,6 +705,57 @@ def nearest_occupied(grid: Grid, occupied: np.ndarray, points: np.ndarray) -> np
             break
     donor[missing] = chosen
     return donor
+
+
+def relocate_bodies(solver, poses: np.ndarray, expose, read_extensive, write_extensive,
+                    after_carry=None) -> None:
+    """Pull solid energy and fuel by the inverse rigid transform, then normalize the new weights."""
+    geo = solver.geo
+    old_cells, old_p, old_poses, old_owner = geo.cells, geo.p, geo.poses, geo.owner
+    geo.update(poses, 1. / solver.config.fps)
+    poses = geo.poses
+    solver.carry_fields(geo.carry)
+    if after_carry is not None:
+        after_carry()
+    freed = np.flatnonzero((old_p == 0) & (geo.p > 0))
+    if freed.size:
+        expose(freed)
+    energy, fuel = read_extensive()
+    previous = np.column_stack((energy, fuel))
+    covered = (old_owner < 0) & (geo.owner >= 0)
+    solver.buried[covered] = previous[covered]
+    uncovered = (old_owner >= 0) & (geo.owner < 0)
+    energy[uncovered], fuel[uncovered] = solver.buried[uncovered].T
+    for old, new, before, now in zip(old_cells, geo.cells, old_poses, poses):
+        if not len(new):
+            continue
+        if not len(old):
+            energy[new] = 0.
+            fuel[new] = solver.tables.capacity[geo.mid[new]]
+            continue
+        points = (solver.grid.centres(new) - now[:3]) @ basis(now) @ basis(before).T + before[:3]
+        sample = nearest_occupied(solver.grid, old, points)
+        values = previous[sample]
+        total = (1. - old_p[old]).astype(float) @ previous[old]
+        weight = 1. - geo.p[new]
+        for k in range(2):
+            integral = weight.astype(float) @ values[:, k]
+            if integral > 0.:
+                values[:, k] *= total[k] / integral
+            else:
+                values[:, k] = total[k] / weight.sum()
+        energy[new], fuel[new] = values.T
+    write_extensive(energy, fuel)
+
+
+def require_physical(frame: int, data: dict) -> dict:
+    if not all(np.isfinite(v).all() for v in data.values()):
+        raise FloatingPointError(f"Nonfinite physical state at frame {frame}")
+    if min(data["temperature"].min(), data["surface"].min()) <= 0.:
+        raise FloatingPointError(f"Invalid absolute temperature at frame {frame}")
+    if data["rho"].min() <= 0. or data["gas"][:, 1:].min() < -1.e-6:
+        raise FloatingPointError(f"Invalid density or concentration at frame {frame}")
+    return data
 
 
 def live_mesh(obj: bpy.types.Object) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
@@ -860,7 +920,7 @@ class Occupancy:
         self.jet = jet
         if self.device is not None:
             self.device.material.assign(self.mid)
-            self.device.void.assign(self.p)
+            self.device.porosity.assign(self.p)
             self.device.wall.assign(self.wall)
             self.device.port.assign(jet)
 

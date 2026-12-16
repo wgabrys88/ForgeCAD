@@ -593,6 +593,41 @@ def port_speed(port: Source) -> float:
     return port.flow_m3_h / (3600 * math.pi * (.5 * MM * port.diameter_mm) ** 2)
 
 
+def translate_cells(block: np.ndarray, shift: tuple[int, int, int]) -> np.ndarray:
+    """Move a (z, y, x, ...) lattice by an integer cell offset. Vacated cells stay put."""
+    ox, oy, oz = (int(v) for v in shift)
+    if ox == 0 and oy == 0 and oz == 0:
+        return block
+    out = block.copy()
+    nz, ny, nx = block.shape[:3]
+
+    def span(count: int, delta: int) -> tuple[slice, slice]:
+        if delta >= 0:
+            return slice(0, count - delta), slice(delta, count)
+        return slice(-delta, count), slice(0, count + delta)
+
+    zs, zd = span(nz, oz)
+    ys, yd = span(ny, oy)
+    xs, xd = span(nx, ox)
+    out[zd, yd, xd] = block[zs, ys, xs]
+    return out
+
+
+def shift_lattice(values: np.ndarray, grid: Grid, shift: tuple[int, int, int], stride: int,
+                  population: bool = False) -> np.ndarray:
+    """Shift cell-major channels, or a q-major population, by `shift` cells."""
+    if shift == (0, 0, 0):
+        return np.asarray(values)
+    nx, ny, nz = (int(v) for v in grid.shape)
+    flat = np.ascontiguousarray(values, np.float32).ravel()
+    if population:
+        vol = flat.reshape(stride, nz, ny, nx).transpose(1, 2, 3, 0)
+        moved = translate_cells(vol, shift).transpose(3, 0, 1, 2)
+        return np.ascontiguousarray(moved).ravel()
+    vol = flat.reshape(nz, ny, nx, stride)
+    return np.ascontiguousarray(translate_cells(vol, shift)).reshape(np.shape(values))
+
+
 def nearest_occupied(grid: Grid, occupied: np.ndarray, points: np.ndarray) -> np.ndarray:
     """Cell of `occupied` nearest each point. A point that already lies in one stays there."""
     guess = grid.indices(np.asarray(points, np.float64))
@@ -674,6 +709,7 @@ class Occupancy:
             from nvidia import bind_geometry
             self.device = bind_geometry(grid)
         self.poses = np.stack([rest(item) for item in items]) if items else np.zeros((0, 7))
+        self.carry = (0, 0, 0)
         self.update(self.poses, 1.)
 
     def coverage(self, item: Item, pose: np.ndarray, index: int = 0) -> tuple[np.ndarray, np.ndarray]:
@@ -764,6 +800,8 @@ class Occupancy:
         self.wall = np.zeros((n, 3), np.float32)
         jet = np.zeros_like(self.wall)
         self.cells = []
+        mesh_shifts = []
+        kept = []
         for i, (item, old, pose) in enumerate(zip(self.items, self.poses, poses)):
             if item.shape == Shape.MESH:
                 if live[i] is None:
@@ -781,10 +819,18 @@ class Occupancy:
             self.owner[ids] = i
             self.p[ids] = 1. - share * (1. - self.db.rows[material].void)
             local = (self.grid.centres(ids) - pose[:3]) @ basis(pose)
-            displacement = pose[:3] - old[:3] + local @ (basis(pose) - basis(old)).T
-            self.wall[ids] = displacement * (MM / (dt * self.scale))
+            slide = pose[:3] - old[:3]
+            whole = np.rint(slide / float(self.grid.step))
+            if item.shape == Shape.MESH:
+                mesh_shifts.append(tuple(int(v) for v in whole))
+            full = slide + local @ (basis(pose) - basis(old)).T
+            kept.append((ids, full, full - whole * float(self.grid.step)))
             self.cells.append(ids)
         self.cells = [ids[self.owner[ids] == i] for i, ids in enumerate(self.cells)]
+        self.carry = mesh_shifts[0] if mesh_shifts and all(shift == mesh_shifts[0] for shift in mesh_shifts) else (0, 0, 0)
+        factor = MM / (dt * self.scale)
+        for ids, full, remainder in kept:
+            self.wall[ids] = (remainder if self.carry != (0, 0, 0) else full) * factor
         self.poses = poses
         for port, index in self.ports:
             self.outlet(port, poses[index], jet)

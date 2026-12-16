@@ -653,6 +653,15 @@ class VulkanSolver:
         self.uniform.host[:] = self.domain_values
         self.uniform.upload()
 
+    def carry_fields(self, shift: tuple[int, int, int]):
+        if shift == (0, 0, 0):
+            return
+        grid = self.grid
+        self.velocity.upload(shift_lattice(self.velocity.download(), grid, shift, VEL_STRIDE))
+        self.prior.upload(shift_lattice(self.prior.download(), grid, shift, VEL_STRIDE))
+        self.gas.upload(shift_lattice(self.gas.download(), grid, shift, GAS_STRIDE))
+        self.population.upload(shift_lattice(self.population.download(), grid, shift, Q, population=True))
+
     def upload_geom(self):
         geo = self.geo
         self.porosity.upload(geo.p)
@@ -674,6 +683,7 @@ class VulkanSolver:
         old_cells, old_p, old_poses, old_owner = geo.cells, geo.p, geo.poses, geo.owner
         geo.update(poses, 1. / self.config.fps)
         poses = geo.poses
+        self.carry_fields(geo.carry)
         self.upload_geom()
         freed = np.flatnonzero((old_p == 0) & (geo.p > 0))
         if freed.size:

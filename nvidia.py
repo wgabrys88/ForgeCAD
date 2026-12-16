@@ -472,11 +472,26 @@ class Solver:
         wp.launch(initialize_flow, n, [self.d, self.geo.device, wind, self.f, s.velocity])
         wp.launch(temperatures, n, [self.geo.device, self.tables.device, s])
 
+    def carry_fields(self, shift: tuple[int, int, int]):
+        if shift == (0, 0, 0):
+            return
+        grid = self.grid
+
+        def moved(array, stride: int, population: bool = False):
+            data = array.numpy()
+            array.assign(shift_lattice(data, grid, shift, stride, population).reshape(data.shape))
+
+        moved(self.s.velocity, 3)
+        moved(self.old_u, 3)
+        moved(self.s.gas, 4)
+        moved(self.f, Q, population=True)
+
     def move(self, poses: np.ndarray):
         geo = self.geo
         old_cells, old_p, old_poses, old_owner = geo.cells, geo.p, geo.poses, geo.owner
         geo.update(poses, 1. / self.config.fps)
         poses = geo.poses
+        self.carry_fields(geo.carry)
         freed = np.flatnonzero((old_p == 0) & (geo.p > 0))
         if freed.size:
             wp.launch(expose, len(freed), [self.d, geo.device, wp.array(freed, dtype=int),

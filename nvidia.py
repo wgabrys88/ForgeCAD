@@ -157,10 +157,7 @@ def viscosity(t: float, a: wp.vec4):
     return 1.716e-5 * wp.pow(t / 273.0, 1.5) * 384.0 / (t + 111.0) * t / (a[0] * a[1])
 
 
-Populations = wp.types.vector(length=19, dtype=wp.float32)
-
-
-@wp.kernel
+@wp.kernel(enable_backward=False)
 def flow(d: Domain, geom: Geometry, mat: Substance, state: Fields,
          gust: wp.array(dtype=wp.vec3), gust_i: int,
          f: wp.array(dtype=float), out: wp.array(dtype=float), previous: wp.array(dtype=wp.vec3)):
@@ -245,19 +242,23 @@ def flow(d: Domain, geom: Geometry, mat: Substance, state: Fields,
     state.density[i] = rho
     # Regularized collision. Limit the entire non-equilibrium tensor together
     # so the positivity correction preserves its zero mass and first moment.
+    # The correction is recomputed on the write rather than kept live, which
+    # holds the kernel to a resident register file on Pascal.
     factor = float(1.0)
-    delta = Populations()
     for q in range(19):
         e = wp.vec3(d.directions[q])
         diag = wp.cw_mul(e, e) - wp.vec3(1.0 / 3.0)
         off = wp.vec3(e[0] * e[1], e[0] * e[2], e[1] * e[2])
         dq = 4.5 * d.weights[q] * relaxation * (wp.dot(diag, normal) + 2.0 * wp.dot(off, shear))
-        delta[q] = dq
         if dq < 0.0:
             factor = wp.min(factor, -0.999 * rho * equilibrium(e, target, d.weights[q]) / dq)
     for q in range(19):
-        eq = equilibrium(wp.vec3(d.directions[q]), target, d.weights[q])
-        out[q * count + i] = rho * eq + factor * delta[q]
+        e = wp.vec3(d.directions[q])
+        diag = wp.cw_mul(e, e) - wp.vec3(1.0 / 3.0)
+        off = wp.vec3(e[0] * e[1], e[0] * e[2], e[1] * e[2])
+        dq = 4.5 * d.weights[q] * relaxation * (wp.dot(diag, normal) + 2.0 * wp.dot(off, shear))
+        eq = equilibrium(e, target, d.weights[q])
+        out[q * count + i] = rho * eq + factor * dq
 
 
 @wp.func
@@ -346,7 +347,7 @@ def devolatilize(d: Domain, geom: Geometry, db: Substance, s: Fields):
             s.fuel[i] = s.fuel[i] - wp.float64(amount)
 
 
-@wp.kernel
+@wp.kernel(enable_backward=False)
 def exchange(d: Domain, geom: Geometry, db: Substance, s: Fields, updated: wp.array(dtype=wp.vec4)):
     i = wp.tid()
     p = geom.porosity[i]
@@ -444,6 +445,8 @@ def exchange(d: Domain, geom: Geometry, db: Substance, s: Fields, updated: wp.ar
     if p < 1.0:
         s.solid[i] = s.solid[i] + wp.float64(solid_heat / (1.0 - p))
     updated[i] = g
+    s.gas_props[i] = properties(0, g[0], db)
+    s.solid_props[i] = properties(geom.material[i], float(s.solid[i]), db)
 
 
 def lattice(config: Config, grid: Grid, keys: tuple[XYZ, ...], items: tuple[Item, ...]) -> tuple[Domain, int]:
@@ -507,13 +510,13 @@ class Solver:
         wind = wp.vec3(*(wind_at(self.wind, 0.) / self.scale))
         wp.launch(initialize_flow, n, [self.d, self.geo.device, wind, self.f, s.velocity])
         wp.launch(temperatures, n, [self.geo.device, self.tables.device, s])
-        self.gust = wp.zeros(self.steps, dtype=wp.vec3)
-        self.published = (wp.empty(n, dtype=Published), wp.empty(n, dtype=Published))
-        self.host_pub = wp.empty(n, dtype=Published, device="cpu")
-        self.copy_stream = wp.Stream("cuda:0")
-        self.copied = wp.Event()
+        self.gusts = (wp.zeros(self.steps, dtype=wp.vec3), wp.zeros(self.steps, dtype=wp.vec3))
+        self._wind_buf = (np.empty((self.steps, 3), np.float32), np.empty((self.steps, 3), np.float32))
+        self.published = wp.empty(n, dtype=Published)
+        self.stream = wp.Stream("cuda:0", priority=-1)
+        self.ready = (wp.Event(), wp.Event())
         wp.launch(publish_state, n, [s.velocity, s.gas, s.gas_props, s.density, s.solid_props,
-                  s.emission, s.power, s.fuel, s.burned, self.published[0]])
+                  s.emission, s.power, s.fuel, s.burned, self.published])
         self._posed = None
         self._busy = None
         self._slot = 0
@@ -545,42 +548,41 @@ class Solver:
         relocate_bodies(self, poses, expose_freed, read, write)
 
     def _record(self):
-        """Two CUDA graphs for a frame. The idle graph's copy overlaps the next replay."""
+        """Two CUDA graphs, one per wind buffer, so the next frame is queued before the current one finishes."""
         n, g, db, s = self.grid.count, self.geo.device, self.tables.device, self.s
         pop = (self.f, self.next_f)
         vel = (s.velocity, self.old_u)
         gas = (s.gas, self.next_gas)
         wp.load_module(device="cuda:0")
+        block = {kernel: wp.get_suggested_block_size(kernel, device="cuda:0")[0]
+                 for kernel in (temperatures, radiate, flow, devolatilize, exchange)}
         self.graphs = []
         for slot in range(2):
             s.velocity = vel[0]
             s.gas = gas[0]
             with wp.ScopedCapture(device="cuda:0") as capture:
-                wp.launch(temperatures, n, [g, db, s], device="cuda:0")
+                wp.launch(temperatures, n, [g, db, s], device="cuda:0", block_dim=block[temperatures])
                 step = 0
                 while step < self.steps:
                     s.velocity = vel[step % 2]
                     s.gas = gas[step % 2]
-                    wp.launch(radiate, n, [self.d, g, db, s], device="cuda:0")
+                    wp.launch(radiate, n, [self.d, g, db, s], device="cuda:0", block_dim=block[radiate])
                     end = min(self.steps, step + SUBSTEPS_PER_BATCH)
                     while step < end:
                         src = step % 2
                         dst = 1 - src
                         s.velocity = vel[dst]
                         s.gas = gas[src]
-                        wp.launch(flow, n, [self.d, g, db, s, self.gust, step, pop[src], pop[dst], vel[src]],
-                                  device="cuda:0")
-                        wp.launch(devolatilize, n, [self.d, g, db, s], device="cuda:0")
-                        wp.launch(exchange, n, [self.d, g, db, s, gas[dst]], device="cuda:0")
+                        wp.launch(flow, n, [self.d, g, db, s, self.gusts[slot], step, pop[src], pop[dst], vel[src]],
+                                  device="cuda:0", block_dim=block[flow])
+                        wp.launch(devolatilize, n, [self.d, g, db, s], device="cuda:0", block_dim=block[devolatilize])
+                        wp.launch(exchange, n, [self.d, g, db, s, gas[dst]], device="cuda:0", block_dim=block[exchange])
                         s.gas = gas[dst]
-                        wp.launch(temperatures, n, [g, db, s], device="cuda:0")
                         step += 1
                 if self.steps % 2:
                     wp.copy(pop[0], pop[1])
                     wp.copy(vel[0], vel[1])
                     wp.copy(gas[0], gas[1])
-                wp.launch(publish_state, n, [vel[0], gas[0], s.gas_props, s.density, s.solid_props,
-                          s.emission, s.power, s.fuel, s.burned, self.published[slot]], device="cuda:0")
             self.graphs.append(capture.graph)
         s.velocity = vel[0]
         s.gas = gas[0]
@@ -588,13 +590,36 @@ class Solver:
         self.old_u = vel[1]
         self.next_gas = gas[1]
 
-    def _gusts(self, frame: int):
-        values = np.empty((self.steps, 3), np.float32)
-        scale = self.scale
-        for step in range(self.steps):
-            seconds = (frame - 2 + (step + .5) / self.steps) / self.config.fps
-            values[step] = wind_at(self.wind, seconds) / scale
-        self.gust.assign(values)
+    def _fill_wind(self, frame: int, slot: int):
+        buf = self._wind_buf[slot]
+        keys = self.wind
+        steps = self.steps
+        if not keys:
+            buf.fill(0.)
+            return
+        period = keys[-1][0]
+        pairs = tuple(zip(keys, keys[1:]))
+        inv = 1. / self.scale
+        fps = self.config.fps
+        for step in range(steps):
+            t = ((frame - 2 + (step + .5) / steps) / fps) % period
+            for a, b in pairs:
+                if t < b[0]:
+                    span = .5 - .5 * math.cos(math.pi * (t - a[0]) / (b[0] - a[0]))
+                    speed = (a[1] + span * (b[1] - a[1])) * inv
+                    angle = math.radians(a[2] + span * math.remainder(b[2] - a[2], 360.))
+                    buf[step, 0] = speed * math.cos(angle)
+                    buf[step, 1] = speed * math.sin(angle)
+                    buf[step, 2] = 0.
+                    break
+            else:
+                raise ValueError("Wind keys must start at zero and end at a positive time")
+
+    def _queue(self, slot: int, frame: int):
+        self._fill_wind(frame, slot)
+        self.gusts[slot].assign(self._wind_buf[slot])
+        wp.capture_launch(self.graphs[slot])
+        wp.record_event(self.ready[slot])
 
     def advance(self, poses: np.ndarray, frame: int):
         held = self._posed is not None and poses.shape == self._posed.shape and np.allclose(poses, self._posed, rtol=0., atol=1e-3)
@@ -608,12 +633,41 @@ class Solver:
         if self.substep:
             self.substep = self.steps
             return
-        self._gusts(frame)
+        self._queue(self._slot, frame)
         self._busy = self._slot
-        wp.capture_launch(self.graphs[self._slot])
         self._slot ^= 1
         self.substep = self.steps
         wp.record_event(self.done)
+
+    def burst(self, poses: np.ndarray, frame: int, wall_end: float) -> int:
+        """Queue the next frame before the current one finishes. The pose is sampled once."""
+        self._posed = np.array(poses, copy=True)
+        self.move(poses)
+        with wp.ScopedStream(self.stream, sync_enter=True, sync_exit=False):
+            self._queue(0, frame)
+            done = frame
+            slot = 0
+            if time.perf_counter() < wall_end:
+                self._queue(1, frame + 1)
+                done = frame + 1
+                slot = 1
+            while time.perf_counter() < wall_end:
+                prev = slot ^ 1
+                wp.synchronize_event(self.ready[prev])
+                if time.perf_counter() >= wall_end:
+                    break
+                self._fill_wind(done + 1, prev)
+                self.gusts[prev].assign(self._wind_buf[prev])
+                wp.capture_launch(self.graphs[prev])
+                wp.record_event(self.ready[prev])
+                slot = prev
+                done += 1
+            wp.synchronize_event(self.ready[slot])
+            wp.record_event(self.done)
+            wp.synchronize_event(self.done)
+        self._busy = 0
+        self.substep = self.steps
+        return done
 
     def _readout(self, raw, frame: int) -> Arrays:
         data = dict(pose=self.geo.poses, void=self.geo.p, owner=self.geo.owner,
@@ -624,19 +678,11 @@ class Solver:
                     wind=wind_at(self.wind, (frame - 1) / self.config.fps))
         return require_physical(frame, data)
 
-    def pull(self):
-        """Copy the finished frame off the device while the next frame can run."""
-        with wp.ScopedStream(self.copy_stream, sync_enter=True, sync_exit=False):
-            wp.copy(self.host_pub, self.published[self._busy])
-            wp.record_event(self.copied)
-
-    def take(self, frame: int) -> Arrays:
-        wp.synchronize_event(self.copied)
-        return self._readout(self.host_pub.numpy(), frame)
-
     def snapshot(self, frame: int) -> Arrays:
-        slot = 0 if self._busy is None else self._busy
-        return self._readout(self.published[slot].numpy(), frame)
+        s = self.s
+        wp.launch(publish_state, self.grid.count, [s.velocity, s.gas, s.gas_props, s.density, s.solid_props,
+                  s.emission, s.power, s.fuel, s.burned, self.published])
+        return self._readout(self.published.numpy(), frame)
 
 
 def bind_tables(tables: Tables):

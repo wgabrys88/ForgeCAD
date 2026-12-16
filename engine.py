@@ -2305,6 +2305,11 @@ class Application:
             self.view.environment, self.grid, self.view.materials[self.spec.environment.material],
             self.config.ambient_c + K0)
         self.samples = [(r.name, self.grid.cells(r.low, r.high)) for r in self.spec.regions]
+        if NVIDIA and bpy.app.background and not self.replay and self.args.wall is not None and not self.args.stop_at:
+            poses = self.motion.advance(self.frame)
+            self.frame = self.solver.burst(poses, self.frame, self.clock + self.args.wall)
+            self.finish()
+            return
         self.publish()
 
     def publish(self):

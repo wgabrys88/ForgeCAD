@@ -2292,7 +2292,8 @@ class Application:
                 self.solver.wall_end = time.perf_counter() + 1e9
             else:
                 self.solver.wall_end = self.clock + self.args.wall
-            self.recording = Recording(self.spec, self.variant, self.config, self.grid, self.calm)
+            if not (NVIDIA and bpy.app.background):
+                self.recording = Recording(self.spec, self.variant, self.config, self.grid, self.calm)
         if not self.spec.view:
             if self.earth or any(item.shape == Shape.MESH for item in self.items):
                 self.view.frame_subject(self.items)
@@ -2308,25 +2309,25 @@ class Application:
 
     def publish(self):
         pipelined = False
-        if self.replay:
-            bpy.context.scene.frame_set(self.frame)
-            data = self.replay.read(self.frame)
-        elif self.pending and NVIDIA and bpy.app.background:
-            self.solver.pull()
-            if self.phase == Phase.RUNNING and not self.expired() and self.frame != self.last:
+        quiet = NVIDIA and bpy.app.background and not self.replay
+        if quiet:
+            if self.pending and self.phase == Phase.RUNNING and not self.expired() and self.frame != self.last:
                 nxt = self.frame + 1
                 opened = time.perf_counter()
                 self.solver.advance(self.motion.advance(nxt), nxt)
                 pipelined = True
-            data = self.solver.take(self.frame)
+        elif self.replay:
+            bpy.context.scene.frame_set(self.frame)
+            data = self.replay.read(self.frame)
+            self.view.present(self.grid, data)
+            self.measure(data)
         else:
             data = self.solver.snapshot(self.frame)
-        if not (NVIDIA and bpy.app.background):
             self.view.present(self.grid, data)
-        if self.recording:
-            self.recording.write(self.frame, data)
-        self.measure(data)
-        pause = 0. if NVIDIA and bpy.app.background else self.config.render_seconds
+            if self.recording:
+                self.recording.write(self.frame, data)
+            self.measure(data)
+        pause = 0. if quiet else self.config.render_seconds
         self.deadline = time.perf_counter() + pause
         self.pending = False
         if pipelined:
@@ -2405,12 +2406,15 @@ class Application:
             self.view.screenshot(self.args.shot)
         elif not bpy.app.background:
             bpy.ops.wm.redraw_timer(type="DRAW_WIN_SWAP", iterations=1)
+        elapsed = time.perf_counter() - self.clock
+        solver = getattr(self, "solver", None)
+        if NVIDIA and bpy.app.background and not self.replay and solver is not None and solver.done.is_complete:
+            solver.snapshot(self.frame)
         print(f"Frames {self.frame}", flush=True)
         print("State stayed finite", flush=True)
-        print(f"Elapsed {time.perf_counter() - self.clock:.3f} s", flush=True)
+        print(f"Elapsed {elapsed:.3f} s", flush=True)
         if self.recording:
             self.recording.close()
-        solver = getattr(self, "solver", None)
         if solver is not None and len(solver.geo.poses):
             print(f"Body centre {solver.geo.poses[0, :3].tolist()} mm", flush=True)
         self.view.ui.tag_redraw()

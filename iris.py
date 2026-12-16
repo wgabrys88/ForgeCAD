@@ -222,10 +222,17 @@ void main() {
     float val = 0.0;
     if (j < 0) {
       vec3 wind = domain.wind.xyz;
-      bool incoming = (src.x < 0 && wind.x > 0.0) || (src.x >= domain.n.x && wind.x < 0.0)
-                   || (src.y < 0 && wind.y > 0.0) || (src.y >= domain.n.y && wind.y < 0.0)
-                   || (src.z < 0 && wind.z > 0.0) || (src.z >= domain.n.z && wind.z < 0.0);
-      vec3 boundary = incoming ? wind : prior3(i);
+      vec3 prior = prior3(i);
+      vec3 outward = vec3(0.0);
+      bool wind_in = false;
+      if (src.x < 0) { outward.x = -1.0; wind_in = wind_in || wind.x > 0.0; }
+      else if (src.x >= domain.n.x) { outward.x = 1.0; wind_in = wind_in || wind.x < 0.0; }
+      if (src.y < 0) { outward.y = -1.0; wind_in = wind_in || wind.y > 0.0; }
+      else if (src.y >= domain.n.y) { outward.y = 1.0; wind_in = wind_in || wind.y < 0.0; }
+      if (src.z < 0) { outward.z = -1.0; wind_in = wind_in || wind.z > 0.0; }
+      else if (src.z >= domain.n.z) { outward.z = 1.0; wind_in = wind_in || wind.z < 0.0; }
+      // A still lid has no vertical wind, so it was fed its own downdraft.
+      vec3 boundary = (wind_in || dot(prior, outward) <= 0.0) ? wind : prior;
       val = equilibrium(e, boundary, w);
     } else if (porosity[j] == 0.0) {
       int reverse = q + 2 * (q % 2) - 1;

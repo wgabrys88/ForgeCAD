@@ -159,14 +159,24 @@ def flow(d: Domain, geom: Geometry, mat: Substance, state: Fields, wind: wp.vec3
         j = address(src, n)
         val = float(0.0)
         if j < 0:
-            # Incoming faces prescribe atmospheric velocity. Open faces exchange
-            # with a reservoir at unit density and extrapolated local velocity.
-            incoming = bool(False)
+            # Wind prescribes an inlet. Any other face that the local velocity
+            # re-enters uses that same atmosphere, so a still lid cannot feed
+            # its own downdraft. Only air that is leaving is extrapolated.
+            wind_in = bool(False)
+            leaving = float(0.0)
             for axis in range(3):
-                if (src[axis] < 0 and wind[axis] > 0.0) or (src[axis] >= n[axis] and wind[axis] < 0.0):
-                    incoming = bool(True)
+                sign = float(0.0)
+                if src[axis] < 0:
+                    sign = float(-1.0)
+                    if wind[axis] > 0.0:
+                        wind_in = bool(True)
+                elif src[axis] >= n[axis]:
+                    sign = float(1.0)
+                    if wind[axis] < 0.0:
+                        wind_in = bool(True)
+                leaving = leaving + sign * previous[i][axis]
             boundary = previous[i]
-            if incoming:
+            if wind_in or leaving <= 0.0:
                 boundary = wind
             val = equilibrium(e, boundary, w)
         elif geom.void[j] == 0.0:

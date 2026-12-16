@@ -125,6 +125,10 @@ SOLID_CP = 900.
 SOLID_CONDUCTIVITY = 1.4
 SOLID_COLOR = (0.64, 0.60, 0.52)
 SOLID_ROUGHNESS = 0.48
+# Every file passed after -- gets this wind and this start temperature.
+# Wind keys are (time in seconds, speed in m/s, azimuth in degrees).
+OBJ_WIND: tuple[XYZ, ...] = ((0., 3., 180.), (6., 4., 90.), (12., 2.5, 0.))
+OBJ_INITIAL_C = 240.
 DEFAULT_SUN = (48., -32., 5.)
 FALL_HALF = 0.5
 SENSOR_HEIGHT_MM = 24.
@@ -364,14 +368,14 @@ SCENES = {s.name: s for s in (outdoor(),)}
 
 
 def mesh_scene(path: Path, config: Config) -> Scene:
-    """One cold solid body from a project OBJ. No wind, combustion, or variant."""
+    """One imported body. The same wind and initial heat wrap every OBJ."""
     relative = path.resolve().relative_to(ROOT).as_posix()
     solid = Material(
         SOLID_NAME, SOLID_DENSITY, ((config.ambient_c, SOLID_CP),),
         ((config.ambient_c, SOLID_CONDUCTIVITY),), SOLID_COLOR, SOLID_ROUGHNESS)
     body = Item(Path(relative).stem, SOLID_NAME, (0., 0., 0.), (0., 0., 0.), Shape.MESH,
-                initial_c=config.ambient_c, file=relative)
-    return Scene(path.stem, Environment("", SOLID_NAME), (solid,), (body,), (), (), (), (), DEFAULT_SUN)
+                initial_c=OBJ_INITIAL_C, file=relative)
+    return Scene(path.stem, Environment("", SOLID_NAME), (solid,), (body,), (), (), OBJ_WIND, (), DEFAULT_SUN)
 
 
 # Geometry and units

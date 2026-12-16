@@ -1,585 +1,267 @@
-"""NVIDIA path. Warp CUDA kernels. This laptop does not import this file."""
+"""NVIDIA field. CUDA only. This file does not run on Iris Xe."""
 
+import shutil
+from pathlib import Path
+
+import numpy as np
 import warp as wp
 
-from engine import *
+wp.config.kernel_cache_dir = str(Path(__file__).resolve().parent / ".warp-cache")
 
-# GPU state. Flattened arrays use x as the fastest axis. All kernel quantities are SI
-# except population velocities (cells per step) and temperatures (kelvin).
-@wp.struct
-class Domain:
-    n: wp.vec3i
-    dx: float
-    dt: float
-    gravity: float
-    cs: float
-    air: wp.vec4       # ambient temperature, density, oxygen concentration, diffusivity
-    energy: float
-    oxidation: wp.vec3
-    aerosol: wp.vec2
-    vapor_cap: float
-    directions: wp.array(dtype=wp.vec3i)
-    weights: wp.array(dtype=float)
-
-
-@wp.struct
-class Geometry:
-    material: wp.array(dtype=int)
-    void: wp.array(dtype=float)
-    wall: wp.array(dtype=wp.vec3)
-    port: wp.array(dtype=wp.vec3)
-
-
-@wp.struct
-class Substance:
-    table: wp.array2d(dtype=wp.vec3)  # T, conductivity, heat capacity per volume
-    interval: wp.array(dtype=float)
-    surface: wp.array(dtype=wp.vec2)  # emissivity, characteristic length
-    chemistry: wp.array(dtype=wp.vec4)  # ignition, inverse range, rate, volatile share
-    soot: wp.array(dtype=float)
-
-
-@wp.struct
-class Fields:
-    velocity: wp.array(dtype=wp.vec3)
-    gas: wp.array(dtype=wp.vec4)     # enthalpy, oxygen, fuel in O2 equivalents, vapor or aerosol
-    solid: wp.array(dtype=wp.float64)  # energy per occupied volume
-    fuel: wp.array(dtype=wp.float64)   # remaining oxidation capacity per occupied volume
-    gas_props: wp.array(dtype=wp.vec3)
-    solid_props: wp.array(dtype=wp.vec3)
-    radiation: wp.array(dtype=float)
-    vapor: wp.array(dtype=float)
-    steam: wp.array(dtype=float)
-    power: wp.array(dtype=float)
-    emission: wp.array(dtype=float)
-    burned: wp.array(dtype=wp.float64)
-    density: wp.array(dtype=float)
+STRIDE = 9
 
 
 @wp.func
-def coord(i: int, n: wp.vec3i):
-    return wp.vec3i(i % n[0], i // n[0] % n[1], i // (n[0] * n[1]))
-
-
-@wp.func
-def address(p: wp.vec3i, n: wp.vec3i):
+def address(p: wp.vec3i, n: wp.vec3i) -> int:
     if p[0] < 0 or p[1] < 0 or p[2] < 0 or p[0] >= n[0] or p[1] >= n[1] or p[2] >= n[2]:
-        return int(-1)
+        return -1
     return p[0] + n[0] * (p[1] + n[1] * p[2])
 
 
-@wp.kernel
-def sample_mesh(mesh: wp.uint64, low: wp.vec3, n: wp.vec3i, h: float, terrain: int,
-                fraction: wp.array(dtype=float)):
-    i = wp.tid()
-    centre = low + (wp.vec3(coord(i, n)) + wp.vec3(0.5)) * h
-    near = wp.mesh_query_point_no_sign(mesh, centre, 1.1 * h)
-    # A thin open surface occupies subcells even where it does not enclose a volume.
-    if near.result:
-        hits = int(0)
-        for k in range(27):
-            offset = wp.vec3(coord(k, wp.vec3i(3, 3, 3))) - wp.vec3(1.0)
-            p = centre + offset * (h / 3.0)
-            sample = wp.mesh_query_point_no_sign(mesh, p, 0.195 * h)
-            if sample.result:
-                hits += 1
-            elif terrain == 0:
-                signed = wp.mesh_query_point_sign_normal(mesh, p, 2.0 * h)
-                if signed.result and signed.sign < 0.0:
-                    hits += 1
-            else:
-                up = wp.mesh_query_ray(mesh, p, wp.vec3(0.0, 0.0, 1.0), float(n[2]) * h)
-                if up.result and up.normal[2] > 0.0:
-                    hits += 1
-        fraction[i] = float(hits) / 27.0
-    elif terrain == 1:
-        roof = wp.mesh_query_ray(mesh, centre, wp.vec3(0.0, 0.0, 1.0), float(n[2]) * h)
-        if roof.result and roof.normal[2] > 0.0:
-            fraction[i] = 1.0
-    else:
-        inside = wp.mesh_query_point_sign_normal(mesh, centre, wp.length(wp.vec3(n)) * h)
-        if inside.result and inside.sign < 0.0:
-            fraction[i] = 1.0
+@wp.func
+def coord(i: int, n: wp.vec3i) -> wp.vec3i:
+    return wp.vec3i(i % n[0], (i // n[0]) % n[1], i // (n[0] * n[1]))
 
 
 @wp.func
-def equilibrium(e: wp.vec3, u: wp.vec3, weight: float):
-    v = wp.dot(e, u)
-    return weight * (1.0 + 3.0 * v + 4.5 * v * v - 1.5 * wp.dot(u, u))
-
-
-@wp.kernel
-def initialize_flow(d: Domain, geom: Geometry, wind: wp.vec3, f: wp.array(dtype=float),
-                    u: wp.array(dtype=wp.vec3)):
-    i = wp.tid()
-    v = wind * geom.void[i]
-    u[i] = v
-    for q in range(19):
-        f[q * u.shape[0] + i] = equilibrium(wp.vec3(d.directions[q]), v, d.weights[q])
-
-
-@wp.kernel
-def expose(d: Domain, geom: Geometry, ids: wp.array(dtype=int), f: wp.array(dtype=float),
-           u: wp.array(dtype=wp.vec3)):
-    i = ids[wp.tid()]
-    v = geom.wall[i]
-    u[i] = v
-    for q in range(19):
-        f[q * u.shape[0] + i] = equilibrium(wp.vec3(d.directions[q]), v, d.weights[q])
+def at(state: wp.array(dtype=float), i: int, c: int) -> float:
+    return state[i * STRIDE + c]
 
 
 @wp.func
-def viscosity(t: float, a: wp.vec4):
-    return 1.716e-5 * wp.pow(t / 273.0, 1.5) * 384.0 / (t + 111.0) * t / (a[0] * a[1])
-
-
-Populations = wp.types.vector(length=19, dtype=wp.float32)
-
-
-@wp.kernel
-def flow(d: Domain, geom: Geometry, mat: Substance, state: Fields, wind: wp.vec3,
-         f: wp.array(dtype=float), out: wp.array(dtype=float), previous: wp.array(dtype=wp.vec3)):
-    i = wp.tid()
-    p = geom.void[i]
-    if p == 0.0:
-        state.velocity[i] = geom.wall[i]
-        return
-    n = d.n
-    count = geom.void.shape[0]
-    pos = coord(i, n)
-    rho = float(0.0)
-    momentum = wp.vec3(0.0)
-    normal = wp.vec3(0.0)
-    shear = wp.vec3(0.0)
-    for q in range(19):
-        direction = d.directions[q]
-        e = wp.vec3(direction)
-        w = d.weights[q]
-        src = pos - direction
-        j = address(src, n)
-        val = float(0.0)
-        if j < 0:
-            # Incoming faces prescribe atmospheric velocity. Open faces exchange
-            # with a reservoir at unit density and extrapolated local velocity.
-            incoming = bool(False)
-            for axis in range(3):
-                if (src[axis] < 0 and wind[axis] > 0.0) or (src[axis] >= n[axis] and wind[axis] < 0.0):
-                    incoming = bool(True)
-            boundary = previous[i]
-            if incoming:
-                boundary = wind
-            val = equilibrium(e, boundary, w)
-        elif geom.void[j] == 0.0:
-            reverse = q + 2 * (q % 2) - 1
-            val = wp.max(0.0, f[reverse * count + i] + 6.0 * w * wp.dot(e, geom.wall[j]))
-        else:
-            val = f[q * count + j]
-        rho += val
-        momentum += val * e
-        normal += val * wp.cw_mul(e, e)
-        shear += val * wp.vec3(e[0] * e[1], e[0] * e[2], e[1] * e[2])
-
-    u = momentum / rho
-    normal -= rho * (wp.cw_mul(u, u) + wp.vec3(1.0 / 3.0))
-    shear -= rho * wp.vec3(u[0] * u[1], u[0] * u[2], u[1] * u[2])
-    stress = wp.sqrt(wp.dot(normal, normal) + 2.0 * wp.dot(shear, shear))
-    t = state.gas_props[i][0]
-    nu = viscosity(t, d.air)
-    tau = 0.5 + 3.0 * nu * d.dt / (d.dx * d.dx)
-    tau = 0.5 * (tau + wp.sqrt(tau * tau + 25.455844 * d.cs * d.cs * stress / rho))
-    force = wp.vec3(0.0, 0.0, d.gravity * d.dt * d.dt / d.dx * (1.0 - d.air[0] / t))
-    target = u + force
-    if p < 1.0:
-        # Implicit Ergun resistance relative to the moving matrix.
-        scale = mat.surface[geom.material[i]][1]
-        if scale == 0.0:
-            scale = d.dx
-        ratio = (1.0 - p) / scale
-        a = 1.0 + 150.0 * nu * d.dt * ratio * ratio / (p * p * p)
-        b = 1.75 * d.dx * ratio / (p * p * p)
-        rel = target - geom.wall[i]
-        target = geom.wall[i] + 2.0 * rel / (a + wp.sqrt(a * a + 4.0 * b * wp.length(rel)))
-    relaxation = 1.0 - 1.0 / tau
-    port = geom.port[i]
-    if wp.dot(port, port) > 0.0:
-        target = port
-        rho = 1.0
-        relaxation = 0.0
-    state.velocity[i] = target
-    state.density[i] = rho
-    # Regularized collision. Limit the entire non-equilibrium tensor together
-    # so the positivity correction preserves its zero mass and first moment.
-    factor = float(1.0)
-    delta = Populations()
-    for q in range(19):
-        e = wp.vec3(d.directions[q])
-        diag = wp.cw_mul(e, e) - wp.vec3(1.0 / 3.0)
-        off = wp.vec3(e[0] * e[1], e[0] * e[2], e[1] * e[2])
-        dq = 4.5 * d.weights[q] * relaxation * (wp.dot(diag, normal) + 2.0 * wp.dot(off, shear))
-        delta[q] = dq
-        if dq < 0.0:
-            factor = wp.min(factor, -0.999 * rho * equilibrium(e, target, d.weights[q]) / dq)
-    for q in range(19):
-        eq = equilibrium(wp.vec3(d.directions[q]), target, d.weights[q])
-        out[q * count + i] = rho * eq + factor * delta[q]
+def lane(packed: wp.vec4, m: int) -> float:
+    if m == 1:
+        return packed[1]
+    if m == 2:
+        return packed[2]
+    return packed[3]
 
 
 @wp.func
-def properties(m: int, h: float, db: Substance):
-    x = h / db.interval[m]
-    k = wp.clamp(int(x), 0, db.table.shape[1] - 2)
-    return wp.lerp(db.table[m, k], db.table[m, k + 1], x - float(k))
-
-
-@wp.kernel
-def temperatures(geom: Geometry, db: Substance, s: Fields):
-    i = wp.tid()
-    s.gas_props[i] = properties(0, s.gas[i][0], db)
-    s.solid_props[i] = properties(geom.material[i], float(s.solid[i]), db)
-
-
-@wp.func
-def fourth(t: float):
-    return t * t * t * t
-
-
-@wp.kernel
-def radiate(d: Domain, geom: Geometry, db: Substance, s: Fields):
-    # Six discrete ordinates. Each unobstructed pair sees equal and opposite
-    # net grey-body flux. Unoccluded directions see the ambient environment.
-    i = wp.tid()
-    if geom.void[i] == 1.0:
-        return
-    x = coord(i, d.n)
-    e = db.surface[geom.material[i]][0]
-    local = fourth(s.solid_props[i][0])
-    flux = float(0.0)
-    for q in range(1, 7):
-        ray = d.directions[q]
-        cursor = x + ray
-        j = address(cursor, d.n)
-        if j < 0 or geom.void[j] == 1.0:
-            while j >= 0:
-                if geom.void[j] < 1.0:
-                    break
-                cursor = cursor + ray
-                j = address(cursor, d.n)
-            remote = fourth(d.air[0])
-            eff = e * (1.0 - geom.void[i])
-            if j >= 0:
-                other = db.surface[geom.material[j]][0]
-                eff = (1.0 - wp.max(geom.void[i], geom.void[j])) / (1.0 / e + 1.0 / other - 1.0)
-                remote = fourth(s.solid_props[j][0])
-            flux += eff * (remote - local)
-    s.radiation[i] = 5.6703744e-8 * flux / d.dx
-
-
-@wp.func
-def harmonic(a: float, b: float):
+def harmonic(a: float, b: float) -> float:
     return 2.0 * a * b / (a + b)
 
 
-@wp.kernel
-def devolatilize(d: Domain, geom: Geometry, db: Substance, s: Fields):
-    # Moist soil releases steam. Fuel, when a material actually has a burn rate, still
-    # releases combustible vapour. Steam never enters the fuel channel.
-    i = wp.tid()
-    if geom.void[i] != 0.0:
-        return
-    law = db.chemistry[geom.material[i]]
-    pos = coord(i, d.n)
-    if law[2] == 0.0:
-        if law[3] <= 0.0:
-            return
-        amount = law[3] * d.dt / float(FACE_LINKS)
-        for q in range(1, FACE_LINKS + 1):
-            j = address(pos + d.directions[q], d.n)
-            if j >= 0 and geom.void[j] > 0.0:
-                wp.atomic_add(s.steam, j, amount)
-        return
-    if float(s.fuel[i]) <= 0.0:
-        return
-    activation = wp.clamp((s.solid_props[i][0] - law[0]) * law[1], 0.0, 1.0)
-    if activation == 0.0:
-        return
-    amount = wp.min(float(s.fuel[i]) / float(FACE_LINKS), d.air[2] * law[2] * activation * d.dt / float(FACE_LINKS))
-    for q in range(1, FACE_LINKS + 1):
-        j = address(pos + d.directions[q], d.n)
-        if j >= 0 and geom.void[j] > 0.0:
-            wp.atomic_add(s.vapor, j, amount)
-            s.fuel[i] = s.fuel[i] - wp.float64(amount)
+@wp.func
+def component(v: wp.vec3, axis: int) -> float:
+    if axis == 0:
+        return v[0]
+    if axis == 1:
+        return v[1]
+    return v[2]
+
+
+@wp.func
+def shift(p: wp.vec3i, axis: int, step: int) -> wp.vec3i:
+    if axis == 0:
+        return wp.vec3i(p[0] + step, p[1], p[2])
+    if axis == 1:
+        return wp.vec3i(p[0], p[1] + step, p[2])
+    return wp.vec3i(p[0], p[1], p[2] + step)
+
+
+@wp.func
+def direction(axis: int, sign: float) -> wp.vec3:
+    if axis == 0:
+        return wp.vec3(sign, 0.0, 0.0)
+    if axis == 1:
+        return wp.vec3(0.0, sign, 0.0)
+    return wp.vec3(0.0, 0.0, sign)
+
+
+@wp.func
+def burned_mass(i: int, m: int, n: wp.vec3i, dt: float, dx: float, stoich: float,
+                heating: wp.vec4, state: wp.array(dtype=float), kind: wp.array(dtype=float)) -> float:
+    heatv = lane(heating, m)
+    if heatv < 0.0:
+        return 0.0
+    fuel = at(state, i, 7)
+    if fuel <= 0.0:
+        return 0.0
+    burned = float(0.0)
+    p = coord(i, n)
+    for f in range(6):
+        axis = f >> 1
+        sign = float(-1 if (f & 1) == 0 else 1)
+        j = address(shift(p, axis, -1 if sign < 0.0 else 1), n)
+        if j >= 0 and kind[j] < 0.5:
+            vj = wp.vec3(at(state, j, 0), at(state, j, 1), at(state, j, 2))
+            toward = wp.max(0.0, -wp.dot(vj, direction(axis, sign)))
+            incoming = at(state, j, 8) * toward * dt / dx
+            burned += wp.min(fuel / 6.0, incoming / stoich)
+    return burned
 
 
 @wp.kernel
-def exchange(d: Domain, geom: Geometry, db: Substance, s: Fields, updated: wp.array(dtype=wp.vec4)):
+def integrate(n: wp.vec3i, dx: float, dt: float, gravity: float, sigma: float,
+         rho_air: float, cp_air: float, k_air: float, tamb: float,
+         wind: wp.vec3, t_ground: float, vapor_ground: float, oxygen: float, stoich: float,
+         rho: wp.vec4, cp: wp.vec4, conduct: wp.vec4, heating: wp.vec4,
+         state: wp.array(dtype=float), nxt: wp.array(dtype=float),
+         kind: wp.array(dtype=float), radiation: wp.array(dtype=float)):
     i = wp.tid()
-    p = geom.void[i]
-    pos = coord(i, d.n)
-    g = s.gas[i]
-    fluid = s.gas_props[i]
-    body = s.solid_props[i]
-    m = geom.material[i]
-    ambient = wp.vec4(0.0, d.air[2], 0.0, 0.0)
-    diff = d.dt / (d.dx * d.dx)
-    gas_heat = float(0.0)
-    solid_heat = s.radiation[i] * d.dt
-    incoming = wp.vec4(0.0)
-    weight = float(0.0)
-    for q in range(1, 7):
-        axis = d.directions[q]
-        j = address(pos + axis, d.n)
-        if j < 0:
-            v = wp.max(0.0, -wp.dot(wp.vec3(axis), s.velocity[i]))
-            incoming += v * ambient
-            weight += v
-        else:
-            r = geom.void[j]
-            if p < 1.0 and r < 1.0:
-                b = s.solid_props[j]
-                solid_heat += diff * (1.0 - wp.max(p, r)) * harmonic(b[1], body[1]) * (b[0] - body[0])
-            if p > 0.0 and r > 0.0:
-                a = s.gas_props[j]
-                common = wp.min(p, r)
-                gas_heat += common * diff * harmonic(a[1], fluid[1]) * (a[0] - fluid[0])
-                v = -0.5 * wp.dot(wp.vec3(axis), s.velocity[i] + s.velocity[j])
-                f = common / p * (wp.max(v, 0.0) + d.air[3] * diff)
-                incoming += f * s.gas[j]
-                weight += f
-            if p > r:
-                other = s.solid_props[j]
-                gas_heat += (p - r) * diff * harmonic(fluid[1], other[1]) * (other[0] - fluid[0])
-            elif r > p:
-                air = s.gas_props[j]
-                solid_heat += (r - p) * diff * harmonic(body[1], air[1]) * (air[0] - body[0])
+    m = int(kind[i] + 0.5)
+    p = coord(i, n)
+    base = i * STRIDE
+    if m == 4:
+        nxt[base] = 0.0
+        nxt[base + 1] = 0.0
+        nxt[base + 2] = 0.0
+        nxt[base + 3] = t_ground
+        nxt[base + 4] = t_ground
+        nxt[base + 5] = vapor_ground
+        nxt[base + 6] = 0.0
+        nxt[base + 7] = 0.0
+        nxt[base + 8] = 0.0
+        radiation[i] = sigma * (t_ground * t_ground * t_ground * t_ground - tamb * tamb * tamb * tamb)
+        return
+    if m == 0:
+        vel = wp.vec3(at(state, i, 0), at(state, i, 1), at(state, i, 2))
+        tg = at(state, i, 3)
+        vapor = at(state, i, 5)
+        soot = at(state, i, 6)
+        o2 = at(state, i, 8)
+        for axis in range(3):
+            delta = component(vel, axis) * dt / dx
+            if delta != 0.0:
+                step_i = -1
+                if delta < 0.0:
+                    step_i = 1
+                use = wp.min(wp.abs(delta), 1.0)
+                j = address(shift(p, axis, step_i), n)
+                donor_v = vel
+                donor_t = tg
+                donor_q = vapor
+                donor_s = soot
+                donor_o = o2
+                if j < 0:
+                    donor_v = wind
+                    donor_t = tamb
+                    donor_q = 0.0
+                    donor_s = 0.0
+                    donor_o = oxygen
+                elif kind[j] > 0.5:
+                    donor_v = wp.vec3(0.0, 0.0, 0.0)
+                else:
+                    donor_v = wp.vec3(at(state, j, 0), at(state, j, 1), at(state, j, 2))
+                    donor_t = at(state, j, 3)
+                    donor_q = at(state, j, 5)
+                    donor_s = at(state, j, 6)
+                    donor_o = at(state, j, 8)
+                vel = wp.lerp(vel, donor_v, use)
+                tg = wp.lerp(tg, donor_t, use)
+                vapor = wp.lerp(vapor, donor_q, use)
+                soot = wp.lerp(soot, donor_s, use)
+                o2 = wp.lerp(o2, donor_o, use)
+        told = at(state, i, 3)
+        qold = at(state, i, 5)
+        vel = wp.vec3(vel[0], vel[1], vel[2] + dt * gravity * (1.0 - tamb / told))
+        qsum = float(0.0)
+        vsum = float(0.0)
+        o2_loss = float(0.0)
+        alpha = k_air / (rho_air * cp_air)
+        self_v = wp.vec3(at(state, i, 0), at(state, i, 1), at(state, i, 2))
+        for f in range(6):
+            axis = f >> 1
+            sign = float(-1 if (f & 1) == 0 else 1)
+            j = address(shift(p, axis, -1 if sign < 0.0 else 1), n)
+            if j >= 0:
+                mj = int(kind[j] + 0.5)
+                if mj == 4:
+                    qsum += k_air * (t_ground - told) / dx
+                    vsum += alpha * (vapor_ground - qold) / (dx * dx)
+                elif mj == 0:
+                    qsum += k_air * (at(state, j, 3) - told) / dx
+                    vsum += alpha * (at(state, j, 5) - qold) / (dx * dx)
+                else:
+                    ks = lane(conduct, mj)
+                    qsum += harmonic(k_air, ks) * (at(state, j, 4) - told) / dx
+                    if mj == 3:
+                        toward = wp.max(0.0, wp.dot(self_v, direction(axis, sign)))
+                        incoming = at(state, i, 8) * toward * dt / dx
+                        face = wp.min(at(state, j, 7) / 6.0, incoming / stoich)
+                        o2_loss += face * stoich
+        tg += qsum * dt / (rho_air * cp_air * dx)
+        vapor += vsum * dt
+        o2 -= o2_loss
+        nxt[base] = vel[0]
+        nxt[base + 1] = vel[1]
+        nxt[base + 2] = vel[2]
+        nxt[base + 3] = tg
+        nxt[base + 4] = tg
+        nxt[base + 5] = vapor
+        nxt[base + 6] = soot
+        nxt[base + 7] = 0.0
+        nxt[base + 8] = o2
+        radiation[i] = sigma * (tg * tg * tg * tg - tamb * tamb * tamb * tamb)
+        return
+    ks = lane(conduct, m)
+    body_rho = lane(rho, m)
+    body_cp = lane(cp, m)
+    told = at(state, i, 4)
+    qsum = float(0.0)
+    for f in range(6):
+        axis = f >> 1
+        sign = float(-1 if (f & 1) == 0 else 1)
+        j = address(shift(p, axis, -1 if sign < 0.0 else 1), n)
+        if j >= 0:
+            mj = int(kind[j] + 0.5)
+            if mj == 4:
+                qsum += ks * (t_ground - told) / dx
+            elif mj == 0:
+                qsum += harmonic(ks, k_air) * (at(state, j, 3) - told) / dx
+            else:
+                qsum += harmonic(ks, lane(conduct, mj)) * (at(state, j, 4) - told) / dx
+    burned = burned_mass(i, m, n, dt, dx, stoich, heating, state, kind)
+    ts = told + qsum * dt / (body_rho * body_cp * dx)
+    if burned > 0.0:
+        ts += burned * lane(heating, m) / (body_rho * body_cp)
+    nxt[base] = 0.0
+    nxt[base + 1] = 0.0
+    nxt[base + 2] = 0.0
+    nxt[base + 3] = ts
+    nxt[base + 4] = ts
+    nxt[base + 5] = 0.0
+    nxt[base + 6] = 0.0
+    nxt[base + 7] = at(state, i, 7) - burned
+    nxt[base + 8] = 0.0
+    radiation[i] = sigma * (ts * ts * ts * ts - tamb * tamb * tamb * tamb)
 
-    if p > 0.0:
-        # Donor mixture in the available pore volume, normalized by incoming mass.
-        g = (g + incoming) / (1.0 + weight)
-        g[0] += gas_heat / p
-        g[2] += s.vapor[i] / p
-        steam = s.steam[i] / p
-        if steam > 0.0:
-            room = wp.max(0.0, d.vapor_cap - g[3])
-            g[3] = g[3] + wp.min(steam, room)
-        s.vapor[i] = 0.0
-        s.steam[i] = 0.0
-        if p < 1.0:
-            diameter = db.surface[m][1]
-            if diameter == 0.0:
-                diameter = d.dx
-            nu = viscosity(fluid[0], d.air)
-            re = wp.length(s.velocity[i] - geom.wall[i]) * d.dx * diameter / (d.dt * nu)
-            pr = nu * fluid[2] / fluid[1]
-            h = (2.0 + 1.1 * wp.pow(re, 0.6) * wp.pow(pr, 1.0 / 3.0)) * fluid[1] / diameter
-            coupling = 6.0 * (1.0 - p) * h * d.dt / diameter
-            inverse = 1.0 / (p * fluid[2]) + 1.0 / ((1.0 - p) * body[2])
-            transfer = coupling * (body[0] - fluid[0]) / (1.0 + coupling * inverse)
-            g[0] += transfer / p
-            solid_heat -= transfer
 
-        law = db.chemistry[m]
-        released = float(0.0)
-        if float(s.fuel[i]) > 0.0 and p < 1.0:
-            active = wp.clamp((body[0] - law[0]) * law[1], 0.0, 1.0)
-            react = g[1] * (1.0 - wp.exp(-law[2] * active * d.dt))
-            consumed = wp.min(react, float(s.fuel[i]) * (1.0 - p) / p)
-            s.fuel[i] = s.fuel[i] - wp.float64(consumed * p / (1.0 - p))
-            released = consumed * (1.0 - law[3])
-            g[1] -= released
-            g[2] += consumed * law[3]
-            g[3] += consumed * db.soot[m]
-            solid_heat += released * p * d.energy
-
-        activation = wp.clamp((fluid[0] - d.oxidation[0]) * d.oxidation[1], 0.0, 1.0)
-        flame = wp.min(g[1], g[2]) * (1.0 - wp.exp(-d.oxidation[2] * activation * d.dt))
-        g[1] -= flame
-        g[2] -= flame
-        g[0] += flame * d.energy
-        g[3] = (g[3] + d.aerosol[0] * flame) * wp.exp(-activation * g[1] * d.aerosol[1] * d.dt)
-        if wp.dot(geom.port[i], geom.port[i]) > 0.0:
-            g = ambient
-        s.burned[i] = s.burned[i] + wp.float64((flame + released) * p)
-        s.power[i] = (flame + released) * p * d.energy / d.dt
-        s.emission[i] = flame * p * d.energy / d.dt
-    else:
-        g = ambient
-        s.power[i] = 0.0
-        s.emission[i] = 0.0
-    if p < 1.0:
-        s.solid[i] = s.solid[i] + wp.float64(solid_heat / (1.0 - p))
-    updated[i] = g
-
-
-def lattice(config: Config, grid: Grid, keys: tuple[XYZ, ...], items: tuple[Item, ...]) -> tuple[Domain, int]:
-    dx, dt, steps = paces(config, grid, keys, items)
-    d = Domain()
-    d.directions = wp.array(LATTICE_DIRECTIONS, dtype=wp.vec3i)
-    d.weights = wp.array(LATTICE_WEIGHTS, dtype=float)
-    d.n = wp.vec3i(*grid.shape)
-    d.dx = dx
-    d.dt = dt
-    d.gravity = config.gravity
-    d.cs = config.smagorinsky
-    d.air = wp.vec4(config.ambient_c + K0, config.air_density,
-                    config.air_density * config.oxygen, config.diffusivity)
-    d.energy = config.heat_per_oxygen
-    d.oxidation = wp.vec3(config.gas_ignition_c + K0, 1. / (config.gas_hot_c - config.gas_ignition_c),
-                          config.oxidation_rate)
-    d.aerosol = wp.vec2(config.gas_soot_yield, config.soot_oxidation)
-    d.vapor_cap = VAPOR_SATURATION
-    return d, steps
-
-
-class Solver:
-    def __init__(self, scene: Scene, items: tuple[Item, ...], grid: Grid, config: Config,
-                 objects: list[bpy.types.Object], calm: bool, surfaces=(), local_bounds=()):
+class Field:
+    def __init__(self, shape, dx, dt, state, kind, const, rho, cp, conduct, heating):
+        if shutil.which("nvidia-smi") is None:
+            raise RuntimeError("NVIDIA CUDA is required and nvidia-smi is missing")
         wp.init()
         wp.set_device("cuda:0")
-        self.grid, self.config = grid, config
-        self.wind = () if calm else scene.wind
-        self.d, self.steps = lattice(config, grid, self.wind, items)
-        self.scale = self.d.dx / self.d.dt
-        self.tables = Tables(scene.materials, config)
-        static = sample_environment(grid, scene.environment, objects, self.tables)
-        self.geo = Occupancy(grid, items, self.tables, static, self.scale, surfaces, local_bounds)
-        self.buried = np.zeros((grid.count, 2), np.float64)
-        self.buried[:, 1] = self.tables.capacity[static[0]]
-        self.done = wp.Event()
-        n = grid.count
-        self.f = wp.empty(n * 19, dtype=float)
-        self.next_f = wp.empty_like(self.f)
-        s = self.s = Fields()
-        s.velocity = wp.zeros(n, dtype=wp.vec3)
-        self.old_u = wp.empty_like(s.velocity)
-        gas = np.zeros((n, 4), np.float32)
-        gas[:, GAS_OXYGEN] = self.d.air[2]
-        solid = np.zeros(n, np.float32)
-        prime_state(gas, solid, self.geo, scene)
-        s.solid = wp.array(solid, dtype=wp.float64)
-        s.fuel = wp.array(self.tables.capacity[self.geo.mid], dtype=wp.float64)
-        s.gas = wp.array(gas, dtype=wp.vec4)
-        self.next_gas = wp.empty_like(s.gas)
-        s.gas_props = wp.empty(n, dtype=wp.vec3)
-        s.solid_props = wp.empty_like(s.gas_props)
-        s.radiation = wp.zeros(n, dtype=float)
-        s.vapor = wp.zeros(n, dtype=float)
-        s.steam = wp.zeros(n, dtype=float)
-        s.power = wp.zeros(n, dtype=float)
-        s.emission = wp.zeros(n, dtype=float)
-        s.burned = wp.zeros(n, dtype=wp.float64)
-        s.density = wp.ones(n, dtype=float)
-        wind = wp.vec3(*(wind_at(self.wind, 0.) / self.scale))
-        wp.launch(initialize_flow, n, [self.d, self.geo.device, wind, self.f, s.velocity])
-        wp.launch(temperatures, n, [self.geo.device, self.tables.device, s])
+        self.count = int(state.shape[0])
+        self.n = wp.vec3i(*[int(v) for v in shape])
+        self.dx = float(dx)
+        self.dt = float(dt)
+        self.const = const
+        self.rho = wp.vec4(*[float(v) for v in rho])
+        self.cp = wp.vec4(*[float(v) for v in cp])
+        self.conduct = wp.vec4(*[float(v) for v in conduct])
+        self.heating = wp.vec4(*[float(v) for v in heating])
+        self.state = wp.array(np.ascontiguousarray(state, np.float32).ravel(), dtype=float, device="cuda:0")
+        self.nxt = wp.zeros(state.size, dtype=float, device="cuda:0")
+        self.kind = wp.array(np.ascontiguousarray(kind, np.float32).ravel(), dtype=float, device="cuda:0")
+        self.radiation = wp.zeros(self.count, dtype=float, device="cuda:0")
+        print(f"NVIDIA field {int(shape[0])}x{int(shape[1])}x{int(shape[2])}", flush=True)
 
-    def move(self, poses: np.ndarray):
-        geo = self.geo
-        old_cells, old_p, old_poses, old_owner = geo.cells, geo.p, geo.poses, geo.owner
-        geo.update(poses, 1. / self.config.fps)
-        freed = np.flatnonzero((old_p == 0) & (geo.p > 0))
-        if freed.size:
-            wp.launch(expose, len(freed), [self.d, geo.device, wp.array(freed, dtype=int),
-                                           self.f, self.s.velocity])
-        # Pull by the inverse rigid transform, then normalize extensive quantities
-        # over the new quadrature weights. Uncovered pores retain their local gas.
-        energy, fuel = self.s.solid.numpy(), self.s.fuel.numpy()
-        previous = np.column_stack((energy, fuel))
-        covered = (old_owner < 0) & (geo.owner >= 0)
-        self.buried[covered] = previous[covered]
-        uncovered = (old_owner >= 0) & (geo.owner < 0)
-        energy[uncovered], fuel[uncovered] = self.buried[uncovered].T
-        for old, new, before, now in zip(old_cells, geo.cells, old_poses, poses):
-            if not len(new):
-                continue
-            if not len(old):
-                energy[new] = 0.
-                fuel[new] = self.tables.capacity[geo.mid[new]]
-                continue
-            points = (self.grid.centres(new) - now[:3]) @ basis(now) @ basis(before).T + before[:3]
-            sample = self.grid.indices(points)
-            outside = ~np.isin(sample, old)
-            if outside.any():
-                src = self.grid.centres(old)
-                for k in np.flatnonzero(outside):
-                    sample[k] = old[np.argmin(np.sum((src - points[k]) ** 2, axis=1))]
-            values = previous[sample]
-            total = (1. - old_p[old]).astype(float) @ previous[old]
-            weight = 1. - geo.p[new]
-            for k in range(2):
-                integral = weight.astype(float) @ values[:, k]
-                if integral > 0.:
-                    values[:, k] *= total[k] / integral
-                else:
-                    values[:, k] = total[k] / weight.sum()
-            energy[new], fuel[new] = values.T
-        self.s.solid.assign(energy)
-        self.s.fuel.assign(fuel)
+    def step(self, wind):
+        wp.launch(integrate, dim=self.count, inputs=[
+            self.n, self.dx, self.dt, float(self.const["g"]), float(self.const["sigma"]),
+            float(self.const["air_density"]), float(self.const["air_cp"]), float(self.const["air_k"]),
+            float(self.const["ambient_k"]), wp.vec3(float(wind[0]), float(wind[1]), float(wind[2])),
+            float(self.const["ground_k"]), float(self.const["vapor_ground"]), float(self.const["oxygen"]),
+            float(self.const["stoich"]), self.rho, self.cp, self.conduct, self.heating,
+            self.state, self.nxt, self.kind, self.radiation], device="cuda:0")
+        self.state, self.nxt = self.nxt, self.state
 
-    def advance(self, poses: np.ndarray, frame: int):
-        self.move(poses)
-        wp.launch(temperatures, self.grid.count, [self.geo.device, self.tables.device, self.s])
-        self.substep = 0
-        self.batch(frame)
-
-    def batch(self, frame: int):
-        # Bound the amount of work queued before returning control to Blender.
-        n, g, db, s = self.grid.count, self.geo.device, self.tables.device, self.s
-        end = min(self.steps, self.substep + SUBSTEPS_PER_BATCH)
-        wp.launch(radiate, n, [self.d, g, db, s])
-        for k in range(self.substep, end):
-            seconds = (frame - 2 + (k + .5) / self.steps) / self.config.fps
-            wind = wp.vec3(*(wind_at(self.wind, seconds) / self.scale))
-            self.old_u, s.velocity = s.velocity, self.old_u
-            wp.launch(flow, n, [self.d, g, db, s, wind, self.f, self.next_f, self.old_u])
-            self.f, self.next_f = self.next_f, self.f
-            wp.launch(devolatilize, n, [self.d, g, db, s])
-            wp.launch(exchange, n, [self.d, g, db, s, self.next_gas])
-            s.gas, self.next_gas = self.next_gas, s.gas
-            wp.launch(temperatures, n, [g, db, s])
-        self.substep = end
-        wp.record_event(self.done)
-
-    def snapshot(self, frame: int) -> Arrays:
-        s = self.s
-        data = dict(pose=self.geo.poses, void=self.geo.p, owner=self.geo.owner,
-                    material=self.geo.mid, velocity=s.velocity.numpy() * self.scale,
-                    gas=s.gas.numpy(), temperature=s.gas_props.numpy()[:, 0], rho=s.density.numpy(),
-                    surface=s.solid_props.numpy()[:, 0], flame=s.emission.numpy(),
-                    power=s.power.numpy(), fuel=s.fuel.numpy(), oxygen_used=s.burned.numpy(),
-                    wind=wind_at(self.wind, (frame - 1) / self.config.fps))
-        if not all(np.isfinite(v).all() for v in data.values()):
-            raise FloatingPointError(f"Nonfinite physical state at frame {frame}")
-        if min(data["temperature"].min(), data["surface"].min()) <= 0.:
-            raise FloatingPointError(f"Invalid absolute temperature at frame {frame}")
-        if data["rho"].min() <= 0. or data["gas"][:, 1:].min() < -1.e-6:
-            raise FloatingPointError(f"Invalid density or concentration at frame {frame}")
-        return data
-
-
-def bind_tables(tables: Tables):
-    db = Substance()
-    db.table = wp.array(tables.curves, dtype=wp.vec3)
-    db.interval = wp.array(tables.step, dtype=float)
-    db.surface = wp.array([(m.emissivity, m.particle_mm * MM) for m in tables.rows], dtype=wp.vec2)
-    db.chemistry = wp.array([(m.ignition_c + K0, 1. / (m.hot_c - m.ignition_c) if m.rate else 0.,
-                              m.rate, m.volatile_share) for m in tables.rows], dtype=wp.vec4)
-    db.soot = wp.array([m.soot_yield for m in tables.rows], dtype=float)
-    return db
-
-
-def sample_solid(grid: Grid, points, flat, terrain: bool):
-    fraction = wp.zeros(grid.count, dtype=float)
-    surface = wp.Mesh(points=wp.array(points * MM, dtype=wp.vec3),
-                      indices=wp.array(flat.ravel(), dtype=int))
-    wp.launch(sample_mesh, grid.count, [surface.id, wp.vec3(*(grid.low * MM)),
-              wp.vec3i(*grid.shape), grid.step * MM, int(terrain), fraction])
-    return fraction.numpy()
-
-
-def bind_geometry(grid: Grid):
-    device = Geometry()
-    device.material = wp.empty(grid.count, dtype=int)
-    device.void = wp.empty(grid.count, dtype=float)
-    device.wall = wp.empty(grid.count, dtype=wp.vec3)
-    device.port = wp.empty(grid.count, dtype=wp.vec3)
-    return device
+    def read(self):
+        wp.synchronize()
+        state = self.state.numpy()
+        if state.size != self.count * STRIDE:
+            raise RuntimeError(f"Field length {state.size} is not {self.count * STRIDE}")
+        return state.reshape(self.count, STRIDE), self.radiation.numpy()

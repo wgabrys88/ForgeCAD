@@ -2220,9 +2220,10 @@ class Application:
                 self.solver = VulkanSolver(self.spec, self.items, self.grid, self.config,
                                            self.view.environment, self.calm, self.shaders,
                                            self.view.bodies)
-            self.solver.wall_end = self.clock + self.config.run_seconds
-            if self.args.stop_at:
+            if self.args.wall is None or self.args.stop_at:
                 self.solver.wall_end = time.perf_counter() + 1e9
+            else:
+                self.solver.wall_end = self.clock + self.args.wall
             self.recording = Recording(self.spec, self.variant, self.config, self.grid, self.calm)
         if not self.spec.view:
             if self.earth or any(item.shape == Shape.MESH for item in self.items):
@@ -2299,13 +2300,18 @@ class Application:
         self.view.ui.tag_redraw()
 
     def expired(self) -> bool:
-        if self.args.stop_at or self.replay:
+        if self.args.stop_at or self.replay or self.args.wall is None:
             return False
-        return hasattr(self, "clock") and time.perf_counter() >= self.clock + self.config.run_seconds
+        return hasattr(self, "clock") and time.perf_counter() >= self.clock + self.args.wall
 
     def finish(self):
         if self.phase == Phase.FINISHED:
             return
+        if self.pending:
+            self.frame -= 1
+            self.pending = False
+        self.phase = Phase.PAUSED
+        self.view.area.tag_redraw()
         self.phase = Phase.FINISHED
         self.view.area.tag_redraw()
         if self.args.shot:
@@ -2333,12 +2339,16 @@ class Application:
         expired = self.expired()
         if self.pending:
             if self.solver.done.is_complete:
-                if self.solver.substep == self.solver.steps or expired:
+                if self.solver.substep == self.solver.steps:
                     self.publish()
                     if expired:
                         self.finish()
+                elif expired:
+                    self.finish()
                 elif self.phase == Phase.RUNNING:
                     self.solver.batch(self.frame)
+            elif expired:
+                self.finish()
             return
         if self.phase == Phase.RUNNING and expired:
             self.finish()
@@ -2484,6 +2494,7 @@ def arguments() -> argparse.Namespace:
     parser.add_argument("--shot", type=Path)
     parser.add_argument("--shot-at", nargs=2, action="append", default=[], metavar=("FRAME", "PATH"))
     parser.add_argument("--stop-at", type=int)
+    parser.add_argument("--wall", type=float, metavar="SECONDS")
     parser.add_argument("--replay", type=Path)
     parser.add_argument("--air-map", default="speed", choices=[name for name, _label in AIR_MAPS])
     parser.add_argument("--material", default="Concrete")
@@ -2503,6 +2514,8 @@ def arguments() -> argparse.Namespace:
         args.mesh = mesh
     if args.cell <= 0. or not math.isfinite(args.cell) or args.cell >= 400.:
         parser.error("Cell size must be positive, finite, and finer than 400 mm")
+    if args.wall is not None and (args.wall <= 0. or not math.isfinite(args.wall)):
+        parser.error("Wall-clock limit must be positive and finite")
     if not math.isfinite(args.temperature):
         parser.error("Temperature must be finite")
     return args

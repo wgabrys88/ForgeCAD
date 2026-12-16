@@ -2396,6 +2396,14 @@ class Application:
     def tick(self):
         if self.phase == Phase.FINISHED:
             return
+        solver = getattr(self, "solver", None)
+        if (solver is not None and self.args.wall is not None and not self.replay
+                and self.phase == Phase.RUNNING and hasattr(solver, "saturate")):
+            self.frame = solver.saturate(self.clock + self.args.wall)
+            self.pending = False
+            self.publish()
+            self.finish()
+            return
         expired = self.expired()
         if self.pending:
             if self.solver.done.is_complete:

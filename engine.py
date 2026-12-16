@@ -150,10 +150,11 @@ SKY_VIEW = 0.85
 VIEW_EXPOSURE = 0.
 SHOT_SETTLE_S = 0.45
 # A foreground slice returns so the window can draw. The device runs the frames inside it.
-SOLVE_SLICE_S = 0.35
+SOLVE_SLICE_S = 1.
 DRAW_YIELD_S = 0.01
-EEVEE_SHADOW_RAYS = 4
-EEVEE_SHADOW_SCALE = 1.
+# Let the path tracer settle, then hold that picture so the solve is not waiting on it.
+TRACE_SHOW_S = 8.
+SUN_LAMPS_W = 120.
 FALL_HALF = 0.5
 SENSOR_HEIGHT_MM = 24.
 VIEW_MARGIN = 1.08
@@ -334,7 +335,7 @@ def stock_materials(ambient: float) -> tuple[Material, ...]:
     """Wolfram values only. Emissivity is unknown, so it stays 0 and radiation is off."""
     return (
         Material("Concrete", 2370., ((ambient, 1000.),), ((ambient, 0.4),),
-                 (0.62, 0.60, 0.56), 0.86, emissivity=0.),
+                 (0.62, 0.60, 0.56), 0.86, emissivity=0., finish=COURSED),
         Material("Wood", 630., ((ambient, 390.),), ((ambient, 0.14),),
                  (0.45, 0.28, 0.12), 0.72, emissivity=0., finish=GRAIN),
         Material("Charcoal", 305., ((ambient, 1000.),), ((ambient, 0.2),),
@@ -1395,21 +1396,31 @@ class EnvironmentHeat:
 
 def lighting(spec: Scene, config: Config):
     scene = bpy.context.scene
-    # The field stays on Vulkan compute. The viewport is EEVEE so this Iris Xe
-    # shows the mesh, the sun, and a shadow without a path-traced sample cloud.
-    scene.render.engine = "BLENDER_EEVEE"
-    scene.eevee.use_shadows = True
-    scene.eevee.shadow_ray_count = EEVEE_SHADOW_RAYS
-    scene.eevee.shadow_resolution_scale = EEVEE_SHADOW_SCALE
+    # Cycles path-traces the house on the CPU, so the solve keeps the GPU.
+    scene.render.engine = "CYCLES"
+    scene.cycles.device = "CPU"
+    scene.cycles.samples = 32
+    scene.cycles.preview_samples = 8
+    scene.cycles.use_denoising = True
+    scene.cycles.use_preview_denoising = True
+    scene.cycles.use_adaptive_sampling = True
+    if hasattr(scene.cycles, "preview_denoising_start_sample"):
+        scene.cycles.preview_denoising_start_sample = 1
+    addon = bpy.context.preferences.addons.get("cycles")
+    try:
+        if addon is not None and hasattr(addon.preferences, "compute_device_type"):
+            addon.preferences.compute_device_type = "NONE"
+    except (TypeError, ValueError):
+        pass
     scene.view_settings.view_transform = "AgX"
     scene.view_settings.exposure = VIEW_EXPOSURE
     scene.world = bpy.data.worlds.new("Atmosphere")
     scene.world.use_nodes = True
     nodes = Nodes(scene.world.node_tree)
     nodes.tree.nodes.clear()
-    altitude, azimuth, power = spec.sun
+    altitude, azimuth, _power = spec.sun
     sun = bpy.data.lights.new("Sun", "SUN")
-    sun.energy, sun.angle = power, math.radians(SUN_DISC_DEG)
+    sun.energy, sun.angle = SUN_LAMPS_W, math.radians(SUN_DISC_DEG)
     if hasattr(sun, "use_shadow"):
         sun.use_shadow = True
     lamp = link("Sun", sun)
@@ -1569,7 +1580,8 @@ class View:
         mesh.update()
         kelvin = mesh.attributes.new("kelvin", "FLOAT", "POINT")
         kelvin.data.foreach_set("value", np.full(len(mesh.vertices), EARTH_INITIAL_C + K0, np.float32))
-        mesh.materials.append(self.materials[self.ground][1])
+        shown = replace(self.materials[self.ground][0], name="Ground", finish=SOIL)
+        mesh.materials.append(surface_material(shown))
         self.environment.append(link("Ground", mesh))
         bpy.context.view_layer.update()
 
@@ -1591,6 +1603,11 @@ class View:
             obj.data.update()
         self.area.tag_redraw()
 
+    def pause_trace(self, paused: bool) -> None:
+        cycles = getattr(bpy.context.scene, "cycles", None)
+        if cycles is not None and hasattr(cycles, "preview_pause"):
+            cycles.preview_pause = paused
+
     def screenshot(self, path: Path):
         destination = project(path)
         destination.parent.mkdir(exist_ok=True, parents=True)
@@ -1600,7 +1617,7 @@ class View:
         bpy.ops.screen.screenshot(filepath=str(destination), check_existing=False)
 
     def render_shot(self, destination: Path):
-        """Background Blender has no window, so the shot is an EEVEE still of this view."""
+        """Background Blender has no window, so the shot is a Cycles still of this view."""
         scene = bpy.context.scene
         region = self.space.region_3d
         rotation = region.view_rotation
@@ -1785,6 +1802,9 @@ class Application:
             self._poses = self.motion.advance(self.frame)
             self.frame = self.solver.burst(self._poses, self.frame, self.clock + self.args.wall)
             self.finish()
+            return
+        self._draw_from = time.perf_counter()
+        self._shown = False
 
     def marching(self) -> bool:
         """A background wall run stays on the device until the clock ends."""
@@ -1801,9 +1821,19 @@ class Application:
             self.solver.snapshot(self.frame)
             self.finish()
             return
+        if (not bpy.app.background and hasattr(self, "_draw_from")
+                and time.perf_counter() - self._draw_from < TRACE_SHOW_S):
+            if not self._shown:
+                self.view.present(self.grid, self.solver.snapshot(self.frame))
+                self._shown = True
+            self.view.pause_trace(False)
+            self.view.area.tag_redraw()
+            self.view.ui.tag_redraw()
+            return
         horizon = time.perf_counter() + SOLVE_SLICE_S
         if self.args.wall is not None:
             horizon = min(horizon, self.clock + self.args.wall)
+        self.view.pause_trace(True)
         if NVIDIA:
             if self._poses is None:
                 self._poses = self.motion.advance(self.frame)
@@ -1867,6 +1897,9 @@ class Application:
         with self.view.context():
             self.tick()
         if self.phase != Phase.FINISHED:
+            if (not bpy.app.background and hasattr(self, "_draw_from")
+                    and time.perf_counter() - self._draw_from < TRACE_SHOW_S):
+                return 0.4
             return DRAW_YIELD_S
 
 

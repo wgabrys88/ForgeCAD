@@ -125,10 +125,18 @@ SOLID_CP = 900.
 SOLID_CONDUCTIVITY = 1.4
 SOLID_COLOR = (0.64, 0.60, 0.52)
 SOLID_ROUGHNESS = 0.48
-# Every file passed after -- gets this wind and this start temperature.
+SOLID_EMISSIVITY = .9
+# Every file passed after -- gets this wind, this start temperature, and this fuel.
 # Wind keys are (time in seconds, speed in m/s, azimuth in degrees).
 OBJ_WIND: tuple[XYZ, ...] = ((0., 3., 180.), (6., 4., 90.), (12., 2.5, 0.))
 OBJ_INITIAL_C = 240.
+# Ignition sits below the start temperature. The hot point is where the rate saturates.
+SOLID_HEATING_VALUE = 18_000_000.
+SOLID_IGNITION_C = 100.
+SOLID_HOT_C = 700.
+SOLID_RATE = 40.
+SOLID_VOLATILE_SHARE = .25
+SOLID_SOOT_YIELD = .04
 DEFAULT_SUN = (48., -32., 5.)
 FALL_HALF = 0.5
 SENSOR_HEIGHT_MM = 24.
@@ -368,11 +376,14 @@ SCENES = {s.name: s for s in (outdoor(),)}
 
 
 def mesh_scene(path: Path, config: Config) -> Scene:
-    """One imported body. The same wind and initial heat wrap every OBJ."""
+    """One imported body. The same wind, heat, and fuel wrap every OBJ."""
     relative = path.resolve().relative_to(ROOT).as_posix()
     solid = Material(
         SOLID_NAME, SOLID_DENSITY, ((config.ambient_c, SOLID_CP),),
-        ((config.ambient_c, SOLID_CONDUCTIVITY),), SOLID_COLOR, SOLID_ROUGHNESS)
+        ((config.ambient_c, SOLID_CONDUCTIVITY),), SOLID_COLOR, SOLID_ROUGHNESS,
+        emissivity=SOLID_EMISSIVITY, heating_value=SOLID_HEATING_VALUE,
+        ignition_c=SOLID_IGNITION_C, hot_c=SOLID_HOT_C, rate=SOLID_RATE,
+        volatile_share=SOLID_VOLATILE_SHARE, soot_yield=SOLID_SOOT_YIELD)
     body = Item(Path(relative).stem, SOLID_NAME, (0., 0., 0.), (0., 0., 0.), Shape.MESH,
                 initial_c=OBJ_INITIAL_C, file=relative)
     return Scene(path.stem, Environment("", SOLID_NAME), (solid,), (body,), (), (), OBJ_WIND, (), DEFAULT_SUN)
@@ -2835,6 +2846,14 @@ class Application:
             if occupied.size:
                 rows.append(f"  Solid  {body[occupied].mean():.1f} °C")
         self.rows = rows
+        print(
+            f"Readout wind {np.linalg.norm(data['wind']):.2f} m/s "
+            f"gas {float(t[p > 0].max()):.1f} C "
+            f"surface {float(body[p < 1].max()):.1f} C "
+            f"release {float(data['power'].sum() * volume / 1000):.3f} kW "
+            f"oxygen {float(data['oxygen_used'].sum() * volume * 1000):.3f} g "
+            f"soot {float(data['gas'][:, 3].max()):.6f}",
+            flush=True)
         self.view.ui.tag_redraw()
 
     def expired(self) -> bool:

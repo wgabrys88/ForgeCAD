@@ -19,7 +19,8 @@ def main():
     bpy.context.preferences.view.show_splash = False
     app = engine.Application(engine.arguments())
     engine.APP = app
-    for ui_class in (engine.ChooseScene, engine.Playback, engine.ToggleVectors, engine.Sidebar):
+    for ui_class in (engine.ChooseScene, engine.Playback, engine.ToggleVectors,
+                     engine.SetAirMap, engine.Sidebar):
         bpy.utils.register_class(ui_class)
     if app.args.start or app.replay:
         with app.view.context():

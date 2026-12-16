@@ -104,12 +104,25 @@ AIR_AMBIENT_C = 14.
 # Wind keys are (time in seconds, speed in m/s, azimuth in degrees).
 # The first key is at time 0 and the last key is at a positive time. Wind is the air.
 AIR_WIND: tuple[XYZ, ...] = ((0., 2.6, 30.), (8., 3.4, 55.), (16., 2.2, 18.))
-# Sparse velocity glyphs for an imported body. The sidebar button still toggles them.
+# Velocity glyphs stay on the sidebar toggle. The default air picture is the voxel field.
 AIR_ARROW_COUNT = 36
 AIR_ARROW_INTERIOR = 18
 AIR_ARROW_WIDTH = 3.
 AIR_ARROW_ALPHA = 0.95
 AIR_ARROW_COLOR: XYZ = (1., 0.86, 0.18)
+AIR_STILL: XYZ = (0.03, 0.09, 0.22)
+AIR_ALPHA_STILL = 0.045
+AIR_ALPHA_FAST = 0.55
+AIR_HUE_LIFT = 0.15
+TEMPERATURE_RAMP: tuple[XYZ, ...] = (
+    (0.04, 0.10, 0.42),
+    (0.05, 0.48, 0.62),
+    (0.92, 0.78, 0.12),
+    (0.72, 0.07, 0.04),
+)
+PRESSURE_RAMP: tuple[XYZ, ...] = ((0.04, 0.14, 0.38), (0.86, 0.72, 0.18))
+SHOT_WIDTH = 1600
+SHOT_HEIGHT = 900
 MESH_MARGIN_MM: XYZ = (400., 400., 400.)
 SEAT_CLEARANCE_MM = 2.
 VAPOR_SATURATION = 0.016
@@ -1552,6 +1565,169 @@ class Arrows:
         gpu.state.depth_test_set(depth)
 
 
+def hue_rgb(hue: np.ndarray, saturation: float, value: np.ndarray) -> np.ndarray:
+    hue = np.mod(hue, 1.).astype(np.float32)
+    sector = np.floor(hue * 6.).astype(np.int32) % 6
+    local = hue * 6. - np.floor(hue * 6.)
+    floor = value * (1. - saturation)
+    fade_down = value * (1. - local * saturation)
+    fade_up = value * (1. - (1. - local) * saturation)
+    channels = (
+        (value, fade_down, floor),
+        (fade_up, value, floor),
+        (floor, value, fade_down),
+        (floor, fade_up, value),
+        (fade_down, floor, value),
+        (value, floor, fade_up),
+    )
+    rgb = np.empty((hue.shape[0], 3), np.float32)
+    for index, color in enumerate(channels):
+        mask = sector == index
+        for channel, component in enumerate(color):
+            rgb[mask, channel] = component[mask]
+    return rgb
+
+
+def ramp_rgba(fraction: np.ndarray, stops: tuple[XYZ, ...], alpha: np.ndarray) -> np.ndarray:
+    colors = np.array(stops, np.float32)
+    span = float(len(colors) - 1)
+    position = np.clip(fraction, 0., 1.) * span
+    index = np.minimum(np.floor(position).astype(np.int32), len(colors) - 2)
+    mix = (position - index).astype(np.float32)[:, None]
+    rgb = colors[index] * (1. - mix) + colors[index + 1] * mix
+    return np.concatenate((rgb, alpha.astype(np.float32)[:, None]), axis=1)
+
+
+def cover(fraction: np.ndarray) -> np.ndarray:
+    return AIR_ALPHA_STILL + (AIR_ALPHA_FAST - AIR_ALPHA_STILL) * np.clip(fraction, 0., 1.)
+
+
+class Air:
+    """One instanced cube per fluid cell, scaled to the lattice step."""
+
+    def __init__(self, grid: Grid):
+        self.mode = "speed"
+        self.caption = "Speed"
+        self.grid = grid
+        self.frame = None
+        self.cloud = bpy.data.pointclouds.new("Air samples")
+        self.cloud.resize(0)
+        self.samples = link("Air samples", self.cloud)
+        self.samples.hide_render = True
+        self.samples.hide_set(True)
+        self.material = self.shader()
+        mesh = bpy.data.meshes.new("Air")
+        mesh.materials.append(self.material)
+        self.object = link("Air", mesh)
+        tree = bpy.data.node_groups.new("Air cubes", "GeometryNodeTree")
+        tree.interface.new_socket(name="Geometry", in_out="INPUT", socket_type="NodeSocketGeometry")
+        tree.interface.new_socket(name="Geometry", in_out="OUTPUT", socket_type="NodeSocketGeometry")
+        nodes = Nodes(tree)
+        info = nodes.node("GeometryNodeObjectInfo", Object=self.samples)
+        info.transform_space = "RELATIVE"
+        self.cube = nodes.node("GeometryNodeMeshCube")
+        instanced = nodes.node("GeometryNodeInstanceOnPoints")
+        realize = nodes.node("GeometryNodeRealizeInstances")
+        assign = nodes.node("GeometryNodeSetMaterial", Material=self.material)
+        nodes.wire(info, "Geometry", instanced, "Points")
+        nodes.wire(self.cube, "Mesh", instanced, "Instance")
+        nodes.wire(instanced, "Instances", realize, "Geometry")
+        nodes.wire(realize, "Geometry", assign, "Geometry")
+        nodes.wire(assign, "Geometry", nodes.node("NodeGroupOutput"), "Geometry")
+        self.object.modifiers.new("Cubes", "NODES").node_group = tree
+        self.paint(grid.step)
+
+    @staticmethod
+    def shader() -> bpy.types.Material:
+        material = bpy.data.materials.new("Air flow")
+        material.use_nodes = True
+        material.blend_method = "HASHED"
+        material.surface_render_method = "DITHERED"
+        material.show_transparent_back = True
+        nodes = Nodes(material.node_tree)
+        nodes.tree.nodes.clear()
+        color = nodes.attribute("air_color")
+        surface = nodes.node("ShaderNodeBsdfPrincipled", Roughness=0.42, Emission_Strength=0.35)
+        nodes.wire(color, "Color", surface, "Base Color")
+        nodes.wire(color, "Color", surface, "Emission Color")
+        clear = nodes.node("ShaderNodeBsdfTransparent")
+        mix = nodes.node("ShaderNodeMixShader")
+        nodes.wire(color, "Alpha", mix, "Factor")
+        nodes.wire(clear, "BSDF", mix, 1)
+        nodes.wire(surface, "BSDF", mix, 2)
+        nodes.wire(mix, "Shader", nodes.node("ShaderNodeOutputMaterial"), "Surface")
+        return material
+
+    def paint(self, step: float):
+        size = float(step * MM)
+        self.cube.inputs["Size"].default_value = (size, size, size)
+
+    def use(self, mode: str):
+        if mode not in ("speed", "pressure", "temperature"):
+            return
+        self.mode = mode
+        if self.grid is not None and self.frame is not None:
+            self.update(self.grid, self.frame)
+
+    def update(self, grid: Grid, frame: Arrays):
+        self.grid, self.frame = grid, frame
+        self.paint(grid.step)
+        ids = np.flatnonzero(frame["void"] > 0.)
+        count = int(ids.size)
+        self.cloud.resize(count)
+        if not count:
+            self.caption = f"{self.mode.capitalize()}"
+            self.cloud.update_tag()
+            self.object.update_tag()
+            return
+        colors = self.colors(frame, ids)
+        centres = np.ascontiguousarray(grid.centres(ids) * MM, np.float32)
+        existing = self.cloud.attributes.get("air_color")
+        if existing is not None and len(existing.data) != count:
+            self.cloud.attributes.remove(existing)
+            existing = None
+        if existing is None:
+            existing = self.cloud.attributes.new("air_color", "FLOAT_COLOR", "POINT")
+        self.cloud.attributes["position"].data.foreach_set("vector", centres.ravel())
+        existing.data.foreach_set("color", np.ascontiguousarray(colors, np.float32).ravel())
+        self.cloud.update_tag()
+        self.object.update_tag()
+
+    def colors(self, frame: Arrays, ids: np.ndarray) -> np.ndarray:
+        if self.mode == "temperature":
+            values = frame["temperature"][ids] - K0
+            fraction, low, high = self.stretch(values)
+            self.caption = f"Temperature  {low:.1f} - {high:.1f} °C"
+            return ramp_rgba(fraction, TEMPERATURE_RAMP, cover(fraction))
+        if self.mode == "pressure":
+            source = frame["pressure"] if "pressure" in frame else frame["rho"]
+            fraction, low, high = self.stretch(np.asarray(source)[ids])
+            self.caption = f"Pressure  {low:.4f} - {high:.4f}"
+            return ramp_rgba(fraction, PRESSURE_RAMP, cover(fraction))
+        velocity = frame["velocity"][ids]
+        speed = np.linalg.norm(velocity, axis=1)
+        low = float(speed.min())
+        high = float(speed.max())
+        fraction = np.clip(speed / max(high, 1e-6), 0., 1.).astype(np.float32)
+        safe = np.maximum(speed, 1e-8)[:, None]
+        direction = velocity / safe
+        hue = np.mod(np.arctan2(direction[:, 1], direction[:, 0]) / (2. * math.pi) + 0.5
+                     + AIR_HUE_LIFT * direction[:, 2], 1.)
+        directed = hue_rgb(hue, 0.86, 0.22 + 0.78 * fraction)
+        still = np.array(AIR_STILL, np.float32)
+        rgb = still * (1. - fraction)[:, None] + directed * fraction[:, None]
+        self.caption = f"Speed  {low:.2f} - {high:.2f} m/s"
+        return np.concatenate((rgb, cover(fraction)[:, None]), axis=1)
+
+    @staticmethod
+    def stretch(values: np.ndarray) -> tuple[np.ndarray, float, float]:
+        low, high = float(values.min()), float(values.max())
+        span = high - low
+        if span <= 1e-8:
+            return np.full(values.shape, 0.5, np.float32), low, high
+        return ((values - low) / span).astype(np.float32), low, high
+
+
 class View:
     def __init__(self, config: Config):
         self.window = bpy.context.window_manager.windows[0]
@@ -1563,6 +1739,7 @@ class View:
         self.space.overlay.show_overlays = False
         self.space.show_gizmo = False
         self.arrows = Arrows(config)
+        self.air = None
         self.config = config
         self.bodies = []
 
@@ -1711,13 +1888,43 @@ class View:
             obj.data.attributes["kelvin"].data.foreach_set("value", data["surface"][ids])
             obj.data.update()
         self.volume.update(data)
+        if self.air is not None:
+            self.air.update(grid, data)
         self.arrows.update(grid, data)
         self.area.tag_redraw()
 
     def screenshot(self, path: Path):
         destination = project(path)
         destination.parent.mkdir(exist_ok=True, parents=True)
+        if bpy.app.background:
+            self.render_shot(destination)
+            return
         bpy.ops.screen.screenshot(filepath=str(destination), check_existing=False)
+
+    def render_shot(self, destination: Path):
+        """Background Blender has no window, so the shot is an EEVEE still of this view."""
+        scene = bpy.context.scene
+        region = self.space.region_3d
+        rotation = region.view_rotation
+        camera = bpy.data.objects.get("Shot camera")
+        if camera is None:
+            camera = link("Shot camera", bpy.data.cameras.new("Shot camera"))
+        camera.location = Vector(region.view_location) + rotation @ Vector((0., 0., region.view_distance))
+        camera.rotation_mode = "QUATERNION"
+        camera.rotation_quaternion = rotation
+        lens = camera.data
+        lens.lens = self.space.lens
+        lens.sensor_fit = "VERTICAL"
+        lens.sensor_height = SENSOR_HEIGHT_MM
+        lens.clip_start = self.space.clip_start
+        lens.clip_end = self.space.clip_end
+        scene.camera = camera
+        scene.render.resolution_x = SHOT_WIDTH
+        scene.render.resolution_y = SHOT_HEIGHT
+        scene.render.image_settings.file_format = "PNG"
+        scene.render.filepath = str(destination)
+        bpy.context.view_layer.update()
+        bpy.ops.render.render(write_still=True)
 
 
 # Recording is opt-in. The manifest contains the complete scene declaration,
@@ -1861,7 +2068,7 @@ class Application:
                     cell_mm=args.cell, ambient_c=AIR_AMBIENT_C,
                     arrow_samples=AIR_ARROW_COUNT, arrow_interior=AIR_ARROW_INTERIOR,
                     arrow_void=HALF, arrow_color=AIR_ARROW_COLOR, arrow_width=AIR_ARROW_WIDTH,
-                    arrow_alpha=AIR_ARROW_ALPHA, arrow_enabled=True)
+                    arrow_alpha=AIR_ARROW_ALPHA, arrow_enabled=False)
                 scene, variant = mesh_scene(args.mesh, self.config, args.material, args.temperature), ""
                 SCENES[scene.name] = scene
         self.last = len(self.replay.files) if self.replay else self.config.end_frame
@@ -1938,6 +2145,7 @@ class Application:
             else:
                 self.view.frame_grid(self.grid, self.config)
         self.view.volume = Volume(self.grid, self.config)
+        self.view.air = Air(self.grid)
         self.view.environment_heat = EnvironmentHeat(
             self.view.environment, self.grid, self.view.materials[self.spec.environment.material],
             self.config.ambient_c + K0)
@@ -2120,6 +2328,20 @@ class ToggleVectors(bpy.types.Operator):
         return {"FINISHED"}
 
 
+class SetAirMap(bpy.types.Operator):
+    bl_idname = "forgecad.air_map"
+    bl_label = "Air map"
+    mode: bpy.props.StringProperty()
+
+    def execute(self, context):
+        air = APP.view.air
+        if air is not None:
+            air.use(self.mode)
+            APP.view.area.tag_redraw()
+            APP.view.ui.tag_redraw()
+        return {"FINISHED"}
+
+
 class Sidebar(bpy.types.Panel):
     bl_idname = "VIEW3D_PT_forgecad"
     bl_label = "Simulation"
@@ -2146,6 +2368,13 @@ class Sidebar(bpy.types.Panel):
             label = {Phase.READY: "Start", Phase.RUNNING: "Pause", Phase.PAUSED: "Resume"}[APP.phase]
             layout.operator(Playback.bl_idname, text=label,
                             icon="PAUSE" if APP.phase == Phase.RUNNING else "PLAY")
+        air = APP.view.air
+        if air is not None:
+            layout.label(text=air.caption)
+            row = layout.row(align=True)
+            for mode in ("speed", "pressure", "temperature"):
+                op = row.operator(SetAirMap.bl_idname, text=mode.capitalize(), depress=air.mode == mode)
+                op.mode = mode
         layout.operator(ToggleVectors.bl_idname, depress=APP.view.arrows.enabled)
         column = layout.column(align=True)
         for row in APP.rows:

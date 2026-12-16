@@ -860,7 +860,7 @@ class Occupancy:
         self.jet = jet
         if self.device is not None:
             self.device.material.assign(self.mid)
-            self.device.void.assign(self.p)
+            self.device.porosity.assign(self.p)
             self.device.wall.assign(self.wall)
             self.device.port.assign(jet)
 

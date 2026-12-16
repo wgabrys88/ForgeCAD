@@ -25,7 +25,7 @@ class Domain:
 @wp.struct
 class Geometry:
     material: wp.array(dtype=int)
-    void: wp.array(dtype=float)
+    porosity: wp.array(dtype=float)
     wall: wp.array(dtype=wp.vec3)
     port: wp.array(dtype=wp.vec3)
 
@@ -112,7 +112,7 @@ def equilibrium(e: wp.vec3, u: wp.vec3, weight: float):
 def initialize_flow(d: Domain, geom: Geometry, wind: wp.vec3, f: wp.array(dtype=float),
                     u: wp.array(dtype=wp.vec3)):
     i = wp.tid()
-    v = wind * geom.void[i]
+    v = wind * geom.porosity[i]
     u[i] = v
     for q in range(19):
         f[q * u.shape[0] + i] = equilibrium(wp.vec3(d.directions[q]), v, d.weights[q])
@@ -140,12 +140,12 @@ Populations = wp.types.vector(length=19, dtype=wp.float32)
 def flow(d: Domain, geom: Geometry, mat: Substance, state: Fields, wind: wp.vec3,
          f: wp.array(dtype=float), out: wp.array(dtype=float), previous: wp.array(dtype=wp.vec3)):
     i = wp.tid()
-    p = geom.void[i]
+    p = geom.porosity[i]
     if p == 0.0:
         state.velocity[i] = geom.wall[i]
         return
     n = d.n
-    count = geom.void.shape[0]
+    count = geom.porosity.shape[0]
     pos = coord(i, n)
     rho = float(0.0)
     momentum = wp.vec3(0.0)
@@ -179,7 +179,7 @@ def flow(d: Domain, geom: Geometry, mat: Substance, state: Fields, wind: wp.vec3
             if wind_in or leaving <= 0.0:
                 boundary = wind
             val = equilibrium(e, boundary, w)
-        elif geom.void[j] == 0.0:
+        elif geom.porosity[j] == 0.0:
             reverse = q + 2 * (q % 2) - 1
             val = wp.max(0.0, f[reverse * count + i] + 6.0 * w * wp.dot(e, geom.wall[j]))
         else:
@@ -258,7 +258,7 @@ def radiate(d: Domain, geom: Geometry, db: Substance, s: Fields):
     # Six discrete ordinates. Each unobstructed pair sees equal and opposite
     # net grey-body flux. Unoccluded directions see the ambient environment.
     i = wp.tid()
-    if geom.void[i] == 1.0:
+    if geom.porosity[i] == 1.0:
         return
     x = coord(i, d.n)
     e = db.surface[geom.material[i]][0]
@@ -268,17 +268,17 @@ def radiate(d: Domain, geom: Geometry, db: Substance, s: Fields):
         ray = d.directions[q]
         cursor = x + ray
         j = address(cursor, d.n)
-        if j < 0 or geom.void[j] == 1.0:
+        if j < 0 or geom.porosity[j] == 1.0:
             while j >= 0:
-                if geom.void[j] < 1.0:
+                if geom.porosity[j] < 1.0:
                     break
                 cursor = cursor + ray
                 j = address(cursor, d.n)
             remote = fourth(d.air[0])
-            eff = e * (1.0 - geom.void[i])
+            eff = e * (1.0 - geom.porosity[i])
             if j >= 0:
                 other = db.surface[geom.material[j]][0]
-                eff = (1.0 - wp.max(geom.void[i], geom.void[j])) / (1.0 / e + 1.0 / other - 1.0)
+                eff = (1.0 - wp.max(geom.porosity[i], geom.porosity[j])) / (1.0 / e + 1.0 / other - 1.0)
                 remote = fourth(s.solid_props[j][0])
             flux += eff * (remote - local)
     s.radiation[i] = 5.6703744e-8 * flux / d.dx
@@ -294,7 +294,7 @@ def devolatilize(d: Domain, geom: Geometry, db: Substance, s: Fields):
     # Moist soil releases steam. Fuel, when a material actually has a burn rate, still
     # releases combustible vapour. Steam never enters the fuel channel.
     i = wp.tid()
-    if geom.void[i] != 0.0:
+    if geom.porosity[i] != 0.0:
         return
     law = db.chemistry[geom.material[i]]
     pos = coord(i, d.n)
@@ -304,7 +304,7 @@ def devolatilize(d: Domain, geom: Geometry, db: Substance, s: Fields):
         amount = law[3] * d.dt / float(FACE_LINKS)
         for q in range(1, FACE_LINKS + 1):
             j = address(pos + d.directions[q], d.n)
-            if j >= 0 and geom.void[j] > 0.0:
+            if j >= 0 and geom.porosity[j] > 0.0:
                 wp.atomic_add(s.steam, j, amount)
         return
     if float(s.fuel[i]) <= 0.0:
@@ -315,7 +315,7 @@ def devolatilize(d: Domain, geom: Geometry, db: Substance, s: Fields):
     amount = wp.min(float(s.fuel[i]) / float(FACE_LINKS), d.air[2] * law[2] * activation * d.dt / float(FACE_LINKS))
     for q in range(1, FACE_LINKS + 1):
         j = address(pos + d.directions[q], d.n)
-        if j >= 0 and geom.void[j] > 0.0:
+        if j >= 0 and geom.porosity[j] > 0.0:
             wp.atomic_add(s.vapor, j, amount)
             s.fuel[i] = s.fuel[i] - wp.float64(amount)
 
@@ -323,7 +323,7 @@ def devolatilize(d: Domain, geom: Geometry, db: Substance, s: Fields):
 @wp.kernel
 def exchange(d: Domain, geom: Geometry, db: Substance, s: Fields, updated: wp.array(dtype=wp.vec4)):
     i = wp.tid()
-    p = geom.void[i]
+    p = geom.porosity[i]
     pos = coord(i, d.n)
     g = s.gas[i]
     fluid = s.gas_props[i]
@@ -343,7 +343,7 @@ def exchange(d: Domain, geom: Geometry, db: Substance, s: Fields, updated: wp.ar
             incoming += v * ambient
             weight += v
         else:
-            r = geom.void[j]
+            r = geom.porosity[j]
             if p < 1.0 and r < 1.0:
                 b = s.solid_props[j]
                 solid_heat += diff * (1.0 - wp.max(p, r)) * harmonic(b[1], body[1]) * (b[0] - body[0])
@@ -600,7 +600,7 @@ def sample_solid(grid: Grid, points, flat, terrain: bool):
 def bind_geometry(grid: Grid):
     device = Geometry()
     device.material = wp.empty(grid.count, dtype=int)
-    device.void = wp.empty(grid.count, dtype=float)
+    device.porosity = wp.empty(grid.count, dtype=float)
     device.wall = wp.empty(grid.count, dtype=wp.vec3)
     device.port = wp.empty(grid.count, dtype=wp.vec3)
     return device

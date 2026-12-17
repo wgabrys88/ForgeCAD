@@ -68,6 +68,7 @@ class Published:
     power: float
     fuel: wp.float64
     burned: wp.float64
+    radiation: float
 
 
 @wp.kernel
@@ -75,10 +76,11 @@ def publish_state(velocity: wp.array(dtype=wp.vec3), gas: wp.array(dtype=wp.vec4
                    props: wp.array(dtype=wp.vec3), density: wp.array(dtype=float),
                    solid: wp.array(dtype=wp.vec3), emission: wp.array(dtype=float),
                    power: wp.array(dtype=float), fuel: wp.array(dtype=wp.float64),
-                   burned: wp.array(dtype=wp.float64), out: wp.array(dtype=Published)):
+                   burned: wp.array(dtype=wp.float64), radiation: wp.array(dtype=float),
+                   out: wp.array(dtype=Published)):
     i = wp.tid()
     out[i] = Published(velocity[i], gas[i], props[i][0], density[i], solid[i][0],
-                       emission[i], power[i], fuel[i], burned[i])
+                       emission[i], power[i], fuel[i], burned[i], radiation[i])
 
 
 @wp.func
@@ -528,7 +530,7 @@ class Solver:
         self.stream = wp.Stream("cuda:0", priority=-1)
         self.ready = (wp.Event(), wp.Event())
         wp.launch(publish_state, n, [s.velocity, s.gas, s.gas_props, s.density, s.solid_props,
-                  s.emission, s.power, s.fuel, s.burned, self.published])
+                  s.emission, s.power, s.fuel, s.burned, s.radiation, self.published])
         self._posed = None
         self._busy = None
         self._slot = 0
@@ -690,14 +692,14 @@ class Solver:
                     material=self.geo.mid, velocity=raw["velocity"] * self.scale,
                     gas=raw["gas"], temperature=raw["temperature"], rho=raw["rho"],
                     surface=raw["surface"], flame=raw["flame"], power=raw["power"],
-                    fuel=raw["fuel"], oxygen_used=raw["burned"],
+                    fuel=raw["fuel"], oxygen_used=raw["burned"], radiation=raw["radiation"],
                     wind=wind_at(self.wind, (frame - 1) / self.config.fps))
         return require_physical(frame, data)
 
     def snapshot(self, frame: int) -> Arrays:
         s = self.s
         wp.launch(publish_state, self.grid.count, [s.velocity, s.gas, s.gas_props, s.density, s.solid_props,
-                  s.emission, s.power, s.fuel, s.burned, self.published])
+                  s.emission, s.power, s.fuel, s.burned, s.radiation, self.published])
         return self._readout(self.published.numpy(), frame)
 
 

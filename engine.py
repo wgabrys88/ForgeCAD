@@ -1515,6 +1515,367 @@ def lighting(spec: Scene, config: Config):
 
 
 
+def _new_mesh(name: str, verts: np.ndarray, faces: np.ndarray) -> bpy.types.Mesh:
+    mesh = bpy.data.meshes.new(name)
+    mesh.vertices.add(len(verts))
+    mesh.vertices.foreach_set("co", np.asarray(verts, np.float32).ravel())
+    mesh.loops.add(len(faces) * 3)
+    mesh.polygons.add(len(faces))
+    mesh.loops.foreach_set("vertex_index", np.asarray(faces, np.int32).ravel())
+    mesh.polygons.foreach_set("loop_start", np.arange(0, len(faces) * 3, 3, dtype=np.int32))
+    mesh.polygons.foreach_set("loop_total", np.full(len(faces), 3, dtype=np.int32))
+    mesh.update()
+    return mesh
+
+
+def _frame(direction: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    axis = np.asarray(direction, np.float64)
+    norm = np.linalg.norm(axis, axis=1, keepdims=True)
+    calm = norm[:, 0] < 1e-5
+    axis = axis / np.maximum(norm, 1e-5)
+    axis[calm] = (0., 0., 1.)
+    helper = np.tile((0., 0., 1.), (len(axis), 1))
+    helper[np.abs(axis[:, 2]) > 0.85] = (1., 0., 0.)
+    side = np.cross(axis, helper)
+    side /= np.maximum(np.linalg.norm(side, axis=1, keepdims=True), 1e-6)
+    upward = np.cross(side, axis)
+    return axis, side, upward
+
+
+def _faces(count: int, stride: int, pattern: tuple[tuple[int, int, int], ...]) -> np.ndarray:
+    local = np.array(pattern, np.int32)
+    base = (np.arange(count, dtype=np.int32) * stride)[:, None, None]
+    return (base + local[None]).reshape(-1, 3)
+
+
+def _paint(mesh: bpy.types.Mesh, name: str, values: np.ndarray) -> None:
+    attr = mesh.attributes.get(name) or mesh.attributes.new(name, "FLOAT_COLOR", "POINT")
+    attr.data.foreach_set("color", np.asarray(values, np.float32).ravel())
+
+
+def _glow_material(name: str, strength: float) -> bpy.types.Material:
+    material = bpy.data.materials.new(name)
+    material.use_nodes = True
+    material.use_backface_culling = False
+    nodes = Nodes(material.node_tree)
+    nodes.tree.nodes.clear()
+    tint = nodes.attribute("tint")
+    lamp = nodes.node("ShaderNodeEmission")
+    lamp.inputs["Strength"].default_value = strength
+    nodes.wire(tint, "Color", lamp, "Color")
+    nodes.wire(lamp, "Emission", nodes.node("ShaderNodeOutputMaterial"), "Surface")
+    return material
+
+
+def _haze_material(name: str, strength: float) -> bpy.types.Material:
+    """A see-through emission so the air reads as a volume and the marks stay visible."""
+    material = bpy.data.materials.new(name)
+    material.use_nodes = True
+    material.use_backface_culling = False
+    material.surface_render_method = "BLENDED"
+    material.use_transparency_overlap = True
+    nodes = Nodes(material.node_tree)
+    nodes.tree.nodes.clear()
+    tint = nodes.attribute("tint")
+    lamp = nodes.node("ShaderNodeEmission")
+    lamp.inputs["Strength"].default_value = strength
+    nodes.wire(tint, "Color", lamp, "Color")
+    glass = nodes.node("ShaderNodeBsdfTransparent")
+    mix = nodes.node("ShaderNodeMixShader")
+    nodes.wire(tint, "Alpha", mix, "Fac")
+    nodes.wire(glass, "BSDF", mix, 1)
+    nodes.wire(lamp, "Emission", mix, 2)
+    nodes.wire(mix, "Shader", nodes.node("ShaderNodeOutputMaterial"), "Surface")
+    return material
+
+
+class FieldView:
+    """Air as a translucent volume, plus one mark for each live field.
+
+    Material preview only. A path-traced viewport would go soft on every update.
+    A steady value keeps a fixed color or a minimum-length arrow so it stays readable.
+    """
+
+    def __init__(self):
+        self.ready = False
+
+    def update(self, grid: Grid, data: Arrays) -> None:
+        if not self.ready:
+            self._choose(grid, data)
+            self._build()
+            self.ready = True
+            self._report(data)
+        self._colors(data)
+
+    def _column(self, data: Arrays, name: str) -> np.ndarray:
+        if name not in data:
+            return np.zeros(int(np.asarray(data["material"]).shape[0]), np.float64)
+        return np.asarray(data[name], np.float64)
+
+    def _choose(self, grid: Grid, data: Arrays) -> None:
+        material = np.asarray(data["material"])
+        air = np.flatnonzero(material == 0)
+        nx, ny, nz = (int(v) for v in grid.shape)
+        ix, iy, iz = air % nx, (air // nx) % ny, air // (nx * ny)
+        lattice = (ix % 2 == 0) & (iy % 2 == 0) & (iz % 2 == 0)
+        middle = ((ix > nx * .25) & (ix < nx * .75) & (iy > ny * .2) & (iy < ny * .8)
+                  & (iz > nz * .12))
+        self.air = air[lattice | middle]
+        self.mark = air[lattice]
+        mx, my, mz = self.mark % nx, (self.mark // nx) % ny, self.mark // (nx * ny)
+        coarse = (mx % 4 == 0) & (my % 4 == 0) & (mz % 4 == 0)
+        if int(coarse.sum()) < 8:
+            coarse = np.ones(len(self.mark), dtype=bool)
+        self.sparse = self.mark[coarse]
+        self.air_at = grid.centres(self.air) * MM
+        self.mark_at = grid.centres(self.mark) * MM
+        self.sparse_at = grid.centres(self.sparse) * MM
+        self._owner = np.flatnonzero(np.asarray(data["owner"]) >= 0)
+        self._skin(grid, material)
+        oxygen = self._column(data, "gas")[self.air, 1] if len(self.air) else np.array([0.28])
+        self.oxygen_full = max(float(np.median(oxygen)), 1e-4)
+        rho = self._column(data, "rho")
+        self.rho_full = max(float(np.median(rho[self.air])) if len(self.air) else 1., 1e-4)
+
+    def _skin(self, grid: Grid, material: np.ndarray) -> None:
+        """Forge-body cells that touch air, shifted just outside the solid so the mark is visible.
+
+        The ground is a material with no owner. Including it would carpet the apron.
+        """
+        solid = self._owner
+        if len(solid) == 0:
+            self.skin = solid
+            self.skin_at = np.zeros((0, 3))
+            self.outward = np.zeros((0, 3))
+            self.across = np.zeros((0, 3))
+            self.lift = np.zeros((0, 3))
+            return
+        nx, ny, nz = (int(v) for v in grid.shape)
+        x = (solid % nx).astype(np.int64)
+        y = ((solid // nx) % ny).astype(np.int64)
+        z = (solid // (nx * ny)).astype(np.int64)
+        acc = np.zeros((len(solid), 3), np.float64)
+        for dx, dy, dz in ((1, 0, 0), (-1, 0, 0), (0, 1, 0), (0, -1, 0), (0, 0, 1), (0, 0, -1)):
+            xx, yy, zz = x + dx, y + dy, z + dz
+            inside = (xx >= 0) & (xx < nx) & (yy >= 0) & (yy < ny) & (zz >= 0) & (zz < nz)
+            exposed = ~inside
+            nid = xx + nx * (yy + ny * zz)
+            exposed[inside] = material[nid[inside]] == 0
+            acc[exposed] += (dx, dy, dz)
+        norm = np.linalg.norm(acc, axis=1)
+        keep = norm > 0.5
+        direction = np.zeros_like(acc)
+        direction[keep] = acc[keep] / norm[keep, None]
+        # Top faces and the mouth (-X) are the ones this view can see. A full coat of
+        # whiskers would hide the brick.
+        facing = keep & ((np.abs(direction[:, 0]) > 0.4) | (np.abs(direction[:, 1]) > 0.4)
+                         | (direction[:, 2] > 0.4))
+        if int(facing.sum()) > 160:
+            facing &= ((x + y + z) % 3 == 0)
+        if int(facing.sum()) == 0:
+            facing = keep
+        self.skin = solid[facing]
+        if len(self.skin) == 0:
+            self.skin_at = np.zeros((0, 3))
+            self.outward = np.zeros((0, 3))
+            self.across = np.zeros((0, 3))
+            self.lift = np.zeros((0, 3))
+            return
+        direction = direction[facing]
+        helper = np.tile((0., 0., 1.), (len(direction), 1))
+        helper[np.abs(direction[:, 2]) > 0.85] = (1., 0., 0.)
+        across = np.cross(direction, helper)
+        across /= np.maximum(np.linalg.norm(across, axis=1, keepdims=True), 1e-6)
+        self.outward = direction
+        self.across = across
+        self.lift = np.cross(across, direction)
+        self.skin_at = grid.centres(self.skin) * MM + direction * (float(grid.step) * MM * 1.2)
+
+    def _build(self) -> None:
+        haze = _haze_material("Air volume", 2.0)
+        self.volume = self._cubes(self.air_at, 0.046, haze, 0.38)
+        blue = _glow_material("Velocity arrow", 5.)
+        count = len(self.mark_at)
+        self.arrows = self._arrows(self.mark_at, np.tile((1., 0., 0.), (count, 1)),
+                                   np.full(count, 0.16), 0.02, blue)
+        self.heat = self._pins(self.air_at, (0., 0., 1.), 0.04, 0.02, _glow_material("Air heat", 1.6))
+        station = self.sparse_at
+        # The camera looks down at an angle, so a mark has to extend in X or Z to read.
+        # +Y runs almost along the view and foreshortens to a speck.
+        self.density = self._blades(station, 0.085, _glow_material("Density", 1.3))
+        self.gas_fuel = self._pins(station, (0., 0., -1.), 0.2, 0.026, _glow_material("Gas fuel", 1.6))
+        self.vapor = self._pins(station, (-1., 0., 0.), 0.22, 0.026, _glow_material("Vapor", 2.4))
+        self.flame = self._pins(station + (0., 0., 0.06), (0., 0., 1.), 0.16, 0.022,
+                                _glow_material("Flame", 1.6))
+        self.burned = self._pins(station + (0., 0., 0.28), (0., 0., 1.), 0.14, 0.02,
+                                 _glow_material("Burned oxygen", 2.0))
+        if len(self.skin_at):
+            self.porosity = self._pins(self.skin_at, (0., 0., 1.), 0.18, 0.028, _glow_material("Porosity", 1.4))
+            self.solid_fuel = self._pins(self.skin_at, (1., 0., 0.), 0.18, 0.028, _glow_material("Solid fuel", 2.2))
+            self.radiation = self._pins(self.skin_at, (0., 0., -1.), 0.16, 0.026, _glow_material("Radiation", 2.0))
+            self.power = self._pins(self.skin_at, (-1., 0., 0.), 0.16, 0.026, _glow_material("Combustion", 1.7))
+        else:
+            self.porosity = self.solid_fuel = self.radiation = self.power = None
+
+    def _report(self, data: Arrays) -> None:
+        gas = self._column(data, "gas")
+        speed = np.linalg.norm(self._column(data, "velocity"), axis=1)
+        air_heat = self._column(data, "temperature")[self.air] if len(self.air) else np.array([K0])
+        print("Live fields "
+              f"air {len(self.air)} marks {len(self.mark)} stations {len(self.sparse)} skin {len(self.skin)} "
+              f"speed {float(speed.max()):.2f} m/s "
+              f"air heat {float(air_heat.max()) - K0:.0f} C "
+              f"warm air {int(np.sum(air_heat > AIR_AMBIENT_C + 40. + K0))} "
+              f"oxygen {float(gas[:, 1].max()):.3f} "
+              f"gas fuel {float(gas[:, 2].max()):.4f} "
+              f"vapor {float(gas[:, 3].max()):.4f} "
+              f"flame {float(self._column(data, 'flame').max()):.3g} "
+              f"power {float(self._column(data, 'power').max()):.3g} "
+              f"density {float(self._column(data, 'rho').min()):.3f} to "
+              f"{float(self._column(data, 'rho').max()):.3f} "
+              f"radiation {float(self._column(data, 'radiation').min()):.3g} to "
+              f"{float(self._column(data, 'radiation').max()):.3g} "
+              f"burned {float(self._column(data, 'oxygen_used').max()):.3g} "
+              f"solid fuel {float(self._column(data, 'fuel').max()):.1f}", flush=True)
+
+    def _colors(self, data: Arrays) -> None:
+        gas = self._column(data, "gas")
+        heat = self._column(data, "temperature")
+        rho = self._column(data, "rho")
+        void = np.asarray(data["void"], np.float64)
+        fuel = self._column(data, "fuel")
+        burned = self._column(data, "oxygen_used")
+        flame = self._column(data, "flame")
+        power = self._column(data, "power")
+        radiation = self._column(data, "radiation")
+        velocity = np.asarray(data["velocity"], np.float64)
+        air, mark, skin = self.air, self.mark, self.skin
+        share = np.clip(gas[air, 1] / self.oxygen_full, 0., 1.)
+        olive = np.array((0.55, 0.38, 0.05))
+        cyan = np.array((0.05, 0.72, 1.0))
+        base = olive * (1. - share)[:, None] + cyan * share[:, None]
+        warm = np.clip((heat[air] - (AIR_AMBIENT_C + 15. + K0)) / 200., 0., 1.)
+        orange = np.array((1., 0.28, 0.02))
+        white = np.array((1., 0.94, 0.8))
+        hot = np.clip(warm * 1.4 - 0.35, 0., 1.)
+        flame_color = orange * (1. - hot)[:, None] + white * hot[:, None]
+        color = base * (1. - warm)[:, None] + flame_color * warm[:, None]
+        self._tint(self.volume, color, 8, 0.38)
+        heat_len = 0.025 + np.where(warm > 0.08, 0.12 + 0.55 * warm, 0.)
+        self._stretch(self.heat, self.air_at, (0., 0., 1.), heat_len,
+                      orange * (1. - hot)[:, None] + white * hot[:, None], 0.018)
+        speed = np.linalg.norm(velocity[mark], axis=1)
+        length = np.clip(np.maximum(0.1, speed * 0.1), 0.1, 0.34)
+        self._aim(self.arrows, self.mark_at, velocity[mark], length, 0.02)
+        self._tint(self.arrows, np.tile((0.15, 0.35, 1.0), (len(mark), 1)), 5)
+        station = self.sparse
+        span = np.clip((rho[station] / self.rho_full - 1.) / 0.08, -1., 1.)
+        copper = np.array((0.95, 0.42, 0.08))
+        pale = np.array((1., 0.9, 0.7))
+        deep = np.array((0.45, 0.16, 0.02))
+        low = span < 0.
+        disc = np.where(low[:, None], copper + (deep - copper) * (-span)[:, None],
+                        copper + (pale - copper) * span[:, None])
+        self._tint(self.density, disc, 4)
+        self._stretch(self.gas_fuel, self.sparse_at, (0., 0., -1.),
+                      0.18 + 0.22 * (1. - np.exp(-np.maximum(gas[station, 2], 0.) / 0.002)),
+                      (1., 0.92, 0.05), 0.026)
+        self._stretch(self.vapor, self.sparse_at, (-1., 0., 0.),
+                      0.2 + 0.22 * (1. - np.exp(-np.maximum(gas[station, 3], 0.) / 0.002)),
+                      (0.85, 0.1, 1.0), 0.026)
+        self._stretch(self.flame, self.sparse_at + (0., 0., 0.06), (0., 0., 1.),
+                      0.16 + 0.3 * (1. - np.exp(-np.maximum(flame[station], 0.) / 1e4)),
+                      (1., 0.5, 0.05), 0.022)
+        self._stretch(self.burned, self.sparse_at + (0., 0., 0.28), (0., 0., 1.),
+                      0.14 + 0.24 * (1. - np.exp(-np.maximum(burned[station], 0.) / 2.)),
+                      (0.55, 0.75, 1.0), 0.02)
+        if self.porosity is None or len(skin) == 0:
+            return
+        self._stretch(self.porosity, self.skin_at, (0., 0., 1.),
+                      0.12 + 0.26 * np.clip(void[skin], 0., 1.),
+                      (0.92, 0.93, 0.96), 0.028)
+        full = max(float(fuel[skin].max()), 1.)
+        self._stretch(self.solid_fuel, self.skin_at, (1., 0., 0.),
+                      0.1 + 0.42 * np.clip(fuel[skin] / full, 0., 1.),
+                      (0.05, 1.0, 0.15), 0.028)
+        gain = radiation[skin]
+        reach = 0.12 + 0.3 * (1. - np.exp(-np.abs(gain) / 1e5))
+        red = np.array((1., 0.08, 0.02))
+        blue = np.array((0.2, 0.35, 1.))
+        self._stretch(self.radiation, self.skin_at, (0., 0., -1.), reach,
+                      np.where((gain >= 0.)[:, None], red, blue), 0.026)
+        self._stretch(self.power, self.skin_at, (-1., 0., 0.),
+                      0.1 + 0.34 * (1. - np.exp(-np.maximum(power[skin], 0.) / 1e5)),
+                      (1., 0.35, 0.0), 0.026)
+
+    def _cubes(self, centers, half, material, alpha: float):
+        signs = np.array([(x, y, z) for z in (-1., 1.) for y in (-1., 1.) for x in (-1., 1.)])
+        verts = (centers[:, None, :] + signs[None, :, :] * half).reshape(-1, 3)
+        pattern = ((0, 2, 3), (0, 3, 1), (4, 5, 7), (4, 7, 6), (0, 1, 5), (0, 5, 4),
+                   (2, 6, 7), (2, 7, 3), (0, 4, 6), (0, 6, 2), (1, 3, 7), (1, 7, 5))
+        return self._object("Air", verts, _faces(len(centers), 8, pattern), material, alpha)
+
+    def _arrows(self, centers, direction, length, radius, material):
+        verts = self._arrow_verts(centers, direction, length, radius)
+        pattern = ((0, 1, 4), (1, 2, 4), (2, 3, 4), (3, 0, 4))
+        return self._object("Velocity", verts, _faces(len(centers), 5, pattern), material)
+
+    def _blades(self, centers, radius, material):
+        # Vertical diamond in the XZ plane. A horizontal disc is edge-on from this view.
+        rose = np.array([(0., 0., radius), (radius, 0., 0.), (0., 0., -radius * 0.6), (-radius, 0., 0.)])
+        verts = (centers[:, None, :] + rose[None]).reshape(-1, 3)
+        return self._object("Density", verts, _faces(len(centers), 4, ((0, 1, 2), (0, 2, 3))), material)
+
+    def _pins(self, centers, direction, length, radius, material):
+        axis = np.tile(direction, (len(centers), 1))
+        verts = self._arrow_verts(centers, axis, np.full(len(centers), length), radius)
+        pattern = ((0, 1, 4), (1, 2, 4), (2, 3, 4), (3, 0, 4))
+        return self._object(material.name, verts, _faces(len(centers), 5, pattern), material)
+
+    def _object(self, name, verts, faces, material, alpha: float = 1.):
+        mesh = _new_mesh(name, verts, faces)
+        tint = np.ones((len(verts), 4), np.float32)
+        tint[:, 3] = alpha
+        _paint(mesh, "tint", tint)
+        obj = link(name, mesh)
+        obj.data.materials.append(material)
+        return mesh
+
+    def _arrow_verts(self, centers, direction, length, radius):
+        axis, side, upward = _frame(direction)
+        length = np.asarray(length, np.float64)[:, None]
+        radius = np.asarray(radius, np.float64)
+        if radius.ndim == 0:
+            radius = np.full(len(centers), float(radius))
+        radius = radius[:, None]
+        base = centers - axis * (length * 0.2)
+        ring = (base + side * radius, base - side * radius, base + upward * radius, base - upward * radius)
+        tip = centers + axis * length
+        return np.stack((*ring, tip), axis=1).reshape(-1, 3)
+
+    def _tint(self, mesh, rgb, stride: int, alpha: float = 1.) -> None:
+        color = np.repeat(np.concatenate((rgb, np.full((len(rgb), 1), alpha)), axis=1), stride, axis=0)
+        _paint(mesh, "tint", color)
+        mesh.update()
+
+    def _aim(self, mesh, centers, direction, length, radius) -> None:
+        verts = self._arrow_verts(centers, direction, length, radius)
+        mesh.vertices.foreach_set("co", np.asarray(verts, np.float32).ravel())
+        mesh.update()
+
+    def _stretch(self, mesh, centers, direction, length, rgb, radius: float) -> None:
+        axis = np.asarray(direction, np.float64)
+        if axis.ndim == 1:
+            axis = np.tile(axis, (len(centers), 1))
+        self._aim(mesh, centers, axis, length, radius)
+        color = np.ones((len(centers), 3), np.float64)
+        if np.ndim(rgb) == 1:
+            color[:] = rgb
+        else:
+            color = np.asarray(rgb, np.float64)
+        self._tint(mesh, color, 5)
+
+
 class View:
     def __init__(self, config: Config):
         self.window = bpy.context.window_manager.windows[0]
@@ -1676,6 +2037,9 @@ class View:
                     ids[k] = samples[np.argmin(np.sum((centres - world[k]) ** 2, axis=1))]
             obj.data.attributes["kelvin"].data.foreach_set("value", data["surface"][ids])
             obj.data.update()
+        if getattr(self, "fields", None) is None:
+            self.fields = FieldView()
+        self.fields.update(grid, data)
         self.area.tag_redraw()
 
     def screenshot(self, path: Path):

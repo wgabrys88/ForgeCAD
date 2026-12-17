@@ -19,7 +19,7 @@ def main():
     bpy.context.preferences.view.show_splash = False
     app = engine.Application(engine.arguments())
     engine.APP = app
-    for ui_class in (engine.ChooseScene, engine.Playback, engine.Sidebar):
+    for ui_class in (engine.ChooseScene, engine.Playback, engine.ToggleWindViz, engine.Sidebar):
         bpy.utils.register_class(ui_class)
     if not bpy.app.background:
         bpy.app.timers.register(engine.open_panel, first_interval=.5)

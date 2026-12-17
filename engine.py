@@ -98,6 +98,9 @@ EARTH_HEATING_VALUE = 0.
 EARTH_BURN_RATE = 0.
 EARTH_MOISTURE = 0.30
 AIR_AMBIENT_C = 14.
+EEVEE_VOLUME_TILE = "2"
+EEVEE_VOLUME_SAMPLES = 128
+EEVEE_VOLUME_END_M = 40.
 # Wind keys are (time in seconds, speed in m/s, azimuth in degrees).
 # The first key is at time 0 and the last key is at a positive time. Wind is the air.
 # Azimuth 0 blows toward +X. This is a light wind from that one side.
@@ -1515,277 +1518,213 @@ def lighting(spec: Scene, config: Config):
 
 
 
-def _new_mesh(name: str, verts: np.ndarray, faces: np.ndarray) -> bpy.types.Mesh:
-    mesh = bpy.data.meshes.new(name)
-    mesh.vertices.add(len(verts))
-    mesh.vertices.foreach_set("co", np.asarray(verts, np.float32).ravel())
-    mesh.loops.add(len(faces) * 3)
-    mesh.polygons.add(len(faces))
-    mesh.loops.foreach_set("vertex_index", np.asarray(faces, np.int32).ravel())
-    mesh.polygons.foreach_set("loop_start", np.arange(0, len(faces) * 3, 3, dtype=np.int32))
-    mesh.polygons.foreach_set("loop_total", np.full(len(faces), 3, dtype=np.int32))
-    mesh.update()
-    return mesh
+AIR_VOXEL_MM = 50.
+AIR_PAD = 2
+AIR_REACH = 2
+AIR_FLOOR = 1e-3
+AIR_FILES = 2
+AIR_FOLDER = "forgecad-air"
+AIR_CACHE_MB = 256
+# Heat ramp: kelvin above ambient to the color of the glow, warm amber through orange to white.
+HEAT_STOPS = (0., 60., 250., 600., 1200.)
+HEAT_COLORS = ((0.50, 0.08, 0.01), (0.85, 0.20, 0.02), (1.00, 0.38, 0.05), (1.00, 0.58, 0.18), (1.00, 0.80, 0.50))
 
 
-def _faces(count: int, stride: int, pattern: tuple[tuple[int, int, int], ...]) -> np.ndarray:
-    local = np.array(pattern, np.int32)
-    base = (np.arange(count, dtype=np.int32) * stride)[:, None, None]
-    return (base + local[None]).reshape(-1, 3)
+def _resample(field: np.ndarray, factor: int, axis: int) -> np.ndarray:
+    """Cell-centred linear resample by a whole factor along one axis."""
+    count = field.shape[axis]
+    at = np.clip((np.arange(count * factor) + HALF) / factor - HALF, 0., count - 1.)
+    low = np.floor(at).astype(np.intp)
+    high = np.minimum(low + 1, count - 1)
+    shape = [1] * field.ndim
+    shape[axis] = -1
+    weight = (at - low).reshape(shape).astype(np.float32)
+    return np.take(field, low, axis) * (1. - weight) + np.take(field, high, axis) * weight
 
 
-def _paint(mesh: bpy.types.Mesh, name: str, values: np.ndarray) -> None:
-    attr = mesh.attributes.get(name) or mesh.attributes.new(name, "FLOAT_COLOR", "POINT")
-    attr.data.foreach_set("color", np.asarray(values, np.float32).ravel())
+def _box(field: np.ndarray, width: int, axis: int) -> np.ndarray:
+    """Running mean over width voxels. After the linear resample it rounds every kink."""
+    if width < 2:
+        return field
+    pad = [(0, 0)] * field.ndim
+    pad[axis] = (width // 2, width - 1 - width // 2)
+    total = np.cumsum(np.pad(field, pad, mode="edge"), axis=axis, dtype=np.float32)
+    total = np.concatenate((np.zeros_like(np.take(total, [0], axis)), total), axis)
+    size = total.shape[axis]
+    return ((np.take(total, np.arange(width, size), axis) - np.take(total, np.arange(0, size - width), axis))
+            / width)
 
 
-def _sample(padded: np.ndarray, nz: int, ny: int, nx: int, dx: int, dy: int, dz: int) -> np.ndarray:
-    return padded[2 + dz:2 + dz + nz, 2 + dy:2 + dy + ny, 2 + dx:2 + dx + nx]
+def _refine(field: np.ndarray, factor: int) -> np.ndarray:
+    for axis in range(3):
+        field = _box(_resample(field, factor, axis), factor, axis)
+    return field
 
 
-def _gradient(padded: np.ndarray, nz: int, ny: int, nx: int) -> tuple[np.ndarray, np.ndarray]:
-    """Slope per cell, and how far the two-cell slope disagrees with the one-cell slope.
+def _into_solids(field: np.ndarray, air: np.ndarray) -> np.ndarray:
+    """Solid cells take the mean of their air neighbours, so the gas runs smooth up to every wall.
 
-    A linear run has the same slope at both reaches, so the residual is zero and the
-    reconstructed face matches the neighbor. A break shows up as a residual.
+    The opaque surface hides whatever lies inside the solid. A zero there would darken a rim of
+    gas along each wall.
     """
-    def at(dx: int, dy: int, dz: int) -> np.ndarray:
-        return _sample(padded, nz, ny, nx, dx, dy, dz)
+    value = np.where(air, field, 0.).astype(np.float32)
+    known = air.astype(np.float32)
+    for _ in range(AIR_REACH):
+        v, k = np.pad(value * known, 1), np.pad(known, 1)
+        total = v[2:, 1:-1, 1:-1] + v[:-2, 1:-1, 1:-1] + v[1:-1, 2:, 1:-1] + v[1:-1, :-2, 1:-1] \
+            + v[1:-1, 1:-1, 2:] + v[1:-1, 1:-1, :-2]
+        weight = k[2:, 1:-1, 1:-1] + k[:-2, 1:-1, 1:-1] + k[1:-1, 2:, 1:-1] + k[1:-1, :-2, 1:-1] \
+            + k[1:-1, 1:-1, 2:] + k[1:-1, 1:-1, :-2]
+        grow = (known == 0.) & (weight > 0.)
+        value = np.where(grow, total / np.maximum(weight, 1.), value)
+        known = np.where(grow, 1., known)
+    return value
 
-    slope, residual = [], []
-    for dx, dy, dz in ((1, 0, 0), (0, 1, 0), (0, 0, 1)):
-        near = 0.5 * (at(dx, dy, dz) - at(-dx, -dy, -dz))
-        far = 0.25 * (at(2 * dx, 2 * dy, 2 * dz) - at(-2 * dx, -2 * dy, -2 * dz))
-        slope.append(0.5 * (near + far))
-        residual.append(np.abs(near - far))
-    return np.stack(slope, axis=-1), np.stack(residual, axis=-1).sum(axis=-1)
+
+def air_signals(grid: Grid, data: Arrays) -> dict[str, np.ndarray]:
+    """What the air carries per cell, zero for still ambient air, as (z, y, x) arrays."""
+    nx, ny, nz = (int(v) for v in grid.shape)
+    shape = (nz, ny, nx)
+
+    def cube(flat) -> np.ndarray:
+        return np.asarray(flat, np.float32).reshape(shape)
+
+    gas = np.asarray(data["gas"], np.float32)
+    air = np.asarray(data["material"]).reshape(shape) == 0
+    oxygen = cube(gas[:, GAS_OXYGEN])
+    vapor = cube(gas[:, GAS_VAPOR])
+    full = max(float(np.median(oxygen[air])), 1e-4)
+    wind = np.asarray(data["wind"], np.float32).reshape(3)
+    velocity = np.asarray(data["velocity"], np.float32).reshape(shape + (3,))
+    radiation = cube(data["radiation"]) if "radiation" in data else np.zeros(shape, np.float32)
+    raw = {
+        "heat": np.maximum(cube(data["temperature"]) - (AIR_AMBIENT_C + K0), 0.),
+        "spent": np.clip(1. - oxygen / full, 0., 1.),
+        "stir": np.linalg.norm(velocity - wind, axis=-1) / max(float(np.linalg.norm(wind)), 0.5),
+        "vapor": np.maximum(vapor - float(np.median(vapor[air])), 0.),
+        "fuel": np.maximum(cube(gas[:, GAS_FUEL]), 0.),
+        "flame": np.maximum(cube(data["flame"]), 0.),
+        "radiation": radiation,
+    }
+    return {name: _into_solids(field, air) for name, field in raw.items()}
 
 
-def _volume_material() -> bpy.types.Material:
-    """Semi-transparent fluid in material preview.
+def air_look(grid: Grid, data: Arrays) -> tuple[np.ndarray, np.ndarray, np.ndarray, int]:
+    """Density, scatter color and glow per voxel, (x, y, z) ordered for OpenVDB.
 
-    Blended colored alpha stays sharp. Dithered alpha is grain, a volume shader is soft,
-    and a Cycles viewport restarts and blurs on every temperature write.
+    Every signal is refined from the solver cells to voxels of about AIR_VOXEL_MM, so the gas
+    is one smooth field. Still ambient air has density zero and leaves the voxel inactive.
     """
+    factor = max(1, round(float(grid.step) / AIR_VOXEL_MM))
+    shape = tuple((int(v) + 2 * AIR_PAD) * factor for v in grid.shape)
+    # A field the solver leaves at zero stays one zero instead of a full grid of them.
+    s = {name: _refine(np.pad(field, AIR_PAD).transpose(2, 1, 0), factor) if field.any() else np.float32(0.)
+         for name, field in air_signals(grid, data).items()}
+    heat = s["heat"]
+    warm = 1. - np.exp(-heat / 120.)
+    hot = np.clip(heat / 900., 0., 1.)
+    fire = 1. - np.exp(-s["flame"] / 2.e4)
+    rad = np.sign(s["radiation"]) * np.clip((np.abs(s["radiation"]) - 2.e4) / 1.6e5, 0., 1.)
+    # Density per metre and scatter color of each thing the air carries.
+    parts = ((1.2 * warm, (1.00, 0.70, 0.45)),
+             (1.5 * np.clip(s["spent"], 0., 1.), (0.55, 0.55, 0.57)),
+             (0.08 * np.clip((s["stir"] - 0.3) / 0.7, 0., 1.), (0.80, 0.90, 1.00)),
+             (3.0 * (1. - np.exp(-s["vapor"] / 0.004)), (0.95, 0.95, 0.97)),
+             (1.5 * (1. - np.exp(-s["fuel"] / 0.004)), (0.85, 0.70, 0.25)),
+             (0.5 * fire, (1.00, 0.80, 0.50)))
+    density = np.zeros(shape, np.float32)
+    for part, _tint in parts:
+        density += part
+    active = density >= AIR_FLOOR
+    density[~active] = 0.
+
+    def on(field) -> np.ndarray:
+        return field[active] if np.ndim(field) else np.asarray(field)
+
+    color = np.zeros(shape + (3,), np.float32)
+    glow = np.zeros(shape + (3,), np.float32)
+    mix = sum(on(part)[..., None] * np.array(tint, np.float32) for part, tint in parts)
+    color[active] = mix / density[active][..., None]
+    shine = on(heat)
+    ramp = np.stack([np.interp(shine, HEAT_STOPS, [c[k] for c in HEAT_COLORS]) for k in range(3)], -1)
+    lit = ramp * (8. * on(warm) ** 2 + 60. * on(hot))[..., None]
+    lit = lit + np.array((1.00, 0.85, 0.55), np.float32) * (12. * on(fire))[..., None]
+    lit = lit + np.where(on(rad)[..., None] >= 0., np.array((0.90, 0.15, 0.05)), np.array((0.20, 0.40, 1.00))) \
+        * (0.8 * np.abs(on(rad)))[..., None]
+    glow[active] = lit
+    return density, color, glow, factor
+
+
+
+def _air_material() -> bpy.types.Material:
+    """Principled Volume read from the named grids. No Blender simulation drives it."""
     material = bpy.data.materials.new("Air volume")
     material.use_nodes = True
-    material.use_backface_culling = True
-    material.surface_render_method = "BLENDED"
-    # Overlap on: every sub-cube along the ray blends. Off, only the nearest air face is drawn
-    # and the outer shell of the air hides everything the air carries inside.
-    material.use_transparency_overlap = True
-    material.use_transparent_shadow = False
     nodes = Nodes(material.node_tree)
     nodes.tree.nodes.clear()
-    tint = nodes.attribute("tint")
-    # Unlit gel. A lit Principled cube outlines every sub-cube, which reads as pins.
-    glass = nodes.node("ShaderNodeBsdfTransparent")
-    glow = nodes.node("ShaderNodeEmission", Strength=1.1)
-    nodes.wire(tint, "Color", glow, "Color")
-    mix = nodes.node("ShaderNodeMixShader")
-    nodes.wire(tint, "Alpha", mix, "Fac")
-    nodes.wire(glass, "BSDF", mix, 1)
-    nodes.wire(glow, "Emission", mix, 2)
-    output = nodes.node("ShaderNodeOutputMaterial")
-    nodes.wire(mix, "Shader", output, "Surface")
-    if "Thickness" in output.inputs:
-        output.inputs["Thickness"].default_value = 0.
+    gas = nodes.node("ShaderNodeVolumePrincipled", Anisotropy=0.3, Emission_Strength=1.)
+    nodes.wire(nodes.attribute("density"), "Fac", gas, "Density")
+    nodes.wire(nodes.attribute("color"), "Color", gas, "Color")
+    nodes.wire(nodes.attribute("glow"), "Color", gas, "Emission Color")
+    nodes.wire(gas, "Volume", nodes.node("ShaderNodeOutputMaterial"), "Volume")
     return material
 
 
-def volume_look(grid: Grid, data: Arrays) -> tuple[np.ndarray, np.ndarray, np.ndarray, int, float]:
-    """Set a 3×3×3 of sub-cubes in every air cell from that cell, its neighbors, and the next cell out.
+class AirVolume:
+    """The solver's air written as OpenVDB grids and shown as a Blender Volume object.
 
-    Every corner of every sub-cube gets the value the cell's slope reconstructs at that corner,
-    so where the neighborhood is a smooth gradient the corners of touching sub-cubes match and the
-    stack shades as one continuous fluid. Where the one-cell and two-cell slopes disagree the
-    reconstruction is dropped: the sub-cubes keep the cell's own flat color and shrink, so a break
-    stays a hard edge between distinct pieces. Quiet ambient air is a faint haze; opacity comes from
-    what the air carries (heat, spent oxygen, vapor, fuel gas, flame, radiation, a disturbed wind),
-    so the solid forge stays readable through the air.
+    Each update writes a new file and points the volume at it. Blender caches a volume file by
+    its path, so rewriting one file in place would keep showing the old grids.
     """
-    nx, ny, nz = (int(v) for v in grid.shape)
-    shape = (nz, ny, nx)
-    count = int(nx * ny * nz)
-
-    def cube(flat) -> np.ndarray:
-        return np.asarray(flat, np.float64).reshape(shape)
-
-    gas = np.asarray(data["gas"], np.float64)
-    temp = cube(data["temperature"])
-    oxygen = cube(gas[:, GAS_OXYGEN])
-    vapor = cube(gas[:, GAS_VAPOR])
-    fuel = cube(gas[:, GAS_FUEL])
-    flame = cube(data["flame"])
-    rho = cube(data["rho"])
-    burned = cube(data["oxygen_used"]) if "oxygen_used" in data else np.zeros(shape)
-    radiation = cube(data["radiation"]) if "radiation" in data else np.zeros(shape)
-    vel = np.asarray(data["velocity"], np.float64).reshape(shape + (3,))
-    mid = np.asarray(data["material"]).reshape(shape)
-    wind = np.asarray(data["wind"], np.float64).reshape(3)
-    ambient = AIR_AMBIENT_C + K0
-    air = mid == 0
-    oxygen_full = float(np.median(oxygen[air])) if np.any(air) else 0.28
-    oxygen_full = max(oxygen_full, 1e-4)
-    t_pad = np.pad(temp, 2, constant_values=ambient)
-    o_pad = np.pad(oxygen, 2, constant_values=oxygen_full)
-    w_pad = np.pad(vapor, 2, constant_values=0.)
-    f_pad = np.pad(fuel, 2, constant_values=0.)
-    r_pad = np.pad(rho, 2, constant_values=1.)
-    v_pad = np.stack([np.pad(vel[..., axis], 2, constant_values=float(wind[axis])) for axis in range(3)], -1)
-    m_pad = np.pad(mid, 2, constant_values=0)
-    t_slope, t_res = _gradient(t_pad, nz, ny, nx)
-    o_slope, o_res = _gradient(o_pad, nz, ny, nx)
-    w_slope, _w_res = _gradient(w_pad, nz, ny, nx)
-    f_slope, _f_res = _gradient(f_pad, nz, ny, nx)
-    _r_slope, r_res = _gradient(r_pad, nz, ny, nx)
-    v_res = np.zeros(shape, np.float64)
-    for axis in range(3):
-        _slope, residual = _gradient(v_pad[..., axis], nz, ny, nx)
-        v_res += residual
-    # A little lattice noise is still a smooth wind. Only a real change of slope counts as a break.
-    rough = (np.maximum(t_res - 6., 0.) / 28.
-             + np.maximum(o_res - 0.015, 0.) / 0.05
-             + np.maximum(v_res - 1.15, 0.) / 1.6
-             + np.maximum(r_res - 0.02, 0.) / 0.05)
-    agree = np.exp(-rough)
-    solid_nb = {(dx, dy, dz): _sample(m_pad, nz, ny, nx, dx, dy, dz) != 0
-                for dx, dy, dz in ((1, 0, 0), (-1, 0, 0), (0, 1, 0), (0, -1, 0), (0, 0, 1), (0, 0, -1))}
-
-    ids = np.flatnonzero(air.reshape(-1))
-    n = int(ids.size)
-
-    def pick(field: np.ndarray) -> np.ndarray:
-        return field.reshape((count,) + field.shape[3:])[ids]
-
-    cell = float(grid.step) * MM
-    spacing = cell / SUBCELL
-    a = pick(agree)
-    vel_a = pick(vel)
-    # Smooth sub-cubes touch exactly, so no gap or overlap draws a seam line through the fluid.
-    # Only a real break shrinks them, which opens a hard gap between distinct pieces.
-    shrink = np.clip((0.55 - a) / 0.55, 0., 1.)
-    half_cell = 0.5 * spacing * (1. - 0.30 * shrink)
-    centres = grid.centres(ids).astype(np.float64) * MM
-
-    signs = np.array([(sx, sy, sz) for sz in (-1., 0., 1.) for sy in (-1., 0., 1.) for sx in (-1., 0., 1.)])
-    half = np.repeat(np.repeat(half_cell[:, None, None], SUBCELL ** 3, 1), 3, 2)   # n, 27, 3
-    offset = np.broadcast_to(signs[None] * spacing, (n, SUBCELL ** 3, 3)).copy()
-    # A face that meets a solid cell retracts on that axis only. Its inner face stays joined.
-    for k, sub in enumerate(signs):
-        for axis in range(3):
-            if sub[axis] == 0.:
-                continue
-            step_i = tuple(int(sub[axis]) if j == axis else 0 for j in range(3))
-            touch = pick(solid_nb[step_i])
-            cut = np.where(touch, 0.5 * half[:, k, axis], 0.)
-            half[:, k, axis] -= cut
-            offset[:, k, axis] -= sub[axis] * cut
-    center = centres[:, None, :] + offset                                     # n, 27, 3
-    # Corner position relative to the cell centre, in cells, for the slope reconstruction.
-    rel = (offset[:, :, None, :] + _CUBE_SIGNS[None, None, :, :] * half[:, :, None, :]) / cell
-
-    def corner(value: np.ndarray, slope: np.ndarray) -> np.ndarray:
-        lift = np.einsum("nkcj,nj->nkc", rel, pick(slope))
-        return pick(value)[:, None, None] + a[:, None, None] * lift          # n, 27, 8
-
-    shown_t = corner(temp, t_slope)
-    shown_o = corner(oxygen, o_slope)
-    shown_w = np.maximum(corner(vapor, w_slope), 0.)
-    shown_f = np.maximum(corner(fuel, f_slope), 0.)
-
-    def flat(field: np.ndarray) -> np.ndarray:
-        return pick(field)[:, None, None]
-
-    def toward(color: np.ndarray, target, weight: np.ndarray) -> np.ndarray:
-        return color + (np.asarray(target) - color) * weight[..., None]
-
-    warm = np.clip((shown_t - ambient - 3.) / 42., 0., 1.)
-    share = np.clip(shown_o / oxygen_full, 0., 1.)
-    color = toward(np.broadcast_to(np.array((0.22, 0.64, 0.90)), warm.shape + (3,)),
-                   (0.40, 0.34, 0.07), 1. - share)
-    # Warm air is amber and hot air deepens to red. White would vanish against the pale ground.
-    hot = np.clip((shown_t - ambient - 45.) / 400., 0., 1.)
-    heat = toward(np.broadcast_to(np.array((1., 0.50, 0.08)), warm.shape + (3,)), (0.90, 0.10, 0.03), hot)
-    color = color + (heat - color) * warm[..., None]
-    vapor_mix = 1. - np.exp(-shown_w / 0.004)
-    fuel_mix = 1. - np.exp(-shown_f / 0.004)
-    flame_mix = 1. - np.exp(-np.maximum(flat(flame), 0.) / 2.e4)
-    burn_mix = 1. - np.exp(-np.maximum(flat(burned), 0.) / 3.)
-    signed = np.sign(flat(radiation)) * np.clip((np.abs(flat(radiation)) - 2.e4) / 1.6e5, 0., 1.)
-    rad_mix = np.abs(signed)
-    color = toward(color, (0.58, 0.14, 0.82), vapor_mix)
-    color = toward(color, (0.95, 0.76, 0.06), fuel_mix)
-    color = toward(color, (1., 0.94, 0.82), flame_mix)
-    color = toward(color, (0.78, 0.82, 0.86), 0.4 * burn_mix)
-    rad_color = np.where(signed[..., None] >= 0., np.array((0.85, 0.12, 0.06)), np.array((0.20, 0.38, 0.92)))
-    color = color + (rad_color - color) * (0.45 * rad_mix)[..., None]
-    drift = np.clip((flat(rho) - 1.) / 0.06, -1., 1.)
-    color = np.clip(color * (1. + 0.12 * drift)[..., None], 0., 1.)
-    # Opacity is what the air carries. Ambient air with the free wind is only a haze.
-    disturbed = np.linalg.norm(vel_a - wind[None], axis=-1) / max(float(np.linalg.norm(wind)), 0.5)
-    flow = np.clip((disturbed - 0.15) / 0.85, 0., 1.)[:, None, None]
-    signal = warm
-    for part in (0.8 * (1. - share), vapor_mix, fuel_mix, flame_mix, 0.5 * burn_mix, rad_mix):
-        signal = np.maximum(signal, part)
-    edge = (1. - a)[:, None, None]
-    # Every sub-cube along a ray blends, so these are per-layer opacities: a stack of ten hot
-    # layers reads solid, the disturbed wind is a tint, and still ambient air is a faint haze.
-    alpha = np.clip(0.002 + 0.005 * flow + signal * (0.06 + 0.10 * edge), 0.002, 0.30)
-    rgba_out = np.concatenate((color, alpha[..., None]), axis=-1)
-    mean_agree = float(a.mean()) if n else 0.
-    return center.reshape(-1, 3), half.reshape(-1, 3), rgba_out.reshape(-1, 8, 4), n, mean_agree
-
-
-_CUBE_SIGNS = np.array([(x, y, z) for z in (-1., 1.) for y in (-1., 1.) for x in (-1., 1.)])
-_CUBE_PATTERN = ((0, 2, 3), (0, 3, 1), (4, 5, 7), (4, 7, 6), (0, 1, 5), (0, 5, 4),
-                 (2, 6, 7), (2, 7, 3), (0, 4, 6), (0, 6, 2), (1, 3, 7), (1, 7, 5))
-
-
-class FieldView:
-    """One mesh of sub-cubes. Material preview, so a temperature write does not restart a path trace."""
 
     def __init__(self):
-        self.ready = False
+        import openvdb
+        self.vdb = openvdb
+        # Blender's session folder, which Blender empties when it quits.
+        self.folder = Path(bpy.app.tempdir) / AIR_FOLDER
+        self.folder.mkdir(parents=True, exist_ok=True)
+        # Blender keeps each VDB file it loaded in its memory cache, 4 GB by default, and every
+        # update is a new file. A small cache keeps the session flat. Not saved to the preferences.
+        preferences = bpy.context.preferences
+        preferences.system.memory_cache_limit = AIR_CACHE_MB
+        preferences.is_dirty = False
+        self.obj = None
+        self.serial = 0
+        self.files = []
+
+    def _grid(self, kind, name: str, values: np.ndarray, voxel: float):
+        grid = kind()
+        grid.copyFromArray(values)
+        grid.name = name
+        grid.transform = self.vdb.createLinearTransform(voxelSize=voxel)
+        return grid
 
     def update(self, grid: Grid, data: Arrays) -> None:
-        centers, halves, colors, count, agree = volume_look(grid, data)
-        if not self.ready:
-            self._build(centers, halves, colors)
-            self.ready = True
-            air = data["material"] == 0
-            span = data["temperature"][air] - K0
-            print(f"Air volume {count} cells, {SUBCELL}x{SUBCELL}x{SUBCELL} sub-cubes, "
-                  f"agreement {agree:.2f}, air {float(span.min()):.0f} to {float(span.max()):.0f} C",
-                  flush=True)
-            return
-        self._write(centers, halves, colors)
-
-    def _verts(self, centers: np.ndarray, halves: np.ndarray) -> np.ndarray:
-        # Snap to 0.1 mm so faces shared by touching sub-cubes of two cells are bit-identical
-        # and the lattice stays watertight, with no hairline cracks between cells.
-        return np.round((centers[:, None, :] + _CUBE_SIGNS[None, :, :] * halves[:, None, :]).reshape(-1, 3), 4)
-
-    def _tint(self, colors: np.ndarray) -> np.ndarray:
-        if colors.ndim == 3:
-            return colors.reshape(-1, colors.shape[-1])
-        if colors.shape[1] == 3:
-            colors = np.concatenate((colors, np.ones((len(colors), 1), np.float64)), axis=1)
-        return np.repeat(colors, 8, axis=0)
-
-    def _build(self, centers: np.ndarray, halves: np.ndarray, colors: np.ndarray) -> None:
-        mesh = _new_mesh("Air", self._verts(centers, halves), _faces(len(centers), 8, _CUBE_PATTERN))
-        _paint(mesh, "tint", self._tint(colors))
-        mesh.update()
-        obj = link("Air", mesh)
-        obj.data.materials.append(_volume_material())
-        obj.visible_shadow = False
-        self.mesh = mesh
-
-    def _write(self, centers: np.ndarray, halves: np.ndarray, colors: np.ndarray) -> None:
-        self.mesh.vertices.foreach_set("co", np.asarray(self._verts(centers, halves), np.float32).ravel())
-        _paint(self.mesh, "tint", self._tint(colors))
-        self.mesh.update()
+        clock = time.perf_counter()
+        density, color, glow, factor = air_look(grid, data)
+        voxel = float(grid.step) * MM / factor
+        self.serial += 1
+        path = self.folder / f"air-{self.serial:06d}.vdb"
+        self.vdb.write(str(path), grids=[self._grid(self.vdb.FloatGrid, "density", density, voxel),
+                                         self._grid(self.vdb.Vec3SGrid, "color", color, voxel),
+                                         self._grid(self.vdb.Vec3SGrid, "glow", glow, voxel)])
+        if self.obj is None:
+            volume = bpy.data.volumes.new("Air")
+            volume.filepath = str(path)
+            volume.materials.append(_air_material())
+            self.obj = link("Air", volume)
+            # A voxel centre sits on its index, so the first voxel centre lands on the first cell's.
+            origin = (np.asarray(grid.low, float) - AIR_PAD * float(grid.step)) * MM + HALF * voxel
+            self.obj.location = Vector(origin.tolist())
+        else:
+            self.obj.data.filepath = str(path)
+        self.files.append(path)
+        while len(self.files) > AIR_FILES:
+            self.files.pop(0).unlink()
+        shown = int(np.count_nonzero(density))
+        print(f"Air volume {density.shape[0]}x{density.shape[1]}x{density.shape[2]} voxels of "
+              f"{voxel / MM:.0f} mm, {shown} active, peak density {float(density.max()):.2f}, "
+              f"written in {time.perf_counter() - clock:.3f} s", flush=True)
 
 
 
@@ -1821,12 +1760,14 @@ class View:
             region.view_distance = spec.view[7]
         self.space.clip_start = CLIP_START
         self.space.clip_end = CLIP_END
-        # Material preview stays sharp as the temperatures change. A Cycles viewport
-        # restarts on every update, and Blender 5.3 ignores preview_pause, so that
-        # picture flipped between a finished trace and a denoised first sample.
-        # Temporal reprojection would smear the cubes across the frames that move them.
+        # Material preview draws the air volume with EEVEE in about a frame, so orbit and zoom
+        # stay live while the solver writes new grids. Fine froxels keep the plume smooth.
         eevee = bpy.context.scene.eevee
         eevee.use_taa_reprojection = False
+        eevee.volumetric_tile_size = EEVEE_VOLUME_TILE
+        eevee.volumetric_samples = EEVEE_VOLUME_SAMPLES
+        eevee.use_volumetric_shadows = True
+        eevee.volumetric_end = EEVEE_VOLUME_END_M
         self.space.shading.type = "MATERIAL"
         self.space.shading.use_scene_lights = True
         self.space.shading.use_scene_world = True
@@ -1954,7 +1895,7 @@ class View:
             obj.data.attributes["kelvin"].data.foreach_set("value", data["surface"][ids])
             obj.data.update()
         if getattr(self, "fields", None) is None:
-            self.fields = FieldView()
+            self.fields = AirVolume()
         self.fields.update(grid, data)
         self.area.tag_redraw()
 

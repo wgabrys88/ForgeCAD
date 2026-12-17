@@ -1571,9 +1571,10 @@ def _volume_material() -> bpy.types.Material:
     material.use_nodes = True
     material.use_backface_culling = True
     material.surface_render_method = "BLENDED"
+    # Overlap on: every sub-cube along the ray blends. Off, only the nearest air face is drawn
+    # and the outer shell of the air hides everything the air carries inside.
     material.use_transparency_overlap = True
     material.use_transparent_shadow = False
-    material.show_transparent_back = False
     nodes = Nodes(material.node_tree)
     nodes.tree.nodes.clear()
     tint = nodes.attribute("tint")
@@ -1595,9 +1596,13 @@ def _volume_material() -> bpy.types.Material:
 def volume_look(grid: Grid, data: Arrays) -> tuple[np.ndarray, np.ndarray, np.ndarray, int, float]:
     """Set a 3×3×3 of sub-cubes in every air cell from that cell, its neighbors, and the next cell out.
 
-    Where the neighborhood is a smooth gradient the sub-cubes fill the cell, meet their neighbors,
-    and stay faint so the stack reads as one fluid. Where the neighborhood breaks they shrink,
-    turn more opaque, and keep the cell's own color, so the edge stays sharp.
+    Every corner of every sub-cube gets the value the cell's slope reconstructs at that corner,
+    so where the neighborhood is a smooth gradient the corners of touching sub-cubes match and the
+    stack shades as one continuous fluid. Where the one-cell and two-cell slopes disagree the
+    reconstruction is dropped: the sub-cubes keep the cell's own flat color and shrink, so a break
+    stays a hard edge between distinct pieces. Quiet ambient air is a faint haze; opacity comes from
+    what the air carries (heat, spent oxygen, vapor, fuel gas, flame, radiation, a disturbed wind),
+    so the solid forge stays readable through the air.
     """
     nx, ny, nz = (int(v) for v in grid.shape)
     shape = (nz, ny, nx)
@@ -1624,92 +1629,112 @@ def volume_look(grid: Grid, data: Arrays) -> tuple[np.ndarray, np.ndarray, np.nd
     oxygen_full = max(oxygen_full, 1e-4)
     t_pad = np.pad(temp, 2, constant_values=ambient)
     o_pad = np.pad(oxygen, 2, constant_values=oxygen_full)
+    w_pad = np.pad(vapor, 2, constant_values=0.)
+    f_pad = np.pad(fuel, 2, constant_values=0.)
     r_pad = np.pad(rho, 2, constant_values=1.)
     v_pad = np.stack([np.pad(vel[..., axis], 2, constant_values=float(wind[axis])) for axis in range(3)], -1)
     m_pad = np.pad(mid, 2, constant_values=0)
     t_slope, t_res = _gradient(t_pad, nz, ny, nx)
     o_slope, o_res = _gradient(o_pad, nz, ny, nx)
+    w_slope, _w_res = _gradient(w_pad, nz, ny, nx)
+    f_slope, _f_res = _gradient(f_pad, nz, ny, nx)
     _r_slope, r_res = _gradient(r_pad, nz, ny, nx)
     v_res = np.zeros(shape, np.float64)
     for axis in range(3):
         _slope, residual = _gradient(v_pad[..., axis], nz, ny, nx)
         v_res += residual
     # A little lattice noise is still a smooth wind. Only a real change of slope counts as a break.
-    # The sub-cube that faces a solid pulls back. The rest of a smooth cell stays joined.
-    solid_nb = {(dx, dy, dz): _sample(m_pad, nz, ny, nx, dx, dy, dz) != 0
-                for dx, dy, dz in ((1, 0, 0), (-1, 0, 0), (0, 1, 0), (0, -1, 0), (0, 0, 1), (0, 0, -1))}
     rough = (np.maximum(t_res - 6., 0.) / 28.
              + np.maximum(o_res - 0.015, 0.) / 0.05
              + np.maximum(v_res - 1.15, 0.) / 1.6
              + np.maximum(r_res - 0.02, 0.) / 0.05)
     agree = np.exp(-rough)
+    solid_nb = {(dx, dy, dz): _sample(m_pad, nz, ny, nx, dx, dy, dz) != 0
+                for dx, dy, dz in ((1, 0, 0), (-1, 0, 0), (0, 1, 0), (0, -1, 0), (0, 0, 1), (0, 0, -1))}
+
+    ids = np.flatnonzero(air.reshape(-1))
+    n = int(ids.size)
+
+    def pick(field: np.ndarray) -> np.ndarray:
+        return field.reshape((count,) + field.shape[3:])[ids]
+
     cell = float(grid.step) * MM
     spacing = cell / SUBCELL
-    speed = np.linalg.norm(vel, axis=-1)
-    speed_u = np.clip(speed / 2.6, 0., 1.) * agree
-    direction = vel / np.maximum(speed[..., None], 1e-5)
-    direction[speed < 1e-4] = 0.
-    # Overlap the slot where the field agrees so the cubes fuse. A break opens a gap.
-    reach = spacing * 0.54
-    base = reach * (0.26 + 0.74 * agree)
-    along = np.minimum(spacing * 0.56, base * (1. + 0.16 * speed_u))
-    cross = base * (1. - 0.08 * speed_u)
-    half = cross[..., None] + (along - cross)[..., None] * np.abs(direction)
-    nudge = direction * (speed_u[..., None] * spacing * 0.08)
-    centres = (grid.centres(np.arange(count)).reshape(shape + (3,)) * MM).astype(np.float64)
-    cyan = np.array((0.22, 0.64, 0.90))
-    olive = np.array((0.40, 0.34, 0.07))
-    orange = np.array((1., 0.32, 0.04))
-    white = np.array((1., 0.94, 0.82))
-    magenta = np.array((0.58, 0.14, 0.82))
-    yellow = np.array((0.95, 0.76, 0.06))
-    red = np.array((0.85, 0.12, 0.06))
-    blue = np.array((0.20, 0.38, 0.92))
-    pale = np.array((0.78, 0.82, 0.86))
-    colors, centers, extents = [], [], []
-    for sz in (-1., 0., 1.):
-        for sy in (-1., 0., 1.):
-            for sx in (-1., 0., 1.):
-                offset = np.array((sx, sy, sz))
-                shown_t = temp + agree * np.sum(t_slope * offset, axis=-1) / SUBCELL
-                shown_o = oxygen + agree * np.sum(o_slope * offset, axis=-1) / SUBCELL
-                warm = np.clip((shown_t - ambient - 3.) / 42., 0., 1.)
-                share = np.clip(shown_o / oxygen_full, 0., 1.)
-                body = olive * (1. - share)[..., None] + cyan * share[..., None]
-                hot = np.clip(warm * 1.35 - 0.25, 0., 1.)
-                heat = orange * (1. - hot)[..., None] + white * hot[..., None]
-                color = body * (1. - warm)[..., None] + heat * warm[..., None]
-                vapor_mix = 1. - np.exp(-np.maximum(vapor, 0.) / 0.004)
-                fuel_mix = 1. - np.exp(-np.maximum(fuel, 0.) / 0.004)
-                flame_mix = 1. - np.exp(-np.maximum(flame, 0.) / 2.e4)
-                burn_mix = 1. - np.exp(-np.maximum(burned, 0.) / 3.)
-                signed = np.sign(radiation) * np.clip((np.abs(radiation) - 2.e4) / 1.6e5, 0., 1.)
-                rad_mix = np.abs(signed)
-                color = color * (1. - vapor_mix)[..., None] + magenta * vapor_mix[..., None]
-                color = color * (1. - fuel_mix)[..., None] + yellow * fuel_mix[..., None]
-                color = color * (1. - flame_mix)[..., None] + white * flame_mix[..., None]
-                color = color * (1. - 0.4 * burn_mix)[..., None] + pale * (0.4 * burn_mix)[..., None]
-                rad_color = np.where(signed[..., None] >= 0., red, blue)
-                color = color * (1. - 0.45 * rad_mix)[..., None] + rad_color * (0.45 * rad_mix)[..., None]
-                drift = np.clip((rho - 1.) / 0.06, -1., 1.)
-                color = np.clip(color * (1. + 0.12 * drift)[..., None], 0., 1.)
-                # Faint where the run is smooth, so many layers stay see-through. Opaque at a break or in heat.
-                alpha = np.clip(0.16 + 0.30 * (1. - agree) + 0.5 * warm, 0.12, 0.85)
-                facing = np.ones(shape, np.float64)
-                for axis, step in enumerate((sx, sy, sz)):
-                    if step == 0.:
-                        continue
-                    step_i = (int(step), 0, 0) if axis == 0 else (0, int(step), 0) if axis == 1 else (0, 0, int(step))
-                    facing = np.minimum(facing, np.where(solid_nb[step_i], 0.36, 1.))
-                colors.append(np.concatenate((color, alpha[..., None]), axis=-1))
-                centers.append(centres + offset * spacing + nudge)
-                extents.append(half * facing[..., None])
-    mask = air.reshape(-1)
-    color = np.transpose(np.stack(colors, 0).reshape(SUBCELL ** 3, count, 4), (1, 0, 2))[mask].reshape(-1, 4)
-    center = np.transpose(np.stack(centers, 0).reshape(SUBCELL ** 3, count, 3), (1, 0, 2))[mask].reshape(-1, 3)
-    extent = np.transpose(np.stack(extents, 0).reshape(SUBCELL ** 3, count, 3), (1, 0, 2))[mask].reshape(-1, 3)
-    mean_agree = float(agree[air].mean()) if np.any(air) else 0.
-    return center, extent, color, int(mask.sum()), mean_agree
+    a = pick(agree)
+    vel_a = pick(vel)
+    # Smooth sub-cubes touch exactly, so no gap or overlap draws a seam line through the fluid.
+    # Only a real break shrinks them, which opens a hard gap between distinct pieces.
+    shrink = np.clip((0.55 - a) / 0.55, 0., 1.)
+    half_cell = 0.5 * spacing * (1. - 0.30 * shrink)
+    centres = grid.centres(ids).astype(np.float64) * MM
+
+    signs = np.array([(sx, sy, sz) for sz in (-1., 0., 1.) for sy in (-1., 0., 1.) for sx in (-1., 0., 1.)])
+    half = np.repeat(np.repeat(half_cell[:, None, None], SUBCELL ** 3, 1), 3, 2)   # n, 27, 3
+    offset = np.broadcast_to(signs[None] * spacing, (n, SUBCELL ** 3, 3)).copy()
+    # A face that meets a solid cell retracts on that axis only. Its inner face stays joined.
+    for k, sub in enumerate(signs):
+        for axis in range(3):
+            if sub[axis] == 0.:
+                continue
+            step_i = tuple(int(sub[axis]) if j == axis else 0 for j in range(3))
+            touch = pick(solid_nb[step_i])
+            cut = np.where(touch, 0.5 * half[:, k, axis], 0.)
+            half[:, k, axis] -= cut
+            offset[:, k, axis] -= sub[axis] * cut
+    center = centres[:, None, :] + offset                                     # n, 27, 3
+    # Corner position relative to the cell centre, in cells, for the slope reconstruction.
+    rel = (offset[:, :, None, :] + _CUBE_SIGNS[None, None, :, :] * half[:, :, None, :]) / cell
+
+    def corner(value: np.ndarray, slope: np.ndarray) -> np.ndarray:
+        lift = np.einsum("nkcj,nj->nkc", rel, pick(slope))
+        return pick(value)[:, None, None] + a[:, None, None] * lift          # n, 27, 8
+
+    shown_t = corner(temp, t_slope)
+    shown_o = corner(oxygen, o_slope)
+    shown_w = np.maximum(corner(vapor, w_slope), 0.)
+    shown_f = np.maximum(corner(fuel, f_slope), 0.)
+
+    def flat(field: np.ndarray) -> np.ndarray:
+        return pick(field)[:, None, None]
+
+    def toward(color: np.ndarray, target, weight: np.ndarray) -> np.ndarray:
+        return color + (np.asarray(target) - color) * weight[..., None]
+
+    warm = np.clip((shown_t - ambient - 3.) / 42., 0., 1.)
+    share = np.clip(shown_o / oxygen_full, 0., 1.)
+    color = toward(np.broadcast_to(np.array((0.22, 0.64, 0.90)), warm.shape + (3,)),
+                   (0.40, 0.34, 0.07), 1. - share)
+    # Warm air is amber and hot air deepens to red. White would vanish against the pale ground.
+    hot = np.clip((shown_t - ambient - 45.) / 400., 0., 1.)
+    heat = toward(np.broadcast_to(np.array((1., 0.50, 0.08)), warm.shape + (3,)), (0.90, 0.10, 0.03), hot)
+    color = color + (heat - color) * warm[..., None]
+    vapor_mix = 1. - np.exp(-shown_w / 0.004)
+    fuel_mix = 1. - np.exp(-shown_f / 0.004)
+    flame_mix = 1. - np.exp(-np.maximum(flat(flame), 0.) / 2.e4)
+    burn_mix = 1. - np.exp(-np.maximum(flat(burned), 0.) / 3.)
+    signed = np.sign(flat(radiation)) * np.clip((np.abs(flat(radiation)) - 2.e4) / 1.6e5, 0., 1.)
+    rad_mix = np.abs(signed)
+    color = toward(color, (0.58, 0.14, 0.82), vapor_mix)
+    color = toward(color, (0.95, 0.76, 0.06), fuel_mix)
+    color = toward(color, (1., 0.94, 0.82), flame_mix)
+    color = toward(color, (0.78, 0.82, 0.86), 0.4 * burn_mix)
+    rad_color = np.where(signed[..., None] >= 0., np.array((0.85, 0.12, 0.06)), np.array((0.20, 0.38, 0.92)))
+    color = color + (rad_color - color) * (0.45 * rad_mix)[..., None]
+    drift = np.clip((flat(rho) - 1.) / 0.06, -1., 1.)
+    color = np.clip(color * (1. + 0.12 * drift)[..., None], 0., 1.)
+    # Opacity is what the air carries. Ambient air with the free wind is only a haze.
+    disturbed = np.linalg.norm(vel_a - wind[None], axis=-1) / max(float(np.linalg.norm(wind)), 0.5)
+    flow = np.clip((disturbed - 0.15) / 0.85, 0., 1.)[:, None, None]
+    signal = warm
+    for part in (0.8 * (1. - share), vapor_mix, fuel_mix, flame_mix, 0.5 * burn_mix, rad_mix):
+        signal = np.maximum(signal, part)
+    edge = (1. - a)[:, None, None]
+    # Every sub-cube along a ray blends, so these are per-layer opacities: a stack of ten hot
+    # layers reads solid, the disturbed wind is a tint, and still ambient air is a faint haze.
+    alpha = np.clip(0.002 + 0.005 * flow + signal * (0.06 + 0.10 * edge), 0.002, 0.30)
+    rgba_out = np.concatenate((color, alpha[..., None]), axis=-1)
+    mean_agree = float(a.mean()) if n else 0.
+    return center.reshape(-1, 3), half.reshape(-1, 3), rgba_out.reshape(-1, 8, 4), n, mean_agree
 
 
 _CUBE_SIGNS = np.array([(x, y, z) for z in (-1., 1.) for y in (-1., 1.) for x in (-1., 1.)])
@@ -1737,9 +1762,13 @@ class FieldView:
         self._write(centers, halves, colors)
 
     def _verts(self, centers: np.ndarray, halves: np.ndarray) -> np.ndarray:
-        return (centers[:, None, :] + _CUBE_SIGNS[None, :, :] * halves[:, None, :]).reshape(-1, 3)
+        # Snap to 0.1 mm so faces shared by touching sub-cubes of two cells are bit-identical
+        # and the lattice stays watertight, with no hairline cracks between cells.
+        return np.round((centers[:, None, :] + _CUBE_SIGNS[None, :, :] * halves[:, None, :]).reshape(-1, 3), 4)
 
     def _tint(self, colors: np.ndarray) -> np.ndarray:
+        if colors.ndim == 3:
+            return colors.reshape(-1, colors.shape[-1])
         if colors.shape[1] == 3:
             colors = np.concatenate((colors, np.ones((len(colors), 1), np.float64)), axis=1)
         return np.repeat(colors, 8, axis=0)

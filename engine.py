@@ -382,13 +382,42 @@ def parse_body(token: str) -> tuple[str, float, str, str]:
 _TOKENS: dict[str, list[str]] = {}
 
 
+def photo_mapped(path: Path) -> bool:
+    """The OBJ names a material library that maps a photo texture."""
+    with path.open(encoding="utf-8", errors="replace") as lines:
+        libraries = [word for line in lines if line.startswith("mtllib ") for word in line.split()[1:]]
+    for library in libraries:
+        mtl = path.parent / library
+        if mtl.is_file():
+            with mtl.open(encoding="utf-8", errors="replace") as lines:
+                if any(line.startswith("map_Kd ") for line in lines):
+                    return True
+    return False
+
+
 def body_tokens(path: Path) -> list[str]:
-    """Named objects, or none for a plain OBJ such as a photo scan."""
+    """ForgeCAD Material@celsius@name objects. A plain OBJ (no object carries @) such as a
+    photo scan, a Blender export of one, or a simple mesh with plain names has none."""
     key = str(path.resolve())
     if key not in _TOKENS:
         with path.open(encoding="utf-8", errors="replace") as lines:
-            _TOKENS[key] = [line[2:].strip() for line in lines if line.startswith("o ")]
+            tokens = [line[2:].strip() for line in lines if line.startswith("o ")]
+        if any("@" in token for token in tokens):
+            _KIND[key] = "bodies"
+        else:
+            _KIND[key] = "photo" if not tokens or photo_mapped(path) else "plain"
+            tokens = []
+        _TOKENS[key] = tokens
     return _TOKENS[key]
+
+
+_KIND: dict[str, str] = {}
+
+
+def plain_kind(path: Path) -> str:
+    """'bodies', 'photo' (Y-up scan drawn with its own texture), or 'plain' (Z-up, default material)."""
+    body_tokens(path)
+    return _KIND[str(path.resolve())]
 
 
 def bodies_scene(path: Path, config: Config, material: str, celsius: float) -> Scene:
@@ -398,7 +427,7 @@ def bodies_scene(path: Path, config: Config, material: str, celsius: float) -> S
     known = {row.name for row in materials}
     relative = path.resolve().relative_to(ROOT).as_posix()
     tokens = body_tokens(path)
-    photo = not tokens
+    photo = plain_kind(path) == "photo"
     specs = [parse_body(token) for token in tokens] or [(material, celsius, path.stem, "")]
     names = [name for _material, _temperature, name, _parent in specs]
     if len(names) != len(set(names)):
@@ -1107,15 +1136,16 @@ def import_named_meshes(path: Path) -> dict[str, tuple[bpy.types.Mesh, float]]:
     if cached is not None:
         return cached
     before = set(bpy.data.objects)
-    if body_tokens(path):
-        bpy.ops.wm.obj_import(filepath=str(path), forward_axis="Y", up_axis="Z")
-    else:
+    if plain_kind(path) == "photo":
         # A plain OBJ (a Meshroom or assimp scan) keeps the OBJ convention: Y is up.
         bpy.ops.wm.obj_import(filepath=str(path), forward_axis="NEGATIVE_Z", up_axis="Y")
+    else:
+        bpy.ops.wm.obj_import(filepath=str(path), forward_axis="Y", up_axis="Z")
     added = [obj for obj in bpy.data.objects if obj not in before and obj.type == "MESH"]
     if not added:
         raise ValueError(f"No mesh in {path.name}")
     if not body_tokens(path):
+        # Every plain OBJ becomes one body, whatever plain names its objects carry.
         with bpy.context.temp_override(active_object=added[0], selected_editable_objects=added):
             if len(added) > 1:
                 bpy.ops.object.join()

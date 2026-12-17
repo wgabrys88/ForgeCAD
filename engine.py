@@ -423,7 +423,15 @@ def plain_kind(path: Path) -> str:
     return _KIND[str(path.resolve())]
 
 
-def bodies_scene(path: Path, config: Config, material: str, celsius: float) -> Scene:
+def make_wind_keys(speed: float, angle_deg: float) -> tuple[XYZ, ...]:
+    if speed <= 0.:
+        return ()
+    ang = float(angle_deg) % 360.
+    return ((0., float(speed), ang), (30., float(speed), ang))
+
+
+def bodies_scene(path: Path, config: Config, material: str, celsius: float,
+                 wind_speed: float = 2.4, wind_angle: float = 0.) -> Scene:
     """Every OBJ object is its own body, material, and temperature.
     A plain OBJ is one body of the default material, drawn with its own photo texture."""
     materials = forge_materials(config.ambient_c)
@@ -444,7 +452,8 @@ def bodies_scene(path: Path, config: Config, material: str, celsius: float) -> S
         items.append(Item(name, material, (0., 0., 0.), (0., 0., 0.), Shape.MESH,
                           initial_c=temperature, fixed_to=parent, file=relative, photo=photo))
     ground = Environment("", "Soil", terrain=True, initial_c=config.ambient_c)
-    return Scene(path.stem, ground, materials, tuple(items), (), (), AIR_WIND, (), DEFAULT_SUN)
+    wind = make_wind_keys(wind_speed, wind_angle)
+    return Scene(path.stem, ground, materials, tuple(items), (), (), wind, (), DEFAULT_SUN)
 
 
 SCENES: dict[str, Scene] = {}
@@ -1577,13 +1586,16 @@ AIR_FLOOR = 1e-3
 AIR_FILES = 2
 AIR_FOLDER = "forgecad-air"
 AIR_CACHE_MB = 256
-STREAM_ACROSS = 9
-STREAM_HEIGHT = 4
-STREAM_SIDES = 6
-TRACER_ACROSS = 5
-TRACER_HEIGHT = 2
-TRACER_DENSITY = 5.5
-TRACER_FLOOR = 0.03
+STREAM_ACROSS = 15
+STREAM_HEIGHT = 5
+STREAM_CAVITY_TARGET = 90
+STREAM_MIN_SPEED = 0.005
+STREAM_SIDES = 5
+TRACER_ACROSS = 11
+TRACER_HEIGHT = 4
+TRACER_CAVITY_TARGET = 20
+TRACER_DENSITY = 5.4
+TRACER_FLOOR = 0.02
 # Heat ramp: kelvin above ambient to the color of the glow, warm amber through orange to white.
 HEAT_STOPS = (0., 60., 250., 600., 1200.)
 HEAT_COLORS = ((0.50, 0.08, 0.01), (0.85, 0.20, 0.02), (1.00, 0.38, 0.05), (1.00, 0.58, 0.18), (1.00, 0.80, 0.50))
@@ -1698,8 +1710,8 @@ def air_look(grid: Grid, data: Arrays,
              (1.5 * (1. - np.exp(-s["fuel"] / 0.004)), (0.85, 0.70, 0.25)),
              (0.5 * fire, (1.00, 0.80, 0.50))]
     if "tracer" in s:
-        smoke = np.clip((s["tracer"] - TRACER_FLOOR) / (0.55 - TRACER_FLOOR), 0., 1.)
-        parts.append((TRACER_DENSITY * smoke, (0.38, 0.56, 0.78)))
+        smoke = np.clip((s["tracer"] - TRACER_FLOOR) / (0.46 - TRACER_FLOOR), 0., 1.)
+        parts.append((TRACER_DENSITY * smoke, (0.12, 0.36, 0.74)))
     density = np.zeros(shape, np.float32)
     for part, _tint in parts:
         density += part
@@ -1862,7 +1874,7 @@ def _stream_material() -> bpy.types.Material:
     nodes = Nodes(material.node_tree)
     nodes.tree.nodes.clear()
     color = nodes.attribute("stream_color")
-    bsdf = nodes.node("ShaderNodeBsdfPrincipled", Roughness=0.30, Emission_Strength=0.45)
+    bsdf = nodes.node("ShaderNodeBsdfPrincipled", Roughness=0.35, Emission_Strength=0.18)
     nodes.wire(color, "Color", bsdf, "Base Color")
     nodes.wire(color, "Color", bsdf, "Emission Color")
     nodes.wire(bsdf, "BSDF", nodes.node("ShaderNodeOutputMaterial"), "Surface")
@@ -1870,13 +1882,81 @@ def _stream_material() -> bpy.types.Material:
 
 
 def _speed_rgba(ratio: np.ndarray) -> np.ndarray:
-    """Map speed / |wind| to deep blue (wake) -> vivid cyan-blue (ambient) -> orange-red (accelerated)."""
-    stops = np.array((0.30, 0.90, 1.25), np.float32)
-    r = np.interp(ratio, stops, (0.04, 0.00, 0.96)).astype(np.float32)
-    g = np.interp(ratio, stops, (0.16, 0.56, 0.36)).astype(np.float32)
-    b = np.interp(ratio, stops, (0.85, 0.96, 0.04)).astype(np.float32)
+    """Map speed / |wind| to deep indigo (slow interior eddies) -> cobalt -> teal (ambient) -> orange-red (accelerated)."""
+    stops = np.array((0.03, 0.28, 0.78, 1.18), np.float32)
+    r = np.interp(ratio, stops, (0.18, 0.00, 0.00, 0.96)).astype(np.float32)
+    g = np.interp(ratio, stops, (0.04, 0.24, 0.58, 0.26)).astype(np.float32)
+    b = np.interp(ratio, stops, (0.76, 0.90, 0.56, 0.02)).astype(np.float32)
     a = np.ones_like(r)
     return np.stack((r, g, b, a), axis=-1)
+
+
+def _interior_cavity_mask(grid: Grid, air: np.ndarray,
+                          subject_box: tuple[np.ndarray, np.ndarray] | None) -> np.ndarray:
+    """Detect sheltered interior air cells (e.g., brick forge hearth) bounded by solid walls."""
+    nz, ny, nx = air.shape
+    step_m = float(grid.step) * MM
+    lo_g = np.asarray(grid.low, np.float32) * MM
+    if subject_box is None:
+        return np.zeros_like(air, dtype=bool)
+    lo_s, hi_s = (np.asarray(subject_box[0], np.float32), np.asarray(subject_box[1], np.float32))
+    ix0 = max(1, int(math.floor((float(lo_s[0]) - float(lo_g[0])) / step_m)))
+    ix1 = min(nx - 1, int(math.ceil((float(hi_s[0]) - float(lo_g[0])) / step_m)))
+    iy0 = max(1, int(math.floor((float(lo_s[1]) - float(lo_g[1])) / step_m)))
+    iy1 = min(ny - 1, int(math.ceil((float(hi_s[1]) - float(lo_g[1])) / step_m)))
+    iz0 = max(1, int(math.floor((float(lo_s[2]) + 0.5 * step_m - float(lo_g[2])) / step_m)))
+    iz1 = min(nz - 1, int(math.ceil((float(hi_s[2]) - 0.5 * step_m - float(lo_g[2])) / step_m)))
+    if ix1 <= ix0 or iy1 <= iy0 or iz1 <= iz0:
+        return np.zeros_like(air, dtype=bool)
+
+    solid = (~air).astype(np.int32)
+    r_xy = max(4, min(28, int(round(0.55 / step_m))))
+    r_z = max(3, min(20, int(round(0.45 / step_m))))
+
+    # Cumulative sums along X, Y, Z give O(N) horizontal wall-enclosure checks.
+    cx = np.pad(np.cumsum(solid, axis=2), ((0, 0), (0, 0), (1, 0)))
+    x_idx = np.arange(nx)
+    solid_px = (cx[:, :, np.minimum(nx, x_idx + 1 + r_xy)] - cx[:, :, x_idx + 1]) > 0
+    solid_nx = (cx[:, :, x_idx] - cx[:, :, np.maximum(0, x_idx - r_xy)]) > 0
+
+    cy = np.pad(np.cumsum(solid, axis=1), ((0, 0), (1, 0), (0, 0)))
+    y_idx = np.arange(ny)
+    solid_py = (cy[:, np.minimum(ny, y_idx + 1 + r_xy), :] - cy[:, y_idx + 1, :]) > 0
+    solid_ny = (cy[:, y_idx, :] - cy[:, np.maximum(0, y_idx - r_xy), :]) > 0
+
+    cz = np.pad(np.cumsum(solid, axis=0), ((1, 0), (0, 0), (0, 0)))
+    z_idx = np.arange(nz)
+    solid_below = (cz[z_idx, :, :] - cz[np.maximum(0, z_idx - r_z), :, :]) > 0
+
+    n_sides = (solid_px.astype(np.int8) + solid_nx.astype(np.int8)
+               + solid_py.astype(np.int8) + solid_ny.astype(np.int8))
+    enclosed = (n_sides >= 3) | (solid_px & solid_nx) | (solid_py & solid_ny)
+    in_box = np.zeros_like(air, dtype=bool)
+    in_box[iz0:iz1, iy0:iy1, ix0:ix1] = True
+    return air & in_box & solid_below & enclosed
+
+
+def _sample_cavity_seeds(grid: Grid, cavity_mask: np.ndarray, target: int) -> np.ndarray:
+    """Sample up to ~target evenly spaced 3D world-space seed points inside cavity_mask."""
+    coords = np.argwhere(cavity_mask)  # (N, 3) as (z, y, x)
+    if len(coords) == 0 or target <= 0:
+        return np.empty((0, 3), np.float32)
+    if len(coords) > target:
+        stride = max(1, int(round((len(coords) / float(target)) ** (1.0 / 3.0))))
+        sub = coords[((coords[:, 0] % stride == 0) & (coords[:, 1] % stride == 0) & (coords[:, 2] % stride == 0))]
+        if len(sub) < max(8, target // 3):
+            step = max(1, len(coords) // target)
+            sub = coords[::step]
+        coords = sub
+    if len(coords) > int(target * 1.4):
+        idx = np.linspace(0, len(coords) - 1, target, dtype=np.intp)
+        coords = coords[idx]
+    step_m = float(grid.step) * MM
+    lo_g = np.asarray(grid.low, np.float32) * MM
+    wx = lo_g[0] + (coords[:, 2].astype(np.float32) + 0.5) * step_m
+    wy = lo_g[1] + (coords[:, 1].astype(np.float32) + 0.5) * step_m
+    wz = lo_g[2] + (coords[:, 0].astype(np.float32) + 0.5) * step_m
+    return np.stack((wx, wy, wz), axis=-1)
 
 
 class WindStreamlines:
@@ -1890,34 +1970,15 @@ class WindStreamlines:
             self.obj.hide_viewport = True
             self.obj.hide_render = True
 
-    def update(self, grid: Grid, data: Arrays,
-               subject_box: tuple[np.ndarray, np.ndarray] | None) -> None:
-        clock = time.perf_counter()
-        nx, ny, nz = (int(v) for v in grid.shape)
-        step_m = float(grid.step) * MM
-        air = np.asarray(data["material"]).reshape((nz, ny, nx)) == 0
-        vel = np.asarray(data["velocity"], np.float32).reshape((nz, ny, nx, 3))
-        vel_air = np.where(air[..., None], vel, 0.0)
-        w_dir, w_perp, w_ref = _wind_basis(data["wind"])
-        lo_g, hi_g, lo_s, hi_s, u_min, u_max, v_min, v_max = _rake_bounds(grid, subject_box, w_dir, w_perp)
-        u_seed = u_min - max(0.22, 3.0 * step_m)
-        vs = np.linspace(v_min - 0.12, v_max + 0.12, STREAM_ACROSS, dtype=np.float32)
-        z_lo = max(float(lo_s[2]) + 0.06, float(lo_g[2]) + 1.2 * step_m, 0.06)
-        z_hi = min(float(hi_s[2]) + 0.22, float(hi_g[2]) - 1.5 * step_m)
-        zs = np.linspace(z_lo, max(z_hi, z_lo + 0.1), STREAM_HEIGHT, dtype=np.float32)
-        seeds = []
-        for z in zs:
-            for v in vs:
-                p = u_seed * w_dir + v * w_perp + np.array((0., 0., float(z)), np.float32)
-                p = np.clip(p, lo_g + 0.75 * step_m, hi_g - 0.75 * step_m)
-                seeds.append(p)
-        pts = np.asarray(seeds, np.float32)
+    @staticmethod
+    def _integrate(seeds: np.ndarray, vel_air: np.ndarray, air: np.ndarray,
+                   lo_g: np.ndarray, hi_g: np.ndarray, step_m: float,
+                   sign: float, max_steps: int) -> tuple[list[list[np.ndarray]], list[list[float]]]:
+        nz, ny, nx = air.shape
+        pts = seeds.copy()
         n_lines = len(pts)
         ds = 0.45 * step_m
-        span = float(np.linalg.norm(hi_g - lo_g))
-        max_steps = max(40, min(240, int(math.ceil(1.45 * span / ds))))
         active = np.ones(n_lines, dtype=bool)
-        # Skip seeds that start inside a solid cell.
         idx0 = np.clip(np.floor((pts - lo_g) / step_m).astype(np.intp), 0, (nx - 1, ny - 1, nz - 1))
         active &= air[idx0[:, 2], idx0[:, 1], idx0[:, 0]]
         traces: list[list[np.ndarray]] = [[] for _ in range(n_lines)]
@@ -1934,7 +1995,7 @@ class WindStreamlines:
             p_cur = pts[ids]
             v1 = sample_v(p_cur)
             s1 = np.linalg.norm(v1, axis=-1)
-            ok1 = s1 >= 0.04
+            ok1 = s1 >= STREAM_MIN_SPEED
             if not ok1.any():
                 active[ids] = False
                 break
@@ -1946,22 +2007,75 @@ class WindStreamlines:
                     active[line_id] = False
             ids = ids[ok1]
             p_cur = p_cur[ok1]
-            d1 = v1[ok1] / s1[ok1, None]
+            d1 = (sign * v1[ok1]) / s1[ok1, None]
             p_mid = p_cur + 0.5 * ds * d1
             v2 = sample_v(p_mid)
             s2 = np.linalg.norm(v2, axis=-1)
-            ok2 = s2 >= 0.04
+            ok2 = s2 >= STREAM_MIN_SPEED
             p_next = p_cur.copy()
-            p_next[ok2] = p_cur[ok2] + ds * (v2[ok2] / s2[ok2, None])
+            p_next[ok2] = p_cur[ok2] + ds * ((sign * v2[ok2]) / s2[ok2, None])
             in_box = np.all((p_next >= lo_g + 0.5 * step_m) & (p_next <= hi_g - 0.5 * step_m), axis=-1)
             idx_n = np.clip(np.floor((p_next - lo_g) / step_m).astype(np.intp), 0, (nx - 1, ny - 1, nz - 1))
             in_air = air[idx_n[:, 2], idx_n[:, 1], idx_n[:, 0]]
             keep = ok2 & in_box & in_air
             pts[ids[keep]] = p_next[keep]
             active[ids[~keep]] = False
+        return traces, speeds
 
-        # Build one crisp 6-sided tube mesh for all valid streamlines.
-        radius = max(0.006, 0.13 * step_m)
+    def update(self, grid: Grid, data: Arrays,
+               subject_box: tuple[np.ndarray, np.ndarray] | None) -> None:
+        clock = time.perf_counter()
+        nx, ny, nz = (int(v) for v in grid.shape)
+        step_m = float(grid.step) * MM
+        air = np.asarray(data["material"]).reshape((nz, ny, nx)) == 0
+        vel = np.asarray(data["velocity"], np.float32).reshape((nz, ny, nx, 3))
+        vel_air = np.where(air[..., None], vel, 0.0)
+        w_dir, w_perp, w_ref = _wind_basis(data["wind"])
+        lo_g, hi_g, lo_s, hi_s, u_min, u_max, v_min, v_max = _rake_bounds(grid, subject_box, w_dir, w_perp)
+        u_seed = u_min - max(0.20, 3.0 * step_m)
+        vs = np.linspace(v_min, v_max, STREAM_ACROSS, dtype=np.float32)
+        z_lo = max(float(lo_s[2]) + 0.03, float(lo_g[2]) + 1.1 * step_m, 0.03)
+        z_hi = min(float(hi_s[2]) + 0.03, float(hi_g[2]) - 1.5 * step_m)
+        zs = np.linspace(z_lo, max(z_hi, z_lo + 0.1), STREAM_HEIGHT, dtype=np.float32)
+        rake_seeds = []
+        for z in zs:
+            for v in vs:
+                p = u_seed * w_dir + v * w_perp + np.array((0., 0., float(z)), np.float32)
+                p = np.clip(p, lo_g + 0.75 * step_m, hi_g - 0.75 * step_m)
+                rake_seeds.append(p)
+        rake_pts = np.asarray(rake_seeds, np.float32)
+        ds = 0.45 * step_m
+        span = float(np.linalg.norm(hi_g - lo_g))
+        max_steps = max(48, min(320, int(math.ceil(1.55 * span / ds))))
+
+        traces, speeds = self._integrate(rake_pts, vel_air, air, lo_g, hi_g, step_m, 1.0, max_steps)
+        is_cavity = [False] * len(traces)
+
+        # Interior cavity seeds: integrate both forward and backward to reveal hearth eddies.
+        cavity_mask = _interior_cavity_mask(grid, air, subject_box)
+        cavity_pts = _sample_cavity_seeds(grid, cavity_mask, STREAM_CAVITY_TARGET)
+        n_cavity_kept = 0
+        if len(cavity_pts):
+            cav_steps = max(40, min(220, int(math.ceil(1.0 * span / ds))))
+            fwd_t, fwd_s = self._integrate(cavity_pts, vel_air, air, lo_g, hi_g, step_m, 1.0, cav_steps)
+            bwd_t, bwd_s = self._integrate(cavity_pts, vel_air, air, lo_g, hi_g, step_m, -1.0, cav_steps)
+            for ft, fs, bt, bs in zip(fwd_t, fwd_s, bwd_t, bwd_s):
+                if len(bt) > 1 and len(ft) >= 1:
+                    comb_t = bt[:0:-1] + ft
+                    comb_s = bs[:0:-1] + fs
+                elif len(ft) >= len(bt):
+                    comb_t, comb_s = ft, fs
+                else:
+                    comb_t, comb_s = bt[::-1], bs[::-1]
+                if len(comb_t) >= 4:
+                    n_cavity_kept += 1
+                    traces.append(comb_t)
+                    speeds.append(comb_s)
+                    is_cavity.append(True)
+
+        # Build one crisp tube mesh; cavity streamlines are slightly bolder than outer rake threads.
+        r_ext = max(0.0024, 0.068 * step_m)
+        r_cav = max(0.0036, 0.105 * step_m)
         angles = np.linspace(0., 2. * math.pi, STREAM_SIDES, endpoint=False, dtype=np.float32)
         cos_a, sin_a = np.cos(angles), np.sin(angles)
         all_verts = []
@@ -1969,7 +2083,8 @@ class WindStreamlines:
         all_colors = []
         vert_offset = 0
         kept_lines = 0
-        for pts_list, spd_list in zip(traces, speeds):
+        for pts_list, spd_list, cav_flag in zip(traces, speeds, is_cavity):
+            radius = r_cav if cav_flag else r_ext
             if len(pts_list) < 4:
                 continue
             kept_lines += 1
@@ -2031,22 +2146,78 @@ class WindStreamlines:
                 bpy.data.meshes.remove(old)
         self.obj.hide_viewport = False
         self.obj.hide_render = False
-        print(f"Wind streamlines: {kept_lines} lines, {len(verts)} verts in {time.perf_counter() - clock:.3f} s",
-              flush=True)
+        print(f"Wind streamlines: {kept_lines} lines ({n_cavity_kept} cavity), {len(verts)} verts "
+              f"in {time.perf_counter() - clock:.3f} s", flush=True)
 
 
 class WindSmokeTracer:
-    """Upwind smoke tracer ribbons advected through the live solver velocity field."""
+    """Upwind + interior cavity smoke tracer ribbons advected through the live velocity field."""
 
     def __init__(self):
         self.field: np.ndarray | None = None
         self.last_frame: int | None = None
         self._coords: tuple[np.ndarray, np.ndarray, np.ndarray] | None = None
         self._shape: tuple[int, int, int] | None = None
+        self._emitter: np.ndarray | None = None
+        self._emitter_key = None
+        self._gpu = None
 
     def reset(self) -> None:
         self.field = None
         self.last_frame = None
+        self._emitter = None
+        self._emitter_key = None
+        if self._gpu is not None:
+            self._gpu.reset()
+
+    def _build_emitter(self, grid: Grid, air: np.ndarray,
+                       subject_box: tuple[np.ndarray, np.ndarray] | None,
+                       w_dir: np.ndarray, w_perp: np.ndarray) -> tuple[np.ndarray, float, float, int]:
+        nz, ny, nx = air.shape
+        step_m = float(grid.step) * MM
+        lo_g, hi_g, lo_s, hi_s, u_min, u_max, v_min, v_max = _rake_bounds(grid, subject_box, w_dir, w_perp)
+        u_emit = u_min - max(0.18, 2.8 * step_m)
+        vs = np.linspace(v_min - 0.06, v_max + 0.06, TRACER_ACROSS, dtype=np.float32)
+        z_lo = max(float(lo_s[2]) + 0.04, float(lo_g[2]) + 1.1 * step_m, 0.04)
+        z_hi = min(float(hi_s[2]) - 0.03, float(hi_g[2]) - 1.5 * step_m)
+        zs = np.linspace(z_lo, max(z_hi, z_lo + 0.08), TRACER_HEIGHT, dtype=np.float32)
+        x_g, y_g, z_g = self._coords
+        wx = lo_g[0] + (x_g + 0.5) * step_m
+        wy = lo_g[1] + (y_g + 0.5) * step_m
+        wz = lo_g[2] + (z_g + 0.5) * step_m
+        r2 = max(0.023, 0.95 * step_m) ** 2
+        emitter = np.zeros((nz, ny, nx), np.float32)
+        # Compute each small Gaussian emitter only over its local bounding box for speed.
+        rad_cells = max(2, int(math.ceil(math.sqrt(r2 * 3.0) / step_m)))
+
+        def stamp(p: np.ndarray, gain: float):
+            cx = int(round((float(p[0]) - float(lo_g[0])) / step_m - 0.5))
+            cy = int(round((float(p[1]) - float(lo_g[1])) / step_m - 0.5))
+            cz = int(round((float(p[2]) - float(lo_g[2])) / step_m - 0.5))
+            x0, x1 = max(0, cx - rad_cells), min(nx, cx + rad_cells + 1)
+            y0, y1 = max(0, cy - rad_cells), min(ny, cy + rad_cells + 1)
+            z0, z1 = max(0, cz - rad_cells), min(nz, cz + rad_cells + 1)
+            if x0 >= x1 or y0 >= y1 or z0 >= z1:
+                return
+            d2 = ((wx[z0:z1, y0:y1, x0:x1] - p[0]) ** 2
+                  + (wy[z0:z1, y0:y1, x0:x1] - p[1]) ** 2
+                  + (wz[z0:z1, y0:y1, x0:x1] - p[2]) ** 2)
+            blob = (gain * np.exp(-d2 / (0.65 * r2))).astype(np.float32)
+            emitter[z0:z1, y0:y1, x0:x1] = np.maximum(emitter[z0:z1, y0:y1, x0:x1], blob)
+
+        for z in zs:
+            for v in vs:
+                p = u_emit * w_dir + v * w_perp + np.array((0., 0., float(z)), np.float32)
+                p = np.clip(p, lo_g + 0.75 * step_m, hi_g - 0.75 * step_m)
+                stamp(p, 1.0)
+
+        cavity_mask = _interior_cavity_mask(grid, air, subject_box)
+        cavity_pts = _sample_cavity_seeds(grid, cavity_mask, TRACER_CAVITY_TARGET)
+        for p in cavity_pts:
+            stamp(p, 1.0)
+
+        emitter = np.where((emitter > 0.10) & air, emitter, 0.0).astype(np.float32)
+        return emitter, u_min, u_max, len(cavity_pts)
 
     def step(self, grid: Grid, data: Arrays, frame: int, fps: float,
              subject_box: tuple[np.ndarray, np.ndarray] | None) -> np.ndarray:
@@ -2057,7 +2228,7 @@ class WindSmokeTracer:
         air = np.asarray(data["material"]).reshape(shape) == 0
         vel = np.asarray(data["velocity"], np.float32).reshape(shape + (3,))
         vel_air = np.where(air[..., None], vel, 0.0)
-        if self.field is None or self._shape != shape:
+        if self._shape != shape or self._coords is None:
             self.field = np.zeros(shape, np.float32)
             self._shape = shape
             z_g, y_g, x_g = np.meshgrid(np.arange(nz, dtype=np.float32),
@@ -2065,63 +2236,68 @@ class WindSmokeTracer:
                                         np.arange(nx, dtype=np.float32), indexing="ij")
             self._coords = (x_g, y_g, z_g)
             self.last_frame = None
+            self._emitter = None
+            self._emitter_key = None
+            self._gpu = None
 
         w_dir, w_perp, w_ref = _wind_basis(data["wind"])
-        lo_g, hi_g, lo_s, hi_s, u_min, u_max, v_min, v_max = _rake_bounds(grid, subject_box, w_dir, w_perp)
-        u_emit = u_min - max(0.20, 3.0 * step_m)
-        vs = np.linspace(v_min - 0.06, v_max + 0.06, TRACER_ACROSS, dtype=np.float32)
-        z_lo = max(float(lo_s[2]) + 0.07, float(lo_g[2]) + 1.2 * step_m, 0.07)
-        z_hi = min(float(hi_s[2]) + 0.14, float(hi_g[2]) - 1.5 * step_m)
-        zs = np.linspace(z_lo, max(z_hi, z_lo + 0.08), TRACER_HEIGHT, dtype=np.float32)
-        x_g, y_g, z_g = self._coords
-        wx = lo_g[0] + (x_g + 0.5) * step_m
-        wy = lo_g[1] + (y_g + 0.5) * step_m
-        wz = lo_g[2] + (z_g + 0.5) * step_m
-        r2 = max(0.065, 1.3 * step_m) ** 2
-        emitter = np.zeros(shape, np.float32)
-        for z in zs:
-            for v in vs:
-                p = u_emit * w_dir + v * w_perp + np.array((0., 0., float(z)), np.float32)
-                p = np.clip(p, lo_g + 0.75 * step_m, hi_g - 0.75 * step_m)
-                d2 = (wx - p[0]) ** 2 + (wy - p[1]) ** 2 + (wz - p[2]) ** 2
-                emitter = np.maximum(emitter, np.exp(-d2 / (0.65 * r2)).astype(np.float32))
-        emitter = np.where((emitter > 0.12) & air, emitter, 0.0)
+        key = (shape, round(float(w_dir[0]), 3), round(float(w_dir[1]), 3))
+        if self._emitter is None or self._emitter_key != key:
+            self._emitter, self._u_min, self._u_max, self._n_cav = self._build_emitter(
+                grid, air, subject_box, w_dir, w_perp)
+            self._emitter_key = key
+            self.last_frame = None
+            if self.field is not None:
+                self.field.fill(0.0)
+            if self._gpu is not None:
+                self._gpu.reset()
 
         if self.last_frame is None or frame <= self.last_frame:
-            span_u = max(u_max - u_min + 0.8, 1.2)
-            dt_sim = min(1.8, 1.15 * span_u / max(w_ref, 0.5))
+            span_u = max(self._u_max - self._u_min + 0.8, 1.2)
+            dt_sim = min(2.2, 1.25 * span_u / max(w_ref, 0.5))
         else:
             dt_sim = min((frame - self.last_frame) / max(fps, 1.0), 1.5)
         self.last_frame = frame
 
         max_v = max(float(np.linalg.norm(vel_air, axis=-1).max()), w_ref, 0.5)
-        n_sub = max(1, min(18, int(math.ceil(max_v * dt_sim / (1.15 * step_m)))))
+        n_sub = max(1, min(24, int(math.ceil(max_v * dt_sim / (1.15 * step_m)))))
         sub_dt = dt_sim / n_sub
-        scale = np.float32(sub_dt / step_m)
-        bx = x_g - vel_air[..., 0] * scale
-        by = y_g - vel_air[..., 1] * scale
-        bz = z_g - vel_air[..., 2] * scale
-        fx = x_g + vel_air[..., 0] * scale
-        fy = y_g + vel_air[..., 1] * scale
-        fz = z_g + vel_air[..., 2] * scale
-        oob = (bx < 0.) | (bx > nx - 1.) | (by < 0.) | (by > ny - 1.) | (bz < 0.) | (bz > nz - 1.)
-        f = self.field
-        for _ in range(n_sub):
-            f = np.maximum(f, emitter)
-            phi_hat = _sample_trilinear(f, bx, by, bz)
-            phi_back = _sample_trilinear(phi_hat, fx, fy, fz)
-            adv = np.clip(phi_hat + np.float32(0.45) * (f - phi_back), np.float32(0.0), np.float32(1.0))
-            f = np.where(air & ~oob, adv * np.float32(0.997), np.float32(0.0))
-        f = np.where(air, np.maximum(f, emitter), np.float32(0.0))
+        scale = float(sub_dt / step_m)
+
+        backend = "CPU"
+        if NVIDIA:
+            from nvidia import TracerGPU
+            if self._gpu is None or self._gpu.shape != shape:
+                self._gpu = TracerGPU(shape)
+            f = self._gpu.step(vel_air, air, self._emitter, key, n_sub, scale)
+            backend = "GPU"
+        else:
+            x_g, y_g, z_g = self._coords
+            s32 = np.float32(scale)
+            bx = x_g - vel_air[..., 0] * s32
+            by = y_g - vel_air[..., 1] * s32
+            bz = z_g - vel_air[..., 2] * s32
+            fx = x_g + vel_air[..., 0] * s32
+            fy = y_g + vel_air[..., 1] * s32
+            fz = z_g + vel_air[..., 2] * s32
+            oob = (bx < 0.) | (bx > nx - 1.) | (by < 0.) | (by > ny - 1.) | (bz < 0.) | (bz > nz - 1.)
+            f = self.field
+            emitter = self._emitter
+            for _ in range(n_sub):
+                f = np.maximum(f, emitter)
+                phi_hat = _sample_trilinear(f, bx, by, bz)
+                phi_back = _sample_trilinear(phi_hat, fx, fy, fz)
+                adv = np.clip(phi_hat + np.float32(0.45) * (f - phi_back), np.float32(0.0), np.float32(1.0))
+                f = np.where(air & ~oob, adv * np.float32(0.997), np.float32(0.0))
+            f = np.where(air, np.maximum(f, emitter), np.float32(0.0))
         self.field = f
-        print(f"Wind smoke tracer: {n_sub} substeps ({dt_sim:.2f} s sim), peak {float(f.max()):.2f} "
-              f"in {time.perf_counter() - clock:.3f} s", flush=True)
+        print(f"Wind smoke tracer ({backend}): {n_sub} substeps ({dt_sim:.2f} s sim, {self._n_cav} cavity), "
+              f"peak {float(f.max()):.2f} in {time.perf_counter() - clock:.3f} s", flush=True)
         return f
 
-
-
 class View:
-    def __init__(self, config: Config):
+    def __init__(self, config: Config, view_azimuth: float = VIEW_AZIMUTH,
+                 view_elevation: float = VIEW_ELEVATION):
         self.window = bpy.context.window_manager.windows[0]
         self.area = next(a for a in self.window.screen.areas if a.type == "VIEW_3D")
         self.region = next(r for r in self.area.regions if r.type == "WINDOW")
@@ -2134,6 +2310,8 @@ class View:
         self.bodies = []
         self.glowing = set()
         self.subject_box = None
+        self.view_azimuth = float(view_azimuth)
+        self.view_elevation = float(view_elevation)
         self.streamlines = None
         self.smoke_tracer = None
 
@@ -2227,7 +2405,7 @@ class View:
         region.view_perspective = "PERSP"
         region.view_location = Vector(center.tolist())
         region.view_distance = VIEW_MARGIN * radius / math.sin(half)
-        region.view_rotation = Euler((math.radians(VIEW_ELEVATION), 0., math.radians(VIEW_AZIMUTH)),
+        region.view_rotation = Euler((math.radians(self.view_elevation), 0., math.radians(self.view_azimuth)),
                                      "XYZ").to_quaternion()
         self.area.tag_redraw()
 
@@ -2243,7 +2421,7 @@ class View:
         hi_framed[2] += SUBJECT_HEADROOM * max(float(span[0]), float(span[1]))
         center_m = (lo_m + hi_m) * HALF
         center_m[2] = lo_m[2] + span[2] * SUBJECT_AIM
-        rot_e = Euler((math.radians(VIEW_ELEVATION), 0., math.radians(VIEW_AZIMUTH)), "XYZ")
+        rot_e = Euler((math.radians(self.view_elevation), 0., math.radians(self.view_azimuth)), "XYZ")
         rot_m = np.array(rot_e.to_matrix(), float)
         corners = np.array([(x, y, z) for x in (lo_m[0], hi_framed[0])
                             for y in (lo_m[1], hi_framed[1])
@@ -2452,11 +2630,14 @@ class Application:
         for number, path in args.shot_at:
             self.shots.setdefault(int(number), []).append(Path(path))
         self.calm = args.calm
+        self.wind_speed = 0. if args.calm else float(args.wind_speed)
+        self.wind_angle = float(args.wind_angle) % 360.
         self.wind_streamlines = bool(args.wind_streamlines)
         self.wind_smoke = bool(args.wind_smoke)
         self.last_data = None
         self.config = Config(cell_mm=args.cell, ambient_c=AIR_AMBIENT_C)
-        scene, variant = bodies_scene(args.mesh, self.config, args.material, args.temperature), ""
+        scene, variant = bodies_scene(args.mesh, self.config, args.material, args.temperature,
+                                      self.wind_speed, self.wind_angle), ""
         SCENES[scene.name] = scene
         self.last = self.config.end_frame
         if args.stop_at:
@@ -2466,7 +2647,9 @@ class Application:
         world.frame_start, world.frame_end = 1, self.config.end_frame
         world.frame_set(1)
         world.unit_settings.system = "METRIC"
-        self.view = View(self.config)
+        az = VIEW_AZIMUTH if args.view_azimuth is None else float(args.view_azimuth)
+        el = VIEW_ELEVATION if args.view_elevation is None else float(args.view_elevation)
+        self.view = View(self.config, view_azimuth=az, view_elevation=el)
         with self.view.context():
             self.view.load(scene)
             self.choose(scene, variant)
@@ -2647,6 +2830,17 @@ class Application:
             return
         self.solve_slice()
 
+    def set_wind_angle(self, angle_deg: float) -> None:
+        self.wind_angle = float(angle_deg) % 360.
+        keys = () if self.calm else make_wind_keys(self.wind_speed, self.wind_angle)
+        self.spec = replace(self.spec, wind=keys)
+        solver = getattr(self, "solver", None)
+        if solver is not None:
+            solver.wind = keys
+        if self.view.smoke_tracer is not None:
+            self.view.smoke_tracer.reset()
+        self.view.ui.tag_redraw()
+
     def refresh_wind_viz(self) -> None:
         if self.last_data is not None and getattr(self, "grid", None) is not None:
             with self.view.context():
@@ -2708,6 +2902,16 @@ class ToggleWindViz(bpy.types.Operator):
         return {"FINISHED"}
 
 
+class SetWindDirection(bpy.types.Operator):
+    bl_idname = "forgecad.set_wind_direction"
+    bl_label = "Rotate wind direction"
+    delta: bpy.props.FloatProperty(default=45.)
+
+    def execute(self, context):
+        APP.set_wind_angle(APP.wind_angle + self.delta)
+        return {"FINISHED"}
+
+
 class Sidebar(bpy.types.Panel):
     bl_idname = "VIEW3D_PT_forgecad"
     bl_label = "Simulation"
@@ -2734,7 +2938,16 @@ class Sidebar(bpy.types.Panel):
         op_s.mode = "streamlines"
         op_m = box.operator(ToggleWindViz.bl_idname, text="Smoke Tracer",
                             depress=APP.wind_smoke, icon="VOLUME_DATA")
-        op_m.mode = "smoke" 
+        op_m.mode = "smoke"
+        if not APP.calm and APP.wind_speed > 0.:
+            box.label(text=f"Wind {APP.wind_speed:.1f} m/s @ {APP.wind_angle:.0f} deg")
+            row = box.row(align=True)
+            op_l = row.operator(SetWindDirection.bl_idname, text="-45")
+            op_l.delta = -45.
+            op_f = row.operator(SetWindDirection.bl_idname, text="180")
+            op_f.delta = 180.
+            op_r = row.operator(SetWindDirection.bl_idname, text="+45")
+            op_r.delta = 45.
 
 
 def dock_window() -> bool:
@@ -2815,6 +3028,14 @@ def arguments() -> argparse.Namespace:
                         help="Show 3D wind streamlines through the live velocity field")
     parser.add_argument("--wind-smoke", action="store_true",
                         help="Inject upwind wind smoke tracer ribbons into the air volume")
+    parser.add_argument("--wind-angle", type=float, default=0.,
+                        help="Wind azimuth in degrees (0=+X, 90=+Y, 180=-X into forge mouth)")
+    parser.add_argument("--wind-speed", type=float, default=2.4,
+                        help="Wind speed in m/s (default 2.4)")
+    parser.add_argument("--view-azimuth", type=float, default=None,
+                        help="Optional viewport camera azimuth in degrees")
+    parser.add_argument("--view-elevation", type=float, default=None,
+                        help="Optional viewport camera elevation in degrees")
     parser.add_argument("--shot", type=Path)
     parser.add_argument("--shot-at", nargs=2, action="append", default=[], metavar=("FRAME", "PATH"))
     parser.add_argument("--stop-at", type=int)
@@ -2835,5 +3056,9 @@ def arguments() -> argparse.Namespace:
         parser.error("Cell size must be positive, finite, and finer than 400 mm")
     if args.wall is not None and (args.wall <= 0. or not math.isfinite(args.wall)):
         parser.error("Wall-clock limit must be positive and finite")
+    if args.wind_speed < 0. or not math.isfinite(args.wind_speed):
+        parser.error("Wind speed must be non-negative and finite")
+    if not math.isfinite(args.wind_angle):
+        parser.error("Wind angle must be finite")
     return args
 

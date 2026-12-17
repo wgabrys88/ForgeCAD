@@ -731,3 +731,133 @@ def bind_geometry(grid: Grid):
     device.wall = wp.empty(grid.count, dtype=wp.vec3)
     device.port = wp.empty(grid.count, dtype=wp.vec3)
     return device
+
+
+@wp.func
+def _sample_scalar_trilinear(field: wp.array(dtype=float), px: float, py: float, pz: float,
+                             nx: int, ny: int, nz: int) -> float:
+    x = wp.clamp(px, 0.0, float(nx - 1) - 1.0e-4)
+    y = wp.clamp(py, 0.0, float(ny - 1) - 1.0e-4)
+    z = wp.clamp(pz, 0.0, float(nz - 1) - 1.0e-4)
+    x0 = int(wp.floor(x))
+    y0 = int(wp.floor(y))
+    z0 = int(wp.floor(z))
+    x1 = wp.min(x0 + 1, nx - 1)
+    y1 = wp.min(y0 + 1, ny - 1)
+    z1 = wp.min(z0 + 1, nz - 1)
+    fx = x - float(x0)
+    fy = y - float(y0)
+    fz = z - float(z0)
+    c000 = field[(z0 * ny + y0) * nx + x0]
+    c100 = field[(z0 * ny + y0) * nx + x1]
+    c010 = field[(z0 * ny + y1) * nx + x0]
+    c110 = field[(z0 * ny + y1) * nx + x1]
+    c001 = field[(z1 * ny + y0) * nx + x0]
+    c101 = field[(z1 * ny + y0) * nx + x1]
+    c011 = field[(z1 * ny + y1) * nx + x0]
+    c111 = field[(z1 * ny + y1) * nx + x1]
+    c00 = c000 * (1.0 - fx) + c100 * fx
+    c10 = c010 * (1.0 - fx) + c110 * fx
+    c01 = c001 * (1.0 - fx) + c101 * fx
+    c11 = c011 * (1.0 - fx) + c111 * fx
+    c0 = c00 * (1.0 - fy) + c10 * fy
+    c1 = c01 * (1.0 - fy) + c11 * fy
+    return c0 * (1.0 - fz) + c1 * fz
+
+
+@wp.kernel
+def _tracer_inject(src: wp.array(dtype=float), emitter: wp.array(dtype=float),
+                   dst: wp.array(dtype=float)):
+    i = wp.tid()
+    dst[i] = wp.max(src[i], emitter[i])
+
+
+@wp.kernel
+def _tracer_semi_lagrangian(src: wp.array(dtype=float), vel: wp.array(dtype=wp.vec3),
+                            scale: float, nx: int, ny: int, nz: int,
+                            phi_hat: wp.array(dtype=float)):
+    i = wp.tid()
+    x = i % nx
+    y = (i // nx) % ny
+    z = i // (nx * ny)
+    v = vel[i]
+    bx = float(x) - v[0] * scale
+    by = float(y) - v[1] * scale
+    bz = float(z) - v[2] * scale
+    phi_hat[i] = _sample_scalar_trilinear(src, bx, by, bz, nx, ny, nz)
+
+
+@wp.kernel
+def _tracer_maccormack(src: wp.array(dtype=float), phi_hat: wp.array(dtype=float),
+                       vel: wp.array(dtype=wp.vec3), air: wp.array(dtype=int),
+                       scale: float, nx: int, ny: int, nz: int,
+                       dst: wp.array(dtype=float)):
+    i = wp.tid()
+    if air[i] == 0:
+        dst[i] = 0.0
+        return
+    x = i % nx
+    y = (i // nx) % ny
+    z = i // (nx * ny)
+    v = vel[i]
+    bx = float(x) - v[0] * scale
+    by = float(y) - v[1] * scale
+    bz = float(z) - v[2] * scale
+    if (bx < 0.0 or bx > float(nx - 1) or by < 0.0 or by > float(ny - 1)
+            or bz < 0.0 or bz > float(nz - 1)):
+        dst[i] = 0.0
+        return
+    fx = float(x) + v[0] * scale
+    fy = float(y) + v[1] * scale
+    fz = float(z) + v[2] * scale
+    phi_back = _sample_scalar_trilinear(phi_hat, fx, fy, fz, nx, ny, nz)
+    adv = wp.clamp(phi_hat[i] + 0.45 * (src[i] - phi_back), 0.0, 1.0)
+    dst[i] = adv * 0.997
+
+
+@wp.kernel
+def _tracer_finish(src: wp.array(dtype=float), emitter: wp.array(dtype=float),
+                   air: wp.array(dtype=int), dst: wp.array(dtype=float)):
+    i = wp.tid()
+    dst[i] = wp.max(src[i], emitter[i]) if air[i] != 0 else 0.0
+
+
+class TracerGPU:
+    """CUDA/Warp MacCormack smoke tracer advection for high-resolution grids."""
+
+    def __init__(self, shape: tuple[int, int, int]):
+        self.shape = shape
+        nz, ny, nx = shape
+        self.n = nx * ny * nz
+        self.f = wp.zeros(self.n, dtype=float, device="cuda:0")
+        self.f_inj = wp.empty(self.n, dtype=float, device="cuda:0")
+        self.phi_hat = wp.empty(self.n, dtype=float, device="cuda:0")
+        self.f_next = wp.empty(self.n, dtype=float, device="cuda:0")
+        self.emitter = wp.empty(self.n, dtype=float, device="cuda:0")
+        self.vel = wp.empty(self.n, dtype=wp.vec3, device="cuda:0")
+        self.air = wp.empty(self.n, dtype=int, device="cuda:0")
+        self._emitter_key = None
+
+    def reset(self):
+        self.f.zero_()
+        self._emitter_key = None
+
+    def step(self, vel_air: np.ndarray, air: np.ndarray, emitter: np.ndarray,
+             emitter_key, n_sub: int, scale: float) -> np.ndarray:
+        nz, ny, nx = self.shape
+        self.vel.assign(np.ascontiguousarray(vel_air, dtype=np.float32).reshape(self.n, 3))
+        self.air.assign(np.ascontiguousarray(air, dtype=np.int32).ravel())
+        if emitter_key != self._emitter_key:
+            self.emitter.assign(np.ascontiguousarray(emitter, dtype=np.float32).ravel())
+            self._emitter_key = emitter_key
+        for _ in range(n_sub):
+            wp.launch(_tracer_inject, self.n, [self.f, self.emitter, self.f_inj], device="cuda:0")
+            wp.launch(_tracer_semi_lagrangian, self.n,
+                      [self.f_inj, self.vel, scale, nx, ny, nz, self.phi_hat], device="cuda:0")
+            wp.launch(_tracer_maccormack, self.n,
+                      [self.f_inj, self.phi_hat, self.vel, self.air, scale, nx, ny, nz, self.f_next],
+                      device="cuda:0")
+            self.f, self.f_next = self.f_next, self.f
+        wp.launch(_tracer_finish, self.n, [self.f, self.emitter, self.air, self.f_next], device="cuda:0")
+        self.f, self.f_next = self.f_next, self.f
+        return self.f.numpy().reshape(self.shape)

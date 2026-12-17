@@ -58,7 +58,7 @@ POSITIVITY = 0.999
 HALF = 0.5
 SHEAR_WEIGHT = 2.
 FOUR = 4.
-STEFAN = 5.6703744e-8
+STEFAN = 5.670374419e-8
 VISC_REF = 1.716e-5
 VISC_T0 = 273.
 VISC_EXP = 1.5
@@ -100,7 +100,8 @@ EARTH_MOISTURE = 0.30
 AIR_AMBIENT_C = 14.
 # Wind keys are (time in seconds, speed in m/s, azimuth in degrees).
 # The first key is at time 0 and the last key is at a positive time. Wind is the air.
-AIR_WIND: tuple[XYZ, ...] = ((0., 2.6, 30.), (8., 3.4, 55.), (16., 2.2, 18.))
+# Azimuth 0 blows toward +X. This is a light wind from that one side.
+AIR_WIND: tuple[XYZ, ...] = ((0., 2.4, 0.), (30., 2.4, 0.))
 SHOT_WIDTH = 1600
 SHOT_HEIGHT = 900
 MESH_MARGIN_MM: XYZ = (400., 400., 400.)
@@ -110,6 +111,7 @@ VAPOR_LAYER = 0.011
 COURSED = "coursed"
 GRAIN = "grain"
 SOIL = "soil"
+METAL = "metal"
 SOIL_DARK = (0.22, 0.12, 0.05)
 SOIL_LIGHT = (0.40, 0.24, 0.10)
 SOIL_SCALE = 0.55
@@ -170,7 +172,7 @@ GEOM_STRIDE = 8
 GAS_STRIDE = 4
 VEL_STRIDE = 4
 WEIGHT_PACKS = (Q + 3) // 4
-DOMAIN_FLOATS = 13 * 4 + Q * 4 + WEIGHT_PACKS * 4 + MAX_MATERIALS * 8
+DOMAIN_FLOATS = 13 * 4 + Q * 4 + WEIGHT_PACKS * 4 + MAX_MATERIALS * 12
 S_SOLID, S_FUEL, S_VAPOR, S_RADIATION = 0, 1, 2, 3
 S_GT, S_GK, S_GCP = 4, 5, 6
 S_ST, S_SK, S_SCP = 7, 8, 9
@@ -210,8 +212,9 @@ class Config:
     oxygen: float = 0.2314
     heat_per_oxygen: float = 12_298_000.
     diffusivity: float = 2.e-5
-    air_cp: Curve = ((20, 1006), (500, 1093), (1000, 1185), (1500, 1235),
-                     (2000, 1265), (2500, 1286))
+    # Wolfram ThermodynamicData["Air", "IsobaricHeatCapacity"], knots in Celsius.
+    air_cp: Curve = ((14., 1006.37), (226.85, 1029.87), (526.85, 1098.69),
+                     (726.85, 1140.95), (1026.85, 1187.83), (1326.85, 1219.11))
     oxidation_rate: float = 240.
     gas_ignition_c: float = 376.85
     gas_hot_c: float = 826.85
@@ -329,31 +332,77 @@ class Scene:
         raise ValueError(f"Unknown variant {name!r} in {self.name}")
 
 
-# Example scene. These dimensions use the registered mesh's coordinate system.
+def forge_materials(ambient: float) -> tuple[Material, ...]:
+    """Published properties. Emissivity is what lets a surface glow and trade radiation.
 
-def stock_materials(ambient: float) -> tuple[Material, ...]:
-    """Wolfram values only. Emissivity is unknown, so it stays 0 and radiation is off."""
+    Carbon density and heat capacity, and iron's density, heat capacity, and conductivity,
+    are ElementData. Charcoal's energy content and autoignition are the Wolfram fuel values.
+    Air heat capacity is ThermodynamicData. A lump conducts at 0.084 W/m/K, not as crystal
+    carbon. Emissivities are the tabulated totals: soot and carbon black 0.95, fireclay
+    brick 0.75, oxidized steel 0.79. Brick and steel do not burn. Charcoal does, once it
+    is above autoignition.
+    """
+    # ElementData carbon is the crystal. A lump is mostly pores, so oxygen can enter.
+    charcoal_void = 0.80
     return (
-        Material("Concrete", 2370., ((ambient, 1000.),), ((ambient, 0.4),),
-                 (0.62, 0.60, 0.56), 0.86, emissivity=0., finish=COURSED),
-        Material("Wood", 630., ((ambient, 390.),), ((ambient, 0.14),),
-                 (0.45, 0.28, 0.12), 0.72, emissivity=0., finish=GRAIN),
-        Material("Charcoal", 305., ((ambient, 1000.),), ((ambient, 0.2),),
-                 (0.12, 0.10, 0.09), 0.9, emissivity=0., heating_value=26_400_000.),
+        Material("Soil", EARTH_DENSITY, ((ambient, EARTH_CP),), ((ambient, EARTH_CONDUCTIVITY),),
+                 EARTH_COLOR, EARTH_ROUGHNESS, emissivity=EARTH_EMISSIVITY,
+                 grain_mm=EARTH_GRAIN_MM, finish=SOIL),
+        Material("Firebrick", 2100., ((ambient, 960.),), ((ambient, 1.15),),
+                 (0.62, 0.30, 0.18), 0.88, emissivity=0.75, grain_mm=6., finish=COURSED),
+        Material("Charcoal", 2260., ((25., 710.),), ((25., 0.084),),
+                 (0.12, 0.10, 0.09), 0.92, emissivity=0.95, grain_mm=8.,
+                 void=charcoal_void, particle_mm=10., heating_value=26_400_000.,
+                 ignition_c=485., hot_c=900., rate=1.5, finish=GRAIN),
+        Material("Steel", 7874., ((25., 449.),), ((25., 80.),),
+                 (0.32, 0.30, 0.28), 0.48, metallic=1., emissivity=0.79, finish=METAL),
     )
 
 
-def mesh_scene(path: Path, config: Config, material: str, initial_c: float = 18.) -> Scene:
-    """One OBJ on a concrete ground. The mesh is the only solid."""
-    names = {row.name for row in stock_materials(config.ambient_c)}
-    if material not in names:
-        raise ValueError(f"Unknown material {material}")
+def parse_body(token: str) -> tuple[str, float, str, str]:
+    """Material@celsius@name or Material@celsius@name@fixedto."""
+    parts = token.split("@")
+    if len(parts) not in (3, 4) or any(not part for part in parts):
+        raise ValueError(
+            f"Object {token!r} must be Material@celsius@name or Material@celsius@name@fixedto")
+    material, raw, name = parts[0], parts[1], parts[2]
+    parent = parts[3] if len(parts) == 4 else ""
+    try:
+        temperature = float(raw)
+    except ValueError as error:
+        raise ValueError(f"Temperature in {token!r} is not a number") from error
+    if not math.isfinite(temperature):
+        raise ValueError(f"Temperature in {token!r} is not finite")
+    return material, temperature, name, parent
+
+
+def body_tokens(path: Path) -> list[str]:
+    tokens = [line[2:].strip() for line in path.read_text(encoding="utf-8").splitlines()
+              if line.startswith("o ")]
+    if not tokens:
+        raise ValueError(f"{path.name} has no objects")
+    return tokens
+
+
+def bodies_scene(path: Path, config: Config) -> Scene:
+    """Every OBJ object is its own body, material, and temperature."""
+    materials = forge_materials(config.ambient_c)
+    known = {row.name for row in materials}
     relative = path.resolve().relative_to(ROOT).as_posix()
-    body = Item(Path(relative).stem, material, (0., 0., 0.), (0., 0., 0.), Shape.MESH,
-                initial_c=initial_c, file=relative)
-    ground = Environment("", "Concrete", terrain=True, initial_c=22.)
-    return Scene(path.stem, ground, stock_materials(config.ambient_c), (body,), (), (),
-                 AIR_WIND, (), DEFAULT_SUN)
+    specs = [parse_body(token) for token in body_tokens(path)]
+    names = [name for _material, _temperature, name, _parent in specs]
+    if len(names) != len(set(names)):
+        raise ValueError(f"Body names in {path.name} must be unique")
+    items = []
+    for material, temperature, name, parent in specs:
+        if material not in known:
+            raise ValueError(f"Unknown material {material} on {name}")
+        if parent and parent not in names:
+            raise ValueError(f"{name} is fixed to unknown body {parent}")
+        items.append(Item(name, material, (0., 0., 0.), (0., 0., 0.), Shape.MESH,
+                          initial_c=temperature, fixed_to=parent, file=relative))
+    ground = Environment("", "Soil", terrain=True, initial_c=config.ambient_c)
+    return Scene(path.stem, ground, materials, tuple(items), (), (), AIR_WIND, (), DEFAULT_SUN)
 
 
 SCENES: dict[str, Scene] = {}
@@ -1020,23 +1069,10 @@ def channel_mesh(item: Item, mesh: bpy.types.Mesh):
         polygon.use_smooth = polygon.index % (2 * len(points)) >= 2
 
 
-def imported_mesh(item: Item) -> tuple[bpy.types.Mesh, float]:
-    path = project(item.file)
-    before = set(bpy.data.objects)
-    bpy.ops.wm.obj_import(filepath=str(path), forward_axis="Y", up_axis="Z")
-    added = [obj for obj in bpy.data.objects if obj not in before]
-    added = [obj for obj in added if obj.type == "MESH"]
-    if not added:
-        raise ValueError(f"No mesh in {path.name}")
-    for obj in list(bpy.context.view_layer.objects):
-        obj.select_set(False)
-    for obj in added:
-        obj.select_set(True)
-    bpy.context.view_layer.objects.active = added[0]
-    if len(added) > 1:
-        bpy.ops.object.join()
-    mesh = bpy.context.view_layer.objects.active.data
-    mesh.use_fake_user = True
+_NAMED_MESHES: dict[str, dict[str, tuple[bpy.types.Mesh, float]]] = {}
+
+
+def _closed_volume(mesh: bpy.types.Mesh, label: str) -> float:
     bm = bmesh.new()
     bm.from_mesh(mesh)
     bm.normal_update()
@@ -1050,14 +1086,41 @@ def imported_mesh(item: Item) -> tuple[bpy.types.Mesh, float]:
     bm.free()
     mesh.update()
     if volume <= 0. or not math.isfinite(volume):
-        raise ValueError(f"Non-positive volume for {path.name}")
-    bpy.data.objects.remove(bpy.context.view_layer.objects.active, do_unlink=True)
-    return mesh, volume
+        raise ValueError(f"Non-positive volume for {label}")
+    return volume
+
+
+def import_named_meshes(path: Path) -> dict[str, tuple[bpy.types.Mesh, float]]:
+    """One mesh per OBJ object. Objects stay separate bodies."""
+    key = str(path.resolve())
+    cached = _NAMED_MESHES.get(key)
+    if cached is not None:
+        return cached
+    before = set(bpy.data.objects)
+    bpy.ops.wm.obj_import(filepath=str(path), forward_axis="Y", up_axis="Z")
+    added = [obj for obj in bpy.data.objects if obj not in before and obj.type == "MESH"]
+    if not added:
+        raise ValueError(f"No mesh in {path.name}")
+    found = {}
+    for obj in added:
+        _material, _temperature, name, _parent = parse_body(obj.name)
+        if name in found:
+            raise ValueError(f"Duplicate body {name} in {path.name}")
+        mesh = obj.data
+        mesh.use_fake_user = True
+        found[name] = (mesh, _closed_volume(mesh, name))
+    for obj in added:
+        bpy.data.objects.remove(obj, do_unlink=True)
+    _NAMED_MESHES[key] = found
+    return found
 
 
 def body_mesh(item: Item) -> tuple[bpy.types.Mesh, float]:
     if item.shape == Shape.MESH:
-        return imported_mesh(item)
+        meshes = import_named_meshes(project(item.file))
+        if item.name not in meshes:
+            raise ValueError(f"No object for {item.name}")
+        return meshes[item.name]
     mesh = bpy.data.meshes.new(item.name)
     bm = bmesh.new()
     match item.shape:
@@ -1328,6 +1391,15 @@ def coursed_surface(nodes: Nodes, data: Material, output) -> None:
     nodes.wire(mix, "Shader", output, "Surface")
 
 
+def metal_surface(nodes: Nodes, data: Material, output) -> None:
+    bsdf = nodes.node("ShaderNodeBsdfPrincipled", Roughness=data.roughness, Metallic=data.metallic)
+    nodes.wire(bsdf, "BSDF", output, "Surface")
+    bsdf.inputs["Base Color"].default_value = rgba(data.color)
+    color, strength = incandescence(nodes, data.emissivity)
+    nodes.wire(color, "Color", bsdf, "Emission Color")
+    nodes.wire(strength, 0, bsdf, "Emission Strength")
+
+
 def surface_material(data: Material) -> bpy.types.Material:
     material = bpy.data.materials.new(data.name)
     material.use_nodes = True
@@ -1338,6 +1410,8 @@ def surface_material(data: Material) -> bpy.types.Material:
         coursed_surface(nodes, data, output)
     elif data.finish == SOIL:
         soil_surface(nodes, data, output)
+    elif data.finish == METAL:
+        metal_surface(nodes, data, output)
     else:
         grain_surface(nodes, data, output)
     return material
@@ -1719,7 +1793,7 @@ class Application:
             self.shots.setdefault(int(number), []).append(Path(path))
         self.calm = args.calm
         self.config = Config(cell_mm=args.cell, ambient_c=AIR_AMBIENT_C)
-        scene, variant = mesh_scene(args.mesh, self.config, args.material, args.temperature), ""
+        scene, variant = bodies_scene(args.mesh, self.config), ""
         SCENES[scene.name] = scene
         self.last = self.config.end_frame
         if args.stop_at:
@@ -1747,20 +1821,47 @@ class Application:
             self.view.build_earth(self.items)
 
     def seat_imported(self, items: tuple[Item, ...]) -> tuple[Item, ...]:
+        """One shift for the whole assembly, so bodies keep their places beside each other."""
+        boxes = [local for local in self.view.local_bounds if local is not None]
+        if not boxes:
+            return items
+        lo = np.min([box[0] for box in boxes], axis=0)
+        hi = np.max([box[1] for box in boxes], axis=0)
+        mid = (lo + hi) * HALF
+        offset = (float(-mid[0]), float(-mid[1]), float(-lo[2] + SEAT_CLEARANCE_MM))
         seated = []
         for item, local in zip(items, self.view.local_bounds):
             if local is None:
                 seated.append(item)
                 continue
-            lo, hi = local
-            mid = (lo + hi) * HALF
-            position = (float(-mid[0]), float(-mid[1]), float(-lo[2] + SEAT_CLEARANCE_MM))
-            seated.append(replace(item, position=position))
-            print(f"Seated {item.name} at {position[0]:.1f} {position[1]:.1f} {position[2]:.1f} mm",
-                  flush=True)
+            seated.append(replace(item, position=offset))
+            print(f"Seated {item.name} {item.material} {item.initial_c:.0f} C "
+                  f"at {offset[0]:.1f} {offset[1]:.1f} {offset[2]:.1f} mm", flush=True)
         for item, obj in zip(seated, self.view.bodies):
             place(obj, rest(item))
         return tuple(seated)
+
+    def report_heat(self, data: Arrays) -> None:
+        surface = np.asarray(data["surface"], float) - K0
+        parts = []
+        ignition = None
+        tables = self.solver.tables
+        owner = np.asarray(data["owner"])
+        for index, item in enumerate(self.items):
+            if item.material != "Charcoal":
+                continue
+            cells = owner == index
+            if not np.any(cells):
+                continue
+            temps = surface[cells]
+            parts.append(f"{item.name} mean {float(np.mean(temps)):.2f} max {float(np.max(temps)):.1f} C")
+            ignition = tables.rows[tables.ids[item.material]].ignition_c
+        if not parts:
+            return
+        text = "  ".join(parts)
+        if ignition is not None:
+            text += f"  ignition {ignition:.0f} C"
+        print(text, flush=True)
 
 
     def start(self):
@@ -1824,7 +1925,9 @@ class Application:
         if (not bpy.app.background and hasattr(self, "_draw_from")
                 and time.perf_counter() - self._draw_from < TRACE_SHOW_S):
             if not self._shown:
-                self.view.present(self.grid, self.solver.snapshot(self.frame))
+                data = self.solver.snapshot(self.frame)
+                self.view.present(self.grid, data)
+                self.report_heat(data)
                 self._shown = True
             self.view.pause_trace(False)
             self.view.area.tag_redraw()
@@ -1845,6 +1948,7 @@ class Application:
         self._continued = True
         data = self.solver.snapshot(self.frame)
         self.view.present(self.grid, data)
+        self.report_heat(data)
         bpy.context.scene.frame_current = min(self.frame, self.config.end_frame)
         for number in [n for n in self.shots if n <= self.frame]:
             for path in self.shots.pop(number):
@@ -1976,8 +2080,6 @@ def arguments() -> argparse.Namespace:
     parser.add_argument("--shot-at", nargs=2, action="append", default=[], metavar=("FRAME", "PATH"))
     parser.add_argument("--stop-at", type=int)
     parser.add_argument("--wall", type=float, metavar="SECONDS")
-    parser.add_argument("--material", default="Concrete")
-    parser.add_argument("--temperature", type=float, default=18.)
     args = parser.parse_args(sys.argv[sys.argv.index("--") + 1:])
     if not args.target:
         parser.error("Pass an OBJ file")
@@ -1992,7 +2094,5 @@ def arguments() -> argparse.Namespace:
         parser.error("Cell size must be positive, finite, and finer than 400 mm")
     if args.wall is not None and (args.wall <= 0. or not math.isfinite(args.wall)):
         parser.error("Wall-clock limit must be positive and finite")
-    if not math.isfinite(args.temperature):
-        parser.error("Temperature must be finite")
     return args
 

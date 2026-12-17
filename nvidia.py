@@ -37,6 +37,7 @@ class Substance:
     surface: wp.array(dtype=wp.vec2)  # emissivity, characteristic length
     chemistry: wp.array(dtype=wp.vec4)  # ignition, inverse range, rate, volatile share
     soot: wp.array(dtype=float)
+    pore: wp.array(dtype=float)  # void fraction of a cell the solid actually fills
 
 
 @wp.struct
@@ -289,6 +290,10 @@ def radiate(d: Domain, geom: Geometry, db: Substance, s: Fields):
         return
     x = coord(i, d.n)
     e = db.surface[geom.material[i]][0]
+    # A zero emissivity exchanges nothing. Leaving the division unevaluated keeps it finite.
+    if e <= 0.0:
+        s.radiation[i] = 0.0
+        return
     local = fourth(s.solid_props[i][0])
     flux = float(0.0)
     for q in range(1, 7):
@@ -305,10 +310,13 @@ def radiate(d: Domain, geom: Geometry, db: Substance, s: Fields):
             eff = e * (1.0 - geom.porosity[i])
             if j >= 0:
                 other = db.surface[geom.material[j]][0]
-                eff = (1.0 - wp.max(geom.porosity[i], geom.porosity[j])) / (1.0 / e + 1.0 / other - 1.0)
                 remote = fourth(s.solid_props[j][0])
+                if other > 0.0:
+                    eff = (1.0 - wp.max(geom.porosity[i], geom.porosity[j])) / (1.0 / e + 1.0 / other - 1.0)
+                else:
+                    eff = 0.0
             flux += eff * (remote - local)
-    s.radiation[i] = 5.6703744e-8 * flux / d.dx
+    s.radiation[i] = 5.670374419e-8 * flux / d.dx
 
 
 @wp.func
@@ -419,6 +427,10 @@ def exchange(d: Domain, geom: Geometry, db: Substance, s: Fields, updated: wp.ar
         if float(s.fuel[i]) > 0.0 and p < 1.0:
             active = wp.clamp((body[0] - law[0]) * law[1], 0.0, 1.0)
             react = g[1] * (1.0 - wp.exp(-law[2] * active * d.dt))
+            # A grazed cell is mostly free air. Only this solid's own void takes part.
+            owned = db.pore[m]
+            if owned > 0.0 and p > owned:
+                react = react * (owned * (1.0 - p) / ((1.0 - owned) * p))
             consumed = wp.min(react, float(s.fuel[i]) * (1.0 - p) / p)
             s.fuel[i] = s.fuel[i] - wp.float64(consumed * p / (1.0 - p))
             released = consumed * (1.0 - law[3])
@@ -530,6 +542,7 @@ class Solver:
             bind(self.s.velocity, 3),
             bind(self.old_u, 3),
             bind(self.s.gas, 4),
+            bind(self.s.density, 1),
             bind(self.f, Q, True),
         ))
 
@@ -696,6 +709,7 @@ def bind_tables(tables: Tables):
     db.chemistry = wp.array([(m.ignition_c + K0, 1. / (m.hot_c - m.ignition_c) if m.rate else 0.,
                               m.rate, m.volatile_share) for m in tables.rows], dtype=wp.vec4)
     db.soot = wp.array([m.soot_yield for m in tables.rows], dtype=float)
+    db.pore = wp.array([m.void for m in tables.rows], dtype=float)
     return db
 
 

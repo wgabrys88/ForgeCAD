@@ -33,6 +33,7 @@ struct Domain {{
   vec4 weight[{WEIGHT_PACKS}];
   vec4 surface[{MAX_MATERIALS}];
   vec4 chemistry[{MAX_MATERIALS}];
+  vec4 pore[{MAX_MATERIALS}];
 }};
 """
 COMMON = (
@@ -399,7 +400,10 @@ void radiate_cell(int i) {
   ivec3 x = cell_of(i);
   int m = int(material[i] + 0.5);
   float e = domain.surface[m].x;
-  if (e == 0.0) return;
+  if (e <= 0.0) {
+    cell[i * STATE_STRIDE + S_RADIATION] = 0.0;
+    return;
+  }
   float local = fourth(cell[i * STATE_STRIDE + S_ST]);
   float flux = 0.0;
   for (int q = 1; q <= FACE_COUNT; q++) {
@@ -416,8 +420,11 @@ void radiate_cell(int i) {
       float eff = e * (1.0 - p);
       if (j >= 0) {
         float other = domain.surface[int(material[j] + 0.5)].x;
-        eff = (1.0 - max(p, porosity[j])) / (1.0 / e + 1.0 / other - 1.0);
         remote = fourth(cell[j * STATE_STRIDE + S_ST]);
+        if (other > 0.0)
+          eff = (1.0 - max(p, porosity[j])) / (1.0 / e + 1.0 / other - 1.0);
+        else
+          eff = 0.0;
       }
       flux += eff * (remote - local);
     }
@@ -618,6 +625,9 @@ void exchange_cell(int i, int step) {
     if (cell[i * STATE_STRIDE + S_FUEL] > 0.0 && p < 1.0) {
       float heated = clamp((body.x - law.x) * law.y, 0.0, 1.0);
       float react = g.y * (1.0 - exp(-law.z * heated * domain.timing.y));
+      float owned = domain.pore[m].x;
+      if (owned > 0.0 && p > owned)
+        react *= owned * (1.0 - p) / ((1.0 - owned) * p);
       float consumed = min(react, cell[i * STATE_STRIDE + S_FUEL] * (1.0 - p) / p);
       cell[i * STATE_STRIDE + S_FUEL] -= consumed * p / (1.0 - p);
       released = consumed * (1.0 - law.w);
@@ -840,14 +850,18 @@ class VulkanSolver:
             raise ValueError(f"Material table holds {MAX_MATERIALS} rows")
         surface = np.zeros((MAX_MATERIALS, 4), np.float32)
         chemistry = np.zeros((MAX_MATERIALS, 4), np.float32)
+        pore = np.zeros((MAX_MATERIALS, 4), np.float32)
         for index, material in enumerate(self.tables.rows):
             inverse = 1. / (material.hot_c - material.ignition_c) if material.rate else 0.
             surface[index] = (material.emissivity, material.particle_mm * MM,
                               material.soot_yield, float(self.tables.step[index]))
             chemistry[index] = (material.ignition_c + K0, inverse, material.rate, material.volatile_share)
+            pore[index, 0] = material.void
         for row in surface:
             vec(row)
         for row in chemistry:
+            vec(row)
+        for row in pore:
             vec(row)
         if cursor != DOMAIN_FLOATS:
             raise RuntimeError(f"Domain uniform is {cursor} floats, expected {DOMAIN_FLOATS}")

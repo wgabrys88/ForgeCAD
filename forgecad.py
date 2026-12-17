@@ -21,6 +21,8 @@ def main():
     engine.APP = app
     for ui_class in (engine.ChooseScene, engine.Playback, engine.Sidebar):
         bpy.utils.register_class(ui_class)
+    if not bpy.app.background:
+        bpy.app.timers.register(engine.open_panel, first_interval=.5)
     if app.args.start:
         with app.view.context():
             app.start()
@@ -31,8 +33,6 @@ def main():
         # A blocking loop never returns to the window, so the 3D view stays the
         # startup gray. The timer lets Blender draw between steps.
         bpy.app.timers.register(app.timer, first_interval=0.)
-        return
-    bpy.app.timers.register(engine.open_panel, first_interval=.5)
 
 
 main()

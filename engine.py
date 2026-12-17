@@ -98,6 +98,7 @@ EARTH_HEATING_VALUE = 0.
 EARTH_BURN_RATE = 0.
 EARTH_MOISTURE = 0.30
 AIR_AMBIENT_C = 14.
+DEFAULT_MATERIAL = "Firebrick"
 EEVEE_VOLUME_TILE = "2"
 EEVEE_VOLUME_SAMPLES = 128
 EEVEE_VOLUME_END_M = 40.
@@ -149,15 +150,15 @@ PLANCK_SLOPE = -22135.
 INCANDESCENT_GAIN = 1.4e9
 # Altitude in degrees, azimuth in degrees, irradiance in W/m^2.
 DEFAULT_SUN = (38., 196., 5.)
-SUN_DISC_DEG = 0.53
-SKY_STRENGTH = 0.045
-SKY_VIEW = 0.85
+# The sky sets only the look; no solver reads it. Light comes from the whole overcast dome,
+# so no hard lamp shadow falls from solids while the air casts none.
+SKY_LIGHT = 0.85
+WORK_AREA_SHARE = 4
 VIEW_EXPOSURE = 0.
 SHOT_SETTLE_S = 0.45
 # A foreground slice returns so the window can draw. The device runs the frames inside it.
 SOLVE_SLICE_S = 1.
 DRAW_YIELD_S = 0.01
-SUN_LAMPS_W = 120.
 FALL_HALF = 0.5
 SENSOR_HEIGHT_MM = 24.
 VIEW_MARGIN = 1.08
@@ -301,6 +302,7 @@ class Item:
     path: tuple[XYZ, ...] = ()
     source: Source | None = None
     file: str = ""
+    photo: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -377,20 +379,27 @@ def parse_body(token: str) -> tuple[str, float, str, str]:
     return material, temperature, name, parent
 
 
+_TOKENS: dict[str, list[str]] = {}
+
+
 def body_tokens(path: Path) -> list[str]:
-    tokens = [line[2:].strip() for line in path.read_text(encoding="utf-8").splitlines()
-              if line.startswith("o ")]
-    if not tokens:
-        raise ValueError(f"{path.name} has no objects")
-    return tokens
+    """Named objects, or none for a plain OBJ such as a photo scan."""
+    key = str(path.resolve())
+    if key not in _TOKENS:
+        with path.open(encoding="utf-8", errors="replace") as lines:
+            _TOKENS[key] = [line[2:].strip() for line in lines if line.startswith("o ")]
+    return _TOKENS[key]
 
 
-def bodies_scene(path: Path, config: Config) -> Scene:
-    """Every OBJ object is its own body, material, and temperature."""
+def bodies_scene(path: Path, config: Config, material: str, celsius: float) -> Scene:
+    """Every OBJ object is its own body, material, and temperature.
+    A plain OBJ is one body of the default material, drawn with its own photo texture."""
     materials = forge_materials(config.ambient_c)
     known = {row.name for row in materials}
     relative = path.resolve().relative_to(ROOT).as_posix()
-    specs = [parse_body(token) for token in body_tokens(path)]
+    tokens = body_tokens(path)
+    photo = not tokens
+    specs = [parse_body(token) for token in tokens] or [(material, celsius, path.stem, "")]
     names = [name for _material, _temperature, name, _parent in specs]
     if len(names) != len(set(names)):
         raise ValueError(f"Body names in {path.name} must be unique")
@@ -401,7 +410,7 @@ def bodies_scene(path: Path, config: Config) -> Scene:
         if parent and parent not in names:
             raise ValueError(f"{name} is fixed to unknown body {parent}")
         items.append(Item(name, material, (0., 0., 0.), (0., 0., 0.), Shape.MESH,
-                          initial_c=temperature, fixed_to=parent, file=relative))
+                          initial_c=temperature, fixed_to=parent, file=relative, photo=photo))
     ground = Environment("", "Soil", terrain=True, initial_c=config.ambient_c)
     return Scene(path.stem, ground, materials, tuple(items), (), (), AIR_WIND, (), DEFAULT_SUN)
 
@@ -1098,10 +1107,22 @@ def import_named_meshes(path: Path) -> dict[str, tuple[bpy.types.Mesh, float]]:
     if cached is not None:
         return cached
     before = set(bpy.data.objects)
-    bpy.ops.wm.obj_import(filepath=str(path), forward_axis="Y", up_axis="Z")
+    if body_tokens(path):
+        bpy.ops.wm.obj_import(filepath=str(path), forward_axis="Y", up_axis="Z")
+    else:
+        # A plain OBJ (a Meshroom or assimp scan) keeps the OBJ convention: Y is up.
+        bpy.ops.wm.obj_import(filepath=str(path), forward_axis="NEGATIVE_Z", up_axis="Y")
     added = [obj for obj in bpy.data.objects if obj not in before and obj.type == "MESH"]
     if not added:
         raise ValueError(f"No mesh in {path.name}")
+    if not body_tokens(path):
+        with bpy.context.temp_override(active_object=added[0], selected_editable_objects=added):
+            if len(added) > 1:
+                bpy.ops.object.join()
+        added = [added[0]]
+        added[0].data.transform(added[0].matrix_world)
+        added[0].matrix_world = Matrix.Identity(4)
+        added[0].name = f"{DEFAULT_MATERIAL}@{AIR_AMBIENT_C:g}@{path.stem}"
     found = {}
     for obj in added:
         _material, _temperature, name, _parent = parse_body(obj.name)
@@ -1418,6 +1439,24 @@ def surface_material(data: Material) -> bpy.types.Material:
     return material
 
 
+def add_glow(existing: bpy.types.Material, emissivity: float) -> None:
+    """Keep a photo shader and add thermal light from the kelvin attribute."""
+    existing.use_nodes = True
+    nodes = Nodes(existing.node_tree)
+    for output in list(nodes.tree.nodes):
+        if output.type != "OUTPUT_MATERIAL" or not output.inputs["Surface"].is_linked:
+            continue
+        prior = output.inputs["Surface"].links[0].from_socket
+        color, strength = incandescence(nodes, emissivity)
+        light = nodes.node("ShaderNodeEmission")
+        nodes.wire(color, "Color", light, "Color")
+        nodes.wire(strength, 0, light, "Strength")
+        add = nodes.node("ShaderNodeAddShader")
+        nodes.tree.links.new(prior, add.inputs[0])
+        nodes.wire(light, 0, add, 1)
+        nodes.wire(add, 0, output, "Surface")
+
+
 class EnvironmentHeat:
     """Keep the original photo shader and add only thermal light on the same triangles."""
 
@@ -1444,20 +1483,7 @@ class EnvironmentHeat:
                 if existing == shader or existing in linked:
                     continue
                 linked.add(existing)
-                existing.use_nodes = True
-                nodes = Nodes(existing.node_tree)
-                for output in list(nodes.tree.nodes):
-                    if output.type != "OUTPUT_MATERIAL" or not output.inputs["Surface"].is_linked:
-                        continue
-                    prior = output.inputs["Surface"].links[0].from_socket
-                    color, strength = incandescence(nodes, material.emissivity)
-                    light = nodes.node("ShaderNodeEmission")
-                    nodes.wire(color, "Color", light, "Color")
-                    nodes.wire(strength, 0, light, "Strength")
-                    add = nodes.node("ShaderNodeAddShader")
-                    nodes.tree.links.new(prior, add.inputs[0])
-                    nodes.wire(light, 0, add, 1)
-                    nodes.wire(add, 0, output, "Surface")
+                add_glow(existing, material.emissivity)
 
     def update(self, frame: Arrays):
         for mesh, vertices, ids, kelvin in self.samples:
@@ -1493,28 +1519,21 @@ def lighting(spec: Scene, config: Config):
     scene.world.use_nodes = True
     nodes = Nodes(scene.world.node_tree)
     nodes.tree.nodes.clear()
+    # No lamp: the overcast sky dome lights solids and air alike, so no hard shadow falls
+    # from the solids alone. The sun angles only tint the sky; physics never reads them.
     altitude, azimuth, _power = spec.sun
-    sun = bpy.data.lights.new("Sun", "SUN")
-    sun.energy, sun.angle = SUN_LAMPS_W, math.radians(SUN_DISC_DEG)
-    if hasattr(sun, "use_shadow"):
-        sun.use_shadow = True
-    lamp = link("Sun", sun)
-    lamp.rotation_euler = (math.radians(90 - altitude), 0., math.radians(azimuth))
     sky = nodes.node("ShaderNodeTexSky")
     sky.sky_type = "MULTIPLE_SCATTERING"
     sky.sun_elevation, sky.sun_rotation = math.radians(altitude), math.radians(azimuth)
     sky.sun_disc = False
-    # Camera rays see a blue sky. Bounce light stays dim so the soil keeps its colour.
-    seen = nodes.node("ShaderNodeBackground", Strength=SKY_VIEW)
-    bounce = nodes.node("ShaderNodeBackground", Strength=SKY_STRENGTH)
-    nodes.wire(sky, "Color", seen, "Color")
-    nodes.wire(sky, "Color", bounce, "Color")
-    path = nodes.node("ShaderNodeLightPath")
-    mix = nodes.node("ShaderNodeMixShader")
-    nodes.wire(path, "Is Camera Ray", mix, 0)
-    nodes.wire(bounce, "Background", mix, 1)
-    nodes.wire(seen, "Background", mix, 2)
-    nodes.wire(mix, "Shader", nodes.node("ShaderNodeOutputWorld"), "Surface")
+    dome = nodes.node("ShaderNodeBackground", Strength=SKY_LIGHT)
+    nodes.wire(sky, "Color", dome, "Color")
+    nodes.wire(dome, "Background", nodes.node("ShaderNodeOutputWorld"), "Surface")
+    # EEVEE would turn the brightest sky patch into a shadowing sun; keep the dome soft.
+    if hasattr(scene.world, "use_sun_shadow"):
+        scene.world.use_sun_shadow = False
+    if hasattr(scene.world, "sun_threshold"):
+        scene.world.sun_threshold = 1e4
 
 
 
@@ -1740,6 +1759,7 @@ class View:
         self.space.show_gizmo = False
         self.config = config
         self.bodies = []
+        self.glowing = set()
 
     def context(self):
         return bpy.context.temp_override(window=self.window, area=self.area, region=self.region)
@@ -1784,11 +1804,17 @@ class View:
         for item in items:
             material, shader = self.materials[item.material]
             mesh, volume = body_mesh(item)
-            if item.shape == Shape.MESH:
-                mesh.materials.clear()
-                for polygon in mesh.polygons:
-                    polygon.material_index = 0
-            mesh.materials.append(shader)
+            if item.photo and len(mesh.materials):
+                for skin in mesh.materials:
+                    if skin is not None and skin.name not in self.glowing:
+                        add_glow(skin, material.emissivity)
+                        self.glowing.add(skin.name)
+            else:
+                if item.shape == Shape.MESH:
+                    mesh.materials.clear()
+                    for polygon in mesh.polygons:
+                        polygon.material_index = 0
+                mesh.materials.append(shader)
             mesh.use_fake_user = False
             coords = np.empty((len(mesh.vertices), 3), np.float32)
             mesh.vertices.foreach_get("co", coords.ravel())
@@ -2010,7 +2036,7 @@ class Application:
             self.shots.setdefault(int(number), []).append(Path(path))
         self.calm = args.calm
         self.config = Config(cell_mm=args.cell, ambient_c=AIR_AMBIENT_C)
-        scene, variant = bodies_scene(args.mesh, self.config), ""
+        scene, variant = bodies_scene(args.mesh, self.config, args.material, args.temperature), ""
         SCENES[scene.name] = scene
         self.last = self.config.end_frame
         if args.stop_at:
@@ -2261,12 +2287,67 @@ class Sidebar(bpy.types.Panel):
         layout.label(text=f"Solved {solved:.2f} s")
 
 
+def dock_window() -> bool:
+    """Windows: fill the right three quarters of the work area, leaving the left column free."""
+    if sys.platform != "win32":
+        return True
+    import ctypes
+    from ctypes import wintypes
+    user32 = ctypes.windll.user32
+    work = wintypes.RECT()
+    user32.SystemParametersInfoW(0x0030, 0, ctypes.byref(work), 0)  # SPI_GETWORKAREA
+    found = []
+    pid = os.getpid()
+
+    @ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+    def visit(hwnd, _):
+        owner = wintypes.DWORD()
+        user32.GetWindowThreadProcessId(hwnd, ctypes.byref(owner))
+        name = ctypes.create_unicode_buffer(64)
+        user32.GetClassNameW(hwnd, name, 64)
+        if owner.value == pid and name.value == "GHOST_WindowClass" and user32.IsWindowVisible(hwnd):
+            found.append(hwnd)
+        return True
+
+    user32.EnumWindows(visit, 0)
+    if not found:
+        return False
+    hwnd = found[0]
+    if user32.IsZoomed(hwnd) or user32.IsIconic(hwnd):
+        user32.ShowWindow(hwnd, 9)  # SW_RESTORE
+    width, height = work.right - work.left, work.bottom - work.top
+    x, y = work.left + width // WORK_AREA_SHARE, work.top
+    w, h = width - width // WORK_AREA_SHARE, height
+    # The visible frame is smaller than the window rect by the invisible resize borders.
+    outer, frame = wintypes.RECT(), wintypes.RECT()
+    user32.GetWindowRect(hwnd, ctypes.byref(outer))
+    if ctypes.windll.dwmapi.DwmGetWindowAttribute(hwnd, 9, ctypes.byref(frame), ctypes.sizeof(frame)):
+        frame = outer
+    left, top = frame.left - outer.left, frame.top - outer.top
+    right, bottom = outer.right - frame.right, outer.bottom - frame.bottom
+    user32.SetWindowPos(hwnd, 0, x - left, y - top, w + left + right, h + top + bottom, 0x0014)
+    print(f"Window {x} {y} {w}x{h} in work area {work.left} {work.top} {work.right} {work.bottom}",
+          flush=True)
+    return True
+
+
 def open_panel():
-    APP.view.ui.active_panel_category = Sidebar.bl_category
-    APP.view.area.tag_redraw()
-    if APP.args.start:
-        with APP.view.context():
-            bpy.ops.forgecad.playback("EXEC_DEFAULT")
+    view = APP.view
+    # The outliner and properties column only takes room from the 3D view.
+    for side in [a for a in view.window.screen.areas if a.type in ("OUTLINER", "PROPERTIES")]:
+        with bpy.context.temp_override(window=view.window, screen=view.window.screen, area=side):
+            bpy.ops.screen.area_close()
+    if not dock_window():
+        return 0.25
+    ui = next(r for r in view.area.regions if r.type == "UI")
+    # Tabs exist only after the sidebar has drawn once; until then the category is read-only.
+    try:
+        ui.active_panel_category = Sidebar.bl_category
+    except (AttributeError, TypeError):
+        view.area.tag_redraw()
+        return 0.25
+    view.area.tag_redraw()
+    return None
 
 
 def arguments() -> argparse.Namespace:
@@ -2274,6 +2355,10 @@ def arguments() -> argparse.Namespace:
     parser.add_argument("target", nargs="?")
     parser.add_argument("--variant", default="")
     parser.add_argument("--cell", type=float, default=Config().cell_mm)
+    parser.add_argument("--material", default=DEFAULT_MATERIAL,
+                        help="Material of a plain OBJ that names no objects")
+    parser.add_argument("--temperature", type=float, default=Config().ambient_c,
+                        help="Celsius of a plain OBJ that names no objects")
     for flag in ("calm", "start", "save"):
         parser.add_argument(f"--{flag}", action="store_true")
     parser.add_argument("--shot", type=Path)
@@ -2290,6 +2375,8 @@ def arguments() -> argparse.Namespace:
     if args.variant:
         parser.error("An object file has no variant")
     args.mesh = mesh
+    if not math.isfinite(args.temperature):
+        parser.error("Temperature must be finite")
     if args.cell <= 0. or not math.isfinite(args.cell) or args.cell >= 400.:
         parser.error("Cell size must be positive, finite, and finer than 400 mm")
     if args.wall is not None and (args.wall <= 0. or not math.isfinite(args.wall)):

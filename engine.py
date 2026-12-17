@@ -154,8 +154,6 @@ SHOT_SETTLE_S = 0.45
 # A foreground slice returns so the window can draw. The device runs the frames inside it.
 SOLVE_SLICE_S = 1.
 DRAW_YIELD_S = 0.01
-# Let the path tracer settle, then hold that picture so the solve is not waiting on it.
-TRACE_SHOW_S = 8.
 SUN_LAMPS_W = 120.
 FALL_HALF = 0.5
 SENSOR_HEIGHT_MM = 24.
@@ -1549,7 +1547,10 @@ class View:
             region.view_distance = spec.view[7]
         self.space.clip_start = CLIP_START
         self.space.clip_end = CLIP_END
-        self.space.shading.type = "RENDERED"
+        # Material preview stays sharp as the temperatures change. A Cycles viewport
+        # restarts on every update, and Blender 5.3 ignores preview_pause, so that
+        # picture flipped between a finished trace and a denoised first sample.
+        self.space.shading.type = "MATERIAL"
         self.space.shading.use_scene_lights = True
         self.space.shading.use_scene_world = True
         self.space.shading.use_scene_lights_render = True
@@ -1676,11 +1677,6 @@ class View:
             obj.data.attributes["kelvin"].data.foreach_set("value", data["surface"][ids])
             obj.data.update()
         self.area.tag_redraw()
-
-    def pause_trace(self, paused: bool) -> None:
-        cycles = getattr(bpy.context.scene, "cycles", None)
-        if cycles is not None and hasattr(cycles, "preview_pause"):
-            cycles.preview_pause = paused
 
     def screenshot(self, path: Path):
         destination = project(path)
@@ -1904,8 +1900,6 @@ class Application:
             self.frame = self.solver.burst(self._poses, self.frame, self.clock + self.args.wall)
             self.finish()
             return
-        self._draw_from = time.perf_counter()
-        self._shown = False
 
     def marching(self) -> bool:
         """A background wall run stays on the device until the clock ends."""
@@ -1922,21 +1916,9 @@ class Application:
             self.solver.snapshot(self.frame)
             self.finish()
             return
-        if (not bpy.app.background and hasattr(self, "_draw_from")
-                and time.perf_counter() - self._draw_from < TRACE_SHOW_S):
-            if not self._shown:
-                data = self.solver.snapshot(self.frame)
-                self.view.present(self.grid, data)
-                self.report_heat(data)
-                self._shown = True
-            self.view.pause_trace(False)
-            self.view.area.tag_redraw()
-            self.view.ui.tag_redraw()
-            return
         horizon = time.perf_counter() + SOLVE_SLICE_S
         if self.args.wall is not None:
             horizon = min(horizon, self.clock + self.args.wall)
-        self.view.pause_trace(True)
         if NVIDIA:
             if self._poses is None:
                 self._poses = self.motion.advance(self.frame)
@@ -2001,9 +1983,6 @@ class Application:
         with self.view.context():
             self.tick()
         if self.phase != Phase.FINISHED:
-            if (not bpy.app.background and hasattr(self, "_draw_from")
-                    and time.perf_counter() - self._draw_from < TRACE_SHOW_S):
-                return 0.4
             return DRAW_YIELD_S
 
 

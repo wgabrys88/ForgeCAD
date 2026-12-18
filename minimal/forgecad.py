@@ -13,8 +13,11 @@ def workspace():
         if area.type != "VIEW_3D":
             with bpy.context.temp_override(window=bpy.context.window_manager.windows[0], area=area):
                 bpy.ops.screen.area_close()
-    space = next(a.spaces.active for a in screen.areas if a.type == "VIEW_3D")
-    space.show_region_toolbar = space.show_region_tool_header = False
+    win = bpy.context.window_manager.windows[0]
+    view_area = next(a for a in screen.areas if a.type == "VIEW_3D")
+    space = view_area.spaces.active
+    with bpy.context.temp_override(window=win, screen=screen, area=view_area):
+        space.show_region_toolbar = space.show_region_tool_header = False
     user = ctypes.windll.user32
     work = wintypes.RECT()
     user.SystemParametersInfoW(0x30, 0, ctypes.byref(work), 0)

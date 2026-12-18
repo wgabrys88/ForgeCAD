@@ -579,9 +579,8 @@ def prolong(c: Level, f: Level, db: Medium, ids: wp.array(dtype=int), off: wp.ve
     for s in range(c.species):
         total = float(0.0)
         for k in range(8):
-            delta = wp.static(CORNERS[k])
-            j = linear(base + delta, c.box.n)
-            total += corner_weight(frac, delta) * c.porosity[j] * wp.lerp(a.dye[s, j], b.dye[s, j], t)
+            j = linear(base + wp.static(CORNERS[k]), c.box.n)
+            total += corner_weight(frac, wp.static(CORNERS[k])) * c.porosity[j] * wp.lerp(a.dye[s, j], b.dye[s, j], t)
         dst.dye[s, i] = total * inv
     nu = viscosity(temp, db.ambient)
     ratio = 0.5 * tau0(f, nu) / tau0(c, nu) if weight > 0.0 else 0.0

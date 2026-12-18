@@ -724,7 +724,8 @@ class View:
             self.area = next(a for a in self.window.screen.areas if a.type == "VIEW_3D")
             space = self.area.spaces.active
             space.clip_start, space.clip_end, space.lens = .01, 1000., 50.
-            space.show_region_ui, space.show_region_toolbar = args.panel, False
+            with bpy.context.temp_override(window=self.window, screen=self.window.screen, area=self.area):
+                space.show_region_ui, space.show_region_toolbar = args.panel, False
             space.shading.type = "MATERIAL"
             space.shading.use_scene_lights = space.shading.use_scene_world = True
             self.region = r = space.region_3d

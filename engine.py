@@ -18,9 +18,10 @@ from domain import (
     Arrays, BodyMotion, CAD_BREP_EXTS, Config, Grid, HALF, HeatSource, Item, Jet, K0, MESH_MARGIN_MM, MM,
     PorousZone, PressureOutlet, Profiler, SEAT_CLEARANCE_MM, SUPPORTED_MESH_EXTS, Scene,
     SpeciesSource, XYZ, bodies_scene, domain_margins, import_named_meshes, link, load_world,
-    body_fingerprint, make_jet, make_wind_keys, parse_heat_source_cli, parse_jet_cli, parse_move_body_cli, parse_outlet_cli,
-    parse_porous_cli, parse_species_cli, place, plan_nested_grids, project, rest,
-    scene_physics_flags, select, subject_bounds, wind_at,
+    Probe, SliceSpec, body_fingerprint, evaluate_probes, export_vtk_snapshot, make_jet, make_wind_keys,
+    parse_heat_source_cli, parse_jet_cli, parse_move_body_cli, parse_outlet_cli,
+    parse_porous_cli, parse_probe_cli, parse_slice_cli, parse_species_cli, place, plan_nested_grids,
+    project, rest, scene_physics_flags, select, subject_bounds, wind_at,
 )
 from viz import (
     EnvironmentHeat, ORBIT_DEG_S, ORBIT_HZ, SENSOR_HEIGHT_MM, SHOT_HEIGHT,
@@ -164,25 +165,35 @@ class Application:
             cli_species = tuple(getattr(args, "species_sources", ()))
             cli_motions = tuple(getattr(args, "body_motions", ()))
             cli_bmats = dict(getattr(args, "body_materials", {}))
+            cli_probes = tuple(getattr(args, "probes", ()))
             scene = bodies_scene(
                 args.mesh, world_cfg, self.config, mat, temp, self.wind_speed, self.wind_angle,
                 jets=cli_jets, heat_sources=cli_heat, outlets=cli_outlets,
                 porous_zones=cli_porous, species_sources=cli_species,
-                body_motions=cli_motions, body_materials=cli_bmats,
+                body_motions=cli_motions, body_materials=cli_bmats, probes=cli_probes,
             )
             self.jets: list[Jet] = list(scene.jets)
             self.heat_sources: list[HeatSource] = list(scene.heat_sources)
             self.outlets: list[PressureOutlet] = list(scene.outlets)
             self.porous_zones: list[PorousZone] = list(scene.porous_zones)
             self.species_sources: list[SpeciesSource] = list(scene.species_sources)
+            self.probes: list[Probe] = list(scene.probes)
+            self.slice_spec: SliceSpec | None = getattr(args, "slice_spec", None)
+            self.last_probe_report: dict | None = None
+            self._probe_csv_path: Path | None = project(args.probe_csv) if getattr(args, "probe_csv", None) else None
+            self._probe_csv_init = False
+            self._export_vtk_path: Path | None = project(args.export_vtk) if getattr(args, "export_vtk", None) else None
             _sync_jet_props(self.jets, self.config.ambient_c)
             with self.view.context():
                 self.view.load(scene); self.choose(scene)
                 self.view.update_jets(tuple(self.jets))
                 self.view.update_primitives(self.heat_sources, self.outlets, self.porous_zones, self.species_sources)
+                self.view.update_probes(self.probes)
         else:
             self.spec = None; self.items = (); self.jets = []
             self.heat_sources = []; self.outlets = []; self.porous_zones = []; self.species_sources = []
+            self.probes = []; self.slice_spec = None; self.last_probe_report = None
+            self._probe_csv_path = None; self._probe_csv_init = False; self._export_vtk_path = None
 
     def reload(self, argv: list[str]) -> None:
         self._reload_t0 = time.perf_counter()
@@ -481,6 +492,7 @@ class Application:
         data = self.last_data = self.solver.snapshot(self.frame)
         self.view.step_orbit()
         self.view.present(self.grid, data, self.frame, self.wind_streamlines, self.wind_smoke, self.solver.geo.revision, solver=self.solver)
+        self._update_probes_and_slice(data)
         _t0 = time.perf_counter() if _p is not None else 0.0
         self.report_heat(data)
         if _p is not None:
@@ -513,6 +525,8 @@ class Application:
             _domain.ACTIVE_PROFILER.record_run(self, solver, elapsed)
         if self.last_data is not None and getattr(self, "grid", None) is not None:
             self.report_wake_decay(self.last_data)
+            if self._export_vtk_path is not None:
+                export_vtk_snapshot(self._export_vtk_path, self.grid, self.last_data, self.config, scale_ms=self.solver.scale)
         if solver is not None and len(solver.geo.poses):
             print(f"Body centre {solver.geo.poses[0, :3].tolist()} mm", flush=True)
         self.view.ui.tag_redraw()
@@ -554,6 +568,27 @@ class Application:
         if self.last_data is not None:
             self.refresh_wind_viz(reuse_tracer=False)
         return ms
+
+    def _update_probes_and_slice(self, data: Arrays) -> None:
+        if getattr(self, "grid", None) is None or getattr(self, "solver", None) is None:
+            return
+        if self.slice_spec is not None:
+            self.view.update_slice(self.grid, data, self.slice_spec, scale_ms=self.solver.scale)
+        if self.probes or self._probe_csv_path is not None:
+            rep = evaluate_probes(self.grid, data, tuple(self.probes), self.config, scale_ms=self.solver.scale, slice_spec=self.slice_spec)
+            self.last_probe_report = rep
+            if self._probe_csv_path is not None:
+                self._probe_csv_path.parent.mkdir(parents=True, exist_ok=True)
+                mode = "a" if self._probe_csv_init else "w"
+                with self._probe_csv_path.open(mode, encoding="utf-8") as f:
+                    if not self._probe_csv_init:
+                        f.write("frame,time_s,probe,x,y,z,temp_c,speed_ms,vx,vy,vz,pressure_pa,species,drag_n,lift_n,mass_flow_kgs,heat_flux_w\n")
+                        self._probe_csv_init = True
+                    t_s = float(self.frame) / float(self.config.fps)
+                    rows = rep["probes"] or [{"name": "Domain", "pos": (0.0, 0.0, 0.0), "temp_c": self.config.ambient_c, "speed_ms": 0.0, "vel": (0.0, 0.0, 0.0), "pressure_pa": 0.0, "species": 0.0}]
+                    for r in rows:
+                        px, py, pz = r["pos"]; vx, vy, vz = r["vel"]
+                        f.write(f"{self.frame},{t_s:.4f},{r['name']},{px:.4f},{py:.4f},{pz:.4f},{r['temp_c']:.3f},{r['speed_ms']:.4f},{vx:.4f},{vy:.4f},{vz:.4f},{r['pressure_pa']:.3f},{r['species']:.5f},{rep['drag_n']:.4f},{rep['lift_n']:.4f},{rep['mass_flow_kgs']:.5f},{rep['heat_flux_w']:.3f}\n")
 
     def tick(self):
         if self.phase == Phase.RUNNING: self.solve_slice()
@@ -882,6 +917,10 @@ def arguments(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--species", action="append", default=[], metavar="X,Y,Z,R,RATE[,DIFFUSIVITY]")
     p.add_argument("--move-body", action="append", default=[], metavar="NAME:VX,VY,VZ[,WX,WY,WZ]")
     p.add_argument("--body-material", action="append", default=[], metavar="NAME:MATERIAL")
+    p.add_argument("--probe", action="append", default=[], metavar="X,Y,Z[,NAME]")
+    p.add_argument("--slice", default=None, metavar="AXIS=POS[,FIELD]")
+    p.add_argument("--probe-csv", type=Path, default=None, metavar="PATH")
+    p.add_argument("--export-vtk", type=Path, default=None, metavar="PATH")
     p.add_argument("--wind-smoke-color", default=None, metavar="R,G,B|#RRGGBB")
     p.add_argument("--wind-smoke-opacity", type=float, default=None, metavar="0..1")
     p.add_argument("--view-azimuth", type=float, default=None)
@@ -903,7 +942,7 @@ def arguments(argv: list[str] | None = None) -> argparse.Namespace:
     norm_raw = []
     i = 0
     while i < len(raw):
-        if raw[i] in ("--jet", "--heat-source", "--outlet", "--porous", "--species", "--move-body", "--body-material") and i + 1 < len(raw):
+        if raw[i] in ("--jet", "--heat-source", "--outlet", "--porous", "--species", "--move-body", "--body-material", "--probe", "--slice") and i + 1 < len(raw):
             norm_raw.append(f"{raw[i]}={raw[i + 1]}")
             i += 2
         else:
@@ -992,4 +1031,18 @@ def arguments(argv: list[str] | None = None) -> argparse.Namespace:
         bn, bm = raw_bm.split(":", 1)
         bmats[bn.strip()] = bm.strip()
     args.body_materials = bmats
+    parsed_probes = []
+    for raw_p in args.probe:
+        try:
+            parsed_probes.append(parse_probe_cli(raw_p))
+        except ValueError as exc:
+            p.error(f"--probe {raw_p!r}: {exc}")
+    args.probes = tuple(parsed_probes)
+    if args.slice is not None:
+        try:
+            args.slice_spec = parse_slice_cli(args.slice)
+        except ValueError as exc:
+            p.error(f"--slice {args.slice!r}: {exc}")
+    else:
+        args.slice_spec = None
     return args

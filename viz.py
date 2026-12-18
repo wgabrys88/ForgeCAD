@@ -652,6 +652,167 @@ class PrimitiveIndicators:
             obj.location = Vector(sp.position)
             self.objects.append(obj)
 
+def _turbo_colormap(t: np.ndarray) -> np.ndarray:
+    t = np.clip(t, 0.0, 1.0)
+    stops = np.array([0.0, 0.25, 0.5, 0.75, 1.0], np.float32)
+    rgb = np.array([
+        [0.18, 0.07, 0.45],
+        [0.08, 0.55, 0.92],
+        [0.15, 0.85, 0.48],
+        [0.96, 0.76, 0.08],
+        [0.90, 0.14, 0.04],
+    ], np.float32)
+    out = np.empty((*t.shape, 3), np.float32)
+    for c in range(3):
+        out[..., c] = np.interp(t, stops, rgb[:, c])
+    return out
+
+class SlicePlane:
+    def __init__(self):
+        self.obj: bpy.types.Object | None = None
+        self.img: bpy.types.Image | None = None
+        self.mat: bpy.types.Material | None = None
+        self.axis: str = "z"
+        self.field: str = "speed"
+        self._shape: tuple[int, int] = (0, 0)
+
+    def clear(self) -> None:
+        if self.obj is not None and self.obj.name in bpy.data.objects:
+            m = self.obj.data
+            bpy.data.objects.remove(self.obj, do_unlink=True)
+            if m is not None and m.users == 0:
+                bpy.data.meshes.remove(m)
+        self.obj = None
+
+    def _ensure_plane(self, grid: Grid, axis: str, pos_m: float):
+        lo = np.asarray(grid.low, float) * MM
+        hi = np.asarray(grid.high, float) * MM
+        if self.obj is not None and self.obj.name in bpy.data.objects and self.axis == axis:
+            # Read live dragged position if user moved the plane in Blender
+            ax_i = {"x": 0, "y": 1, "z": 2}[axis]
+            return float(self.obj.location[ax_i])
+        self.clear()
+        self.axis = axis
+        mesh = bpy.data.meshes.new("ForgeCAD_SlicePlane")
+        if axis == "z":
+            verts = [(lo[0], lo[1], 0.0), (hi[0], lo[1], 0.0), (hi[0], hi[1], 0.0), (lo[0], hi[1], 0.0)]
+            loc = (0.0, 0.0, pos_m)
+        elif axis == "y":
+            verts = [(lo[0], 0.0, lo[2]), (hi[0], 0.0, lo[2]), (hi[0], 0.0, hi[2]), (lo[0], 0.0, hi[2])]
+            loc = (0.0, pos_m, 0.0)
+        else:
+            verts = [(0.0, lo[1], lo[2]), (0.0, hi[1], lo[2]), (0.0, hi[1], hi[2]), (0.0, lo[1], hi[2])]
+            loc = (pos_m, 0.0, 0.0)
+        mesh.from_pydata(verts, [], [(0, 1, 2, 3)])
+        uv = mesh.uv_layers.new(name="UVMap")
+        uv_coords = [(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)]
+        for k, loop in enumerate(uv.data):
+            loop.uv = uv_coords[k]
+        mesh.update()
+        if self.mat is None:
+            mat = bpy.data.materials.new("ForgeCAD_SliceMat")
+            mat.use_nodes = True
+            nt = mat.node_tree
+            nt.nodes.clear()
+            out_n = nt.nodes.new("ShaderNodeOutputMaterial")
+            mix_n = nt.nodes.new("ShaderNodeMixShader")
+            tr_n = nt.nodes.new("ShaderNodeBsdfTransparent")
+            em_n = nt.nodes.new("ShaderNodeEmission")
+            tex_n = nt.nodes.new("ShaderNodeTexImage")
+            tex_n.name = "SliceTexNode"
+            tex_n.interpolation = "Linear"
+            em_n.inputs["Strength"].default_value = 1.15
+            nt.links.new(tex_n.outputs["Color"], em_n.inputs["Color"])
+            nt.links.new(tex_n.outputs["Alpha"], mix_n.inputs["Fac"])
+            nt.links.new(tr_n.outputs["BSDF"], mix_n.inputs[1])
+            nt.links.new(em_n.outputs["Emission"], mix_n.inputs[2])
+            nt.links.new(mix_n.outputs["Shader"], out_n.inputs["Surface"])
+            self.mat = mat
+        mesh.materials.append(self.mat)
+        obj = link("ForgeCAD_SlicePlane", mesh)
+        obj.location = Vector(loc)
+        self.obj = obj
+        return pos_m
+
+    def update(self, grid: Grid, data: dict, spec, config: Config, scale_ms: float = 10.0) -> None:
+        if spec is None or not spec.enabled:
+            if self.obj is not None:
+                self.obj.hide_viewport = self.obj.hide_render = True
+            return
+        pos_m = self._ensure_plane(grid, spec.axis, spec.position_m)
+        self.obj.hide_viewport = self.obj.hide_render = False
+        nx, ny, nz = (int(v) for v in grid.shape)
+        step_m = float(grid.step) * MM
+        lo_m = np.asarray(grid.low, float) * MM
+        mat3 = np.asarray(data["material"], np.int32).reshape((nz, ny, nx))
+        if spec.field == "temp":
+            f3 = (np.asarray(data["temperature"], np.float32) - K0).reshape((nz, ny, nx))
+            vmin, vmax = float(config.ambient_c), max(float(config.ambient_c) + 25.0, float(np.percentile(f3[mat3 == 0], 99.5)) if (mat3 == 0).any() else float(config.ambient_c) + 50.0)
+        elif spec.field == "pressure":
+            p_scale = float(config.air_density) * (float(scale_ms) ** 2) / 3.0
+            f3 = ((np.asarray(data["rho"], np.float32) - 1.0) * p_scale).reshape((nz, ny, nx))
+            pmax = max(5.0, float(np.percentile(np.abs(f3[mat3 == 0]), 98.0)) if (mat3 == 0).any() else 10.0)
+            vmin, vmax = -pmax, pmax
+        elif spec.field == "species" and data.get("species") is not None:
+            f3 = np.asarray(data["species"], np.float32).reshape((nz, ny, nx))
+            vmin, vmax = 0.0, max(0.25, float(f3.max()))
+        else:
+            vel3 = np.asarray(data["velocity"], np.float32).reshape((nz, ny, nx, 3))
+            f3 = np.linalg.norm(vel3, axis=-1)
+            vmin, vmax = 0.0, max(1.0, float(np.percentile(f3[mat3 == 0], 99.0)) if (mat3 == 0).any() else 3.0)
+
+        if spec.axis == "z":
+            idx = int(np.clip(round((pos_m - lo_m[2]) / step_m), 0, nz - 1))
+            sl, m2 = f3[idx, :, :], mat3[idx, :, :]
+        elif spec.axis == "y":
+            idx = int(np.clip(round((pos_m - lo_m[1]) / step_m), 0, ny - 1))
+            sl, m2 = f3[:, idx, :], mat3[:, idx, :]
+        else:
+            idx = int(np.clip(round((pos_m - lo_m[0]) / step_m), 0, nx - 1))
+            sl, m2 = f3[:, :, idx], mat3[:, :, idx]
+
+        h, w = sl.shape
+        t = np.clip((sl - vmin) / max(vmax - vmin, 1e-6), 0.0, 1.0)
+        rgb = _turbo_colormap(t)
+        rgba = np.empty((h, w, 4), np.float32)
+        rgba[..., :3] = rgb
+        rgba[..., 3] = np.where(m2 == 0, 0.72, 0.0)
+        if self.img is None or self._shape != (w, h):
+            if self.img is not None:
+                bpy.data.images.remove(self.img)
+            self.img = bpy.data.images.new("ForgeCAD_SliceTex", width=w, height=h, alpha=True, float_buffer=False)
+            self._shape = (w, h)
+            tex_n = self.mat.node_tree.nodes.get("SliceTexNode")
+            if tex_n is not None:
+                tex_n.image = self.img
+        self.img.pixels.foreach_set(rgba.ravel())
+        self.img.update()
+
+class ProbePins:
+    def __init__(self):
+        self.objects: list[bpy.types.Object] = []
+
+    def clear(self) -> None:
+        for obj in self.objects:
+            m = obj.data
+            if obj.name in bpy.data.objects:
+                bpy.data.objects.remove(obj, do_unlink=True)
+            if m is not None and m.users == 0:
+                bpy.data.meshes.remove(m)
+        self.objects.clear()
+
+    def update(self, probes=()) -> None:
+        self.clear()
+        for k, pr in enumerate(probes):
+            bm = bmesh.new()
+            bmesh.ops.create_icosphere(bm, subdivisions=2, radius=0.035)
+            mesh = bpy.data.meshes.new(f"Probe_{k}_{pr.name}")
+            bm.to_mesh(mesh); bm.free()
+            mesh.materials.append(_prim_material("ProbePinMat", (1.0, 0.92, 0.12, 0.95), 1.0))
+            obj = link(f"Probe_{k}_{pr.name}", mesh)
+            obj.location = Vector(pr.position)
+            self.objects.append(obj)
+
 class JetNozzles:
     def __init__(self):
         self.obj = None
@@ -1123,7 +1284,7 @@ class View:
         self.orbit_deg_s, self.orbit_active, self._orbit_angle_deg = float(orbit_deg_s), False, 0.0
         self._orbit_last_t = self._orbit_last_rot = None
         self._shot_warm = False
-        self.subject_box = self.streamlines = self.smoke_tracer = self.fields = self.vis = self.jet_nozzles = self.prim_indicators = None
+        self.subject_box = self.streamlines = self.smoke_tracer = self.fields = self.vis = self.jet_nozzles = self.prim_indicators = self.slice_plane = self.probe_pins = None
         self._cavity_cache = None
         self._body_ids_cache, self._body_kelvin_cache, self._body_pose_cache = [], [], []
 
@@ -1141,7 +1302,7 @@ class View:
             for block in list(col):
                 if block.users == 0: col.remove(block)
         self.bodies.clear(); self.environment.clear(); self.glowing.clear()
-        self.fields = self.streamlines = self.smoke_tracer = self.subject_box = self._cavity_cache = self.jet_nozzles = self.prim_indicators = None
+        self.fields = self.streamlines = self.smoke_tracer = self.subject_box = self._cavity_cache = self.jet_nozzles = self.prim_indicators = self.slice_plane = self.probe_pins = None
         self._body_ids_cache, self._body_kelvin_cache, self._body_pose_cache = [], [], []
         self.vis = spec.visuals
         self.materials = {m.name: (m, surface_material(m, self.vis)) for m in spec.materials}
@@ -1366,6 +1527,20 @@ class View:
         if self.prim_indicators is None:
             self.prim_indicators = PrimitiveIndicators()
         self.prim_indicators.update(heat_sources, outlets, porous_zones, species_sources)
+
+    def update_probes(self, probes=()) -> None:
+        if not probes and self.probe_pins is None:
+            return
+        if self.probe_pins is None:
+            self.probe_pins = ProbePins()
+        self.probe_pins.update(probes)
+
+    def update_slice(self, grid: Grid, data: dict, spec, scale_ms: float = 10.0) -> None:
+        if spec is None and self.slice_plane is None:
+            return
+        if self.slice_plane is None:
+            self.slice_plane = SlicePlane()
+        self.slice_plane.update(grid, data, spec, self.config, scale_ms=scale_ms)
 
     def screenshot(self, path: Path):
         if self.fields is not None:

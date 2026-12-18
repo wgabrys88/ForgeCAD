@@ -309,3 +309,40 @@ def main(argv: list[str] | None = None) -> int:
 
 if __name__ == "__main__":
     raise SystemExit(main())
+
+
+def compare_designs(img_a: Path, img_b: Path, out_path: Path,
+                    label_a: str = "Design A", label_b: str = "Design B",
+                    metrics_a: str = "", metrics_b: str = "") -> Path:
+    """Composite two rendered frames side-by-side with labels and engineering metrics."""
+    img_a, img_b, out_path = Path(img_a), Path(img_b), Path(out_path)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    ff = shutil.which("ffmpeg")
+    if ff:
+        def _esc(s: str) -> str:
+            return s.replace("\\", "/").replace(":", "\\:").replace("'", "").replace("%", "\\%")
+        txt_a = _esc(f"{label_a}  |  {metrics_a}" if metrics_a else label_a)
+        txt_b = _esc(f"{label_b}  |  {metrics_b}" if metrics_b else label_b)
+        font_opt = "fontfile=/Windows/Fonts/arial.ttf:" if Path(r"C:\Windows\Fontsrial.ttf").is_file() else ""
+        filt = (
+            f"[0:v]scale=960:-1,drawbox=x=0:y=0:w=iw:h=46:color=black@0.72:t=fill,"
+            f"drawtext={font_opt}text='{txt_a}':fontcolor=white:fontsize=20:x=16:y=13[a];"
+            f"[1:v]scale=960:-1,drawbox=x=0:y=0:w=iw:h=46:color=black@0.72:t=fill,"
+            f"drawtext={font_opt}text='{txt_b}':fontcolor=white:fontsize=20:x=16:y=13[b];"
+            f"[a][b]hstack=inputs=2[v]"
+        )
+        proc = subprocess.run(
+            [ff, "-y", "-i", str(img_a), "-i", str(img_b), "-filter_complex", filt, "-map", "[v]", "-frames:v", "1", str(out_path)],
+            capture_output=True, text=True, check=False,
+        )
+        if proc.returncode == 0 and out_path.is_file():
+            print(f"Design comparison written: {out_path}", flush=True)
+            return out_path
+        proc2 = subprocess.run(
+            [ff, "-y", "-i", str(img_a), "-i", str(img_b), "-filter_complex", "[0:v]scale=960:-1[a];[1:v]scale=960:-1[b];[a][b]hstack=inputs=2[v]", "-map", "[v]", "-frames:v", "1", str(out_path)],
+            capture_output=True, text=True, check=False,
+        )
+        if proc2.returncode == 0 and out_path.is_file():
+            print(f"Design comparison written (no text overlay): {out_path}", flush=True)
+            return out_path
+    raise RuntimeError("ffmpeg failed to build Design A vs Design B comparison image")

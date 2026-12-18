@@ -306,6 +306,177 @@ class SpeciesSource:
     enabled: bool = True
 
 @dataclass(frozen=True, slots=True)
+class Probe:
+    position: XYZ
+    name: str = "Probe"
+
+@dataclass(frozen=True, slots=True)
+class SliceSpec:
+    axis: str = "z"
+    position_m: float = 0.25
+    field: str = "speed"
+    enabled: bool = True
+
+def parse_probe_cli(spec: str) -> Probe:
+    parts = [s.strip() for s in spec.split(",")]
+    if len(parts) not in (3, 4):
+        raise ValueError("Probe spec must be x,y,z[,name]")
+    pos = (float(parts[0]), float(parts[1]), float(parts[2]))
+    if not all(math.isfinite(v) for v in pos):
+        raise ValueError("Probe coordinates must be finite")
+    name = parts[3] if len(parts) == 4 and parts[3] else "Probe"
+    return Probe(pos, name)
+
+def parse_probes_cfg(raw: list[dict] | None) -> tuple[Probe, ...]:
+    if not raw: return ()
+    return tuple(Probe(tuple(float(v) for v in r["position"]), str(r.get("name", f"Probe_{k}"))) for k, r in enumerate(raw))
+
+def parse_slice_cli(spec: str) -> SliceSpec:
+    # format: axis=pos[,field] e.g. z=0.25,speed or y=0.0,temp
+    parts = [s.strip() for s in spec.split(",")]
+    if not parts or "=" not in parts[0]:
+        raise ValueError("Slice spec must be axis=pos[,field] (e.g. z=0.25,speed)")
+    ax, val = parts[0].split("=", 1)
+    ax = ax.strip().lower()
+    if ax not in ("x", "y", "z"):
+        raise ValueError(f"Slice axis must be x, y, or z, got {ax!r}")
+    pos = float(val.strip())
+    if not math.isfinite(pos):
+        raise ValueError("Slice position must be finite")
+    field = parts[1].strip().lower() if len(parts) >= 2 and parts[1].strip() else "speed"
+    if field not in ("speed", "temp", "pressure", "species"):
+        raise ValueError(f"Slice field must be speed|temp|pressure|species, got {field!r}")
+    return SliceSpec(ax, pos, field, True)
+
+def evaluate_probes(grid: "Grid", data: dict, probes: tuple[Probe, ...], config: Config,
+                    scale_ms: float = 10.0, slice_spec: SliceSpec | None = None) -> dict:
+    nx, ny, nz = (int(v) for v in grid.shape)
+    step_m = float(grid.step) * MM
+    lo_m = np.asarray(grid.low, float) * MM
+    vel3 = np.asarray(data["velocity"], np.float32).reshape((nz, ny, nx, 3))
+    temp3 = (np.asarray(data["temperature"], np.float32) - K0).reshape((nz, ny, nx))
+    rho3 = np.asarray(data["rho"], np.float32).reshape((nz, ny, nx))
+    p_scale = float(config.air_density) * (float(scale_ms) ** 2) / 3.0
+    pres3 = (rho3 - 1.0) * p_scale
+    mat3 = np.asarray(data["material"], np.int32).reshape((nz, ny, nx))
+    own3 = np.asarray(data["owner"], np.int32).reshape((nz, ny, nx))
+    sp = data.get("species")
+    sp3 = np.asarray(sp, np.float32).reshape((nz, ny, nx)) if sp is not None else None
+
+    def _sample(arr, px, py, pz):
+        fx = float(np.clip((px - lo_m[0]) / step_m - 0.5, 0.0, nx - 1.0001))
+        fy = float(np.clip((py - lo_m[1]) / step_m - 0.5, 0.0, ny - 1.0001))
+        fz = float(np.clip((pz - lo_m[2]) / step_m - 0.5, 0.0, nz - 1.0001))
+        ix, iy, iz = int(fx), int(fy), int(fz)
+        tx, ty, tz = fx - ix, fy - iy, fz - iz
+        ix1, iy1, iz1 = min(ix + 1, nx - 1), min(iy + 1, ny - 1), min(iz + 1, nz - 1)
+        c00 = arr[iz, iy, ix] * (1 - tx) + arr[iz, iy, ix1] * tx
+        c10 = arr[iz, iy1, ix] * (1 - tx) + arr[iz, iy1, ix1] * tx
+        c01 = arr[iz1, iy, ix] * (1 - tx) + arr[iz1, iy, ix1] * tx
+        c11 = arr[iz1, iy1, ix] * (1 - tx) + arr[iz1, iy1, ix1] * tx
+        c0 = c00 * (1 - ty) + c10 * ty
+        c1 = c01 * (1 - ty) + c11 * ty
+        return c0 * (1 - tz) + c1 * tz
+
+    readings = []
+    for pr in probes:
+        px, py, pz = pr.position
+        v = _sample(vel3, px, py, pz)
+        spd = float(np.linalg.norm(v))
+        tc = float(_sample(temp3, px, py, pz))
+        pa = float(_sample(pres3, px, py, pz))
+        sc = float(_sample(sp3, px, py, pz)) if sp3 is not None else 0.0
+        readings.append({
+            "name": pr.name, "pos": pr.position,
+            "temp_c": tc, "speed_ms": spd, "vel": (float(v[0]), float(v[1]), float(v[2])),
+            "pressure_pa": pa, "species": sc,
+        })
+
+    # Solid surface drag & lift (pressure integration on subject solid-fluid faces)
+    subj = own3 >= 0
+    air = mat3 == 0
+    area = step_m * step_m
+    fx = fy = fz = 0.0
+    if subj.any():
+        # Faces where fluid borders subject: force on solid = p * n_fluid_to_solid * dA
+        # +X fluid neighbor -> pushes solid in -X; -X fluid neighbor -> pushes solid in +X
+        fx += float(pres3[:, :, :-1][air[:, :, :-1] & subj[:, :, 1:]].sum()) * area
+        fx -= float(pres3[:, :, 1:][air[:, :, 1:] & subj[:, :, :-1]].sum()) * area
+        fy += float(pres3[:, :-1, :][air[:, :-1, :] & subj[:, 1:, :]].sum()) * area
+        fy -= float(pres3[:, 1:, :][air[:, 1:, :] & subj[:, :-1, :]].sum()) * area
+        fz += float(pres3[:-1, :, :][air[:-1, :, :] & subj[1:, :, :]].sum()) * area
+        fz -= float(pres3[1:, :, :][air[1:, :, :] & subj[:-1, :, :]].sum()) * area
+    w = np.asarray(data.get("wind", (1.0, 0.0, 0.0)), float)
+    w_xy = float(np.linalg.norm(w[:2]))
+    drag_n = (fx * (w[0] / w_xy) + fy * (w[1] / w_xy)) if w_xy > 1e-4 else fx
+    lift_n = fz
+
+    # Cut-plane volumetric & mass flow rate
+    ax = slice_spec.axis if slice_spec is not None else "x"
+    if ax == "x":
+        idx = int(np.clip(round(((slice_spec.position_m if slice_spec else 0.0) - lo_m[0]) / step_m), 0, nx - 1))
+        mask = air[:, :, idx]
+        vn = vel3[:, :, idx, 0][mask]
+    elif ax == "y":
+        idx = int(np.clip(round(((slice_spec.position_m if slice_spec else 0.0) - lo_m[1]) / step_m), 0, ny - 1))
+        mask = air[:, idx, :]
+        vn = vel3[:, idx, :, 1][mask]
+    else:
+        idx = int(np.clip(round(((slice_spec.position_m if slice_spec else 0.25) - lo_m[2]) / step_m), 0, nz - 1))
+        mask = air[idx, :, :]
+        vn = vel3[idx, :, :, 2][mask]
+    vol_flow = float(vn.sum()) * area if vn.size else 0.0
+    mass_flow = vol_flow * float(config.air_density)
+    heat_flux_w = float(np.asarray(data["power"], float).sum() * (step_m ** 3))
+    return {
+        "probes": readings,
+        "force_n": (fx, fy, fz),
+        "drag_n": float(drag_n),
+        "lift_n": float(lift_n),
+        "vol_flow_m3s": float(vol_flow),
+        "mass_flow_kgs": float(mass_flow),
+        "heat_flux_w": float(heat_flux_w),
+    }
+
+def export_vtk_snapshot(path: Path, grid: "Grid", data: dict, config: Config, scale_ms: float = 10.0) -> Path:
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    nx, ny, nz = (int(v) for v in grid.shape)
+    step_m = float(grid.step) * MM
+    lo_m = np.asarray(grid.low, float) * MM
+    n = nx * ny * nz
+    vel = np.asarray(data["velocity"], np.float32).reshape((n, 3))
+    spd = np.linalg.norm(vel, axis=-1)
+    temp_c = (np.asarray(data["temperature"], np.float32) - K0).ravel()
+    p_scale = float(config.air_density) * (float(scale_ms) ** 2) / 3.0
+    pres = ((np.asarray(data["rho"], np.float32) - 1.0) * p_scale).ravel()
+    solid = (np.asarray(data["material"], np.int32) > 0).astype(np.float32).ravel()
+    sp = data.get("species")
+    lines = [
+        "# vtk DataFile Version 3.0",
+        "ForgeCAD Structured Grid Snapshot",
+        "ASCII",
+        "DATASET STRUCTURED_POINTS",
+        f"DIMENSIONS {nx} {ny} {nz}",
+        f"ORIGIN {lo_m[0]:.6f} {lo_m[1]:.6f} {lo_m[2]:.6f}",
+        f"SPACING {step_m:.6f} {step_m:.6f} {step_m:.6f}",
+        f"POINT_DATA {n}",
+        "VECTORS velocity float",
+    ]
+    lines.extend(f"{row[0]:.5g} {row[1]:.5g} {row[2]:.5g}" for row in vel)
+    for name, arr in (("speed_ms", spd), ("temperature_c", temp_c), ("pressure_pa", pres), ("solid_mask", solid)):
+        lines.append(f"SCALARS {name} float 1")
+        lines.append("LOOKUP_TABLE default")
+        lines.extend(f"{float(val):.5g}" for val in arr)
+    if sp is not None:
+        lines.append("SCALARS species float 1")
+        lines.append("LOOKUP_TABLE default")
+        lines.extend(f"{float(val):.5g}" for val in np.asarray(sp, np.float32).ravel())
+    path.write_text(chr(10).join(lines) + chr(10), encoding="ascii")
+    print(f"Exported VTK snapshot: {path} ({nx}x{ny}x{nz})", flush=True)
+    return path
+
+@dataclass(frozen=True, slots=True)
 class BodyMotion:
     name: str
     linear: XYZ
@@ -448,6 +619,7 @@ class Scene:
     porous_zones: tuple[PorousZone, ...] = ()
     species_sources: tuple[SpeciesSource, ...] = ()
     body_motions: tuple[BodyMotion, ...] = ()
+    probes: tuple[Probe, ...] = ()
 
 def _deep_merge(base: dict, over: dict) -> dict:
     out = copy.deepcopy(base)
@@ -558,7 +730,8 @@ def bodies_scene(path: Path, world_cfg: dict, config: Config, material: str, cel
                  wind_speed: float, wind_angle: float, jets: tuple[Jet, ...] = (),
                  heat_sources: tuple[HeatSource, ...] = (), outlets: tuple[PressureOutlet, ...] = (),
                  porous_zones: tuple[PorousZone, ...] = (), species_sources: tuple[SpeciesSource, ...] = (),
-                 body_motions: tuple[BodyMotion, ...] = (), body_materials: dict[str, str] | None = None) -> Scene:
+                 body_motions: tuple[BodyMotion, ...] = (), body_materials: dict[str, str] | None = None,
+                 probes: tuple[Probe, ...] = ()) -> Scene:
     materials = build_materials(world_cfg["materials"])
     known = {row.name for row in materials}
     relative = path.resolve().relative_to(ROOT).as_posix()
@@ -598,6 +771,7 @@ def bodies_scene(path: Path, world_cfg: dict, config: Config, material: str, cel
         porous_zones=all_porous,
         species_sources=all_species,
         body_motions=(parse_body_motions_cfg(w.get("body_motions")) + tuple(body_motions)),
+        probes=(parse_probes_cfg(w.get("probes")) + tuple(probes)),
     )
 
 def basis(pose: np.ndarray) -> np.ndarray:

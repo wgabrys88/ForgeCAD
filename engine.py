@@ -14,9 +14,9 @@ import numpy as np
 
 import domain as _domain
 from domain import (
-    Arrays, Config, Grid, HALF, Item, K0, MESH_MARGIN_MM, MM, Profiler,
+    Arrays, Config, Grid, HALF, Item, Jet, K0, MESH_MARGIN_MM, MM, Profiler,
     SEAT_CLEARANCE_MM, Scene, XYZ, bodies_scene, domain_margins,
-    import_named_meshes, link, load_world, make_wind_keys, place,
+    import_named_meshes, link, load_world, make_jet, make_wind_keys, parse_jet_cli, place,
     plan_nested_grids, project, rest, scene_physics_flags, select,
     subject_bounds, wind_at,
 )
@@ -134,11 +134,15 @@ class Application:
         if args.mesh is not None:
             mat = args.material or world_cfg.get("material") or w["default_material"]
             temp = float(world_cfg.get("temperature", ambient_c)) if args.temperature is None else float(args.temperature)
-            scene = bodies_scene(args.mesh, world_cfg, self.config, mat, temp, self.wind_speed, self.wind_angle)
+            cli_jets = tuple(getattr(args, "jets", ()))
+            scene = bodies_scene(args.mesh, world_cfg, self.config, mat, temp, self.wind_speed, self.wind_angle, jets=cli_jets)
+            self.jets: list[Jet] = list(scene.jets)
+            _sync_jet_props(self.jets, self.config.ambient_c)
             with self.view.context():
                 self.view.load(scene); self.choose(scene)
+                self.view.update_jets(tuple(self.jets))
         else:
-            self.spec = None; self.items = ()
+            self.spec = None; self.items = (); self.jets = []
 
     def reload(self, argv: list[str]) -> None:
         self._reload_t0 = time.perf_counter()
@@ -396,6 +400,21 @@ class Application:
                 self.view.present(self.grid, self.last_data, self.frame, self.wind_streamlines, self.wind_smoke, _rev, solver=getattr(self, "solver", None), reuse_tracer=reuse_tracer)
         self.view.ui.tag_redraw()
 
+    def update_jets_live(self) -> None:
+        jets_t = tuple(self.jets)
+        if self.spec is not None:
+            self.spec = replace(self.spec, jets=jets_t)
+        if getattr(self, "solver", None) is not None:
+            self.solver.set_jets(jets_t)
+        if self.view is not None:
+            with self.view.context():
+                self.view.update_jets(jets_t)
+            if self.last_data is not None and (self.wind_streamlines or self.wind_smoke):
+                self.refresh_wind_viz(reuse_tracer=False)
+            else:
+                self.view.area.tag_redraw()
+                self.view.ui.tag_redraw()
+
     def ensure_orbit_timer(self) -> None:
         if not bpy.app.background and self.view.orbit_active and not self._orbit_timer_running:
             self._orbit_timer_running = True
@@ -438,6 +457,49 @@ def _sync_wind_smoke_props(vis: dict) -> None:
     finally:
         _SYNCING_PROPS = False
 
+def _on_jet_props(scene, _context):
+    if _SYNCING_PROPS or globals().get("APP") is None or APP.spec is None:
+        return
+    temp_c = None if scene.forgecad_jet_use_ambient else float(scene.forgecad_jet_temp_c)
+    primary = make_jet(
+        tuple(float(v) for v in scene.forgecad_jet_pos),
+        tuple(float(v) for v in scene.forgecad_jet_dir),
+        float(scene.forgecad_jet_radius_m),
+        float(scene.forgecad_jet_speed_ms),
+        temp_c,
+        bool(scene.forgecad_jet_enabled),
+    )
+    rest = list(APP.jets[1:]) if getattr(APP, "jets", None) else []
+    APP.jets = [primary, *rest]
+    APP.update_jets_live()
+
+def _sync_jet_props(jets: list[Jet] | tuple[Jet, ...], ambient_c: float) -> None:
+    global _SYNCING_PROPS
+    scene = bpy.context.scene
+    if not hasattr(scene, "forgecad_jet_enabled"):
+        return
+    _SYNCING_PROPS = True
+    try:
+        if jets:
+            j = jets[0]
+            scene.forgecad_jet_enabled = bool(j.enabled)
+            scene.forgecad_jet_pos = tuple(float(v) for v in j.position)
+            scene.forgecad_jet_dir = tuple(float(v) for v in j.direction)
+            scene.forgecad_jet_radius_m = float(j.radius_m)
+            scene.forgecad_jet_speed_ms = float(j.speed_ms)
+            scene.forgecad_jet_use_ambient = (j.temperature_c is None)
+            scene.forgecad_jet_temp_c = float(ambient_c if j.temperature_c is None else j.temperature_c)
+        else:
+            scene.forgecad_jet_enabled = False
+            scene.forgecad_jet_pos = (-0.6, 0.0, 0.5)
+            scene.forgecad_jet_dir = (1.0, 0.0, 0.0)
+            scene.forgecad_jet_radius_m = 0.06
+            scene.forgecad_jet_speed_ms = 8.0
+            scene.forgecad_jet_use_ambient = True
+            scene.forgecad_jet_temp_c = float(ambient_c)
+    finally:
+        _SYNCING_PROPS = False
+
 def register_props() -> None:
     bpy.types.Scene.forgecad_wind_smoke_color = bpy.props.FloatVectorProperty(
         name="Color", subtype="COLOR", size=3, min=0.0, max=1.0,
@@ -447,8 +509,32 @@ def register_props() -> None:
         name="Opacity", subtype="FACTOR", min=0.0, max=1.0,
         default=0.35, update=_on_wind_smoke_style,
     )
+    bpy.types.Scene.forgecad_jet_enabled = bpy.props.BoolProperty(
+        name="Enable Jet", default=False, update=_on_jet_props,
+    )
+    bpy.types.Scene.forgecad_jet_pos = bpy.props.FloatVectorProperty(
+        name="Position", subtype="XYZ", unit="LENGTH", size=3,
+        default=(-0.6, 0.0, 0.5), update=_on_jet_props,
+    )
+    bpy.types.Scene.forgecad_jet_dir = bpy.props.FloatVectorProperty(
+        name="Direction", subtype="XYZ", size=3,
+        default=(1.0, 0.0, 0.0), update=_on_jet_props,
+    )
+    bpy.types.Scene.forgecad_jet_radius_m = bpy.props.FloatProperty(
+        name="Radius (m)", min=0.01, max=1.0, default=0.06, update=_on_jet_props,
+    )
+    bpy.types.Scene.forgecad_jet_speed_ms = bpy.props.FloatProperty(
+        name="Speed (m/s)", min=0.0, max=50.0, default=8.0, update=_on_jet_props,
+    )
+    bpy.types.Scene.forgecad_jet_use_ambient = bpy.props.BoolProperty(
+        name="Ambient Temp", default=True, update=_on_jet_props,
+    )
+    bpy.types.Scene.forgecad_jet_temp_c = bpy.props.FloatProperty(
+        name="Temp (C)", min=-50.0, max=2000.0, default=20.0, update=_on_jet_props,
+    )
     if globals().get("APP") is not None and APP.view is not None and APP.view.vis is not None:
         _sync_wind_smoke_props(APP.view.vis)
+        _sync_jet_props(getattr(APP, "jets", ()), APP.config.ambient_c)
 
 class Playback(bpy.types.Operator):
     bl_idname, bl_label = "forgecad.playback", "Run"
@@ -510,6 +596,17 @@ class Sidebar(bpy.types.Panel):
             row = box.row(align=True)
             for txt, val in (("-45", -45.), ("180", 180.), ("+45", 45.)):
                 row.operator(SetWindDirection.bl_idname, text=txt).delta = val
+        if hasattr(context.scene, "forgecad_jet_enabled"):
+            jbox = layout.box(); jbox.label(text="Forced-Air Jet")
+            jbox.prop(context.scene, "forgecad_jet_enabled", text="Enabled")
+            if context.scene.forgecad_jet_enabled:
+                jbox.prop(context.scene, "forgecad_jet_pos", text="Pos")
+                jbox.prop(context.scene, "forgecad_jet_dir", text="Dir")
+                jbox.prop(context.scene, "forgecad_jet_radius_m", text="Radius (m)")
+                jbox.prop(context.scene, "forgecad_jet_speed_ms", text="Speed (m/s)")
+                jbox.prop(context.scene, "forgecad_jet_use_ambient", text="Ambient Temp")
+                if not context.scene.forgecad_jet_use_ambient:
+                    jbox.prop(context.scene, "forgecad_jet_temp_c", text="Temp (C)")
         cam = layout.box(); cam.label(text="Camera")
         cam.operator(ToggleOrbit.bl_idname, text="Orbit On" if APP.view.orbit_active else "Orbit Off",
                      depress=APP.view.orbit_active, icon="ORIENTATION_GIMBAL")
@@ -571,6 +668,7 @@ def arguments(argv: list[str] | None = None) -> argparse.Namespace:
         p.add_argument(f"--{flag}", action="store_true")
     p.add_argument("--wind-angle", type=float, default=None)
     p.add_argument("--wind-speed", type=float, default=None)
+    p.add_argument("--jet", action="append", default=[], metavar="X,Y,Z,DX,DY,DZ,R,SPEED[,TEMP_C]")
     p.add_argument("--wind-smoke-color", default=None, metavar="R,G,B|#RRGGBB")
     p.add_argument("--wind-smoke-opacity", type=float, default=None, metavar="0..1")
     p.add_argument("--view-azimuth", type=float, default=None)
@@ -583,8 +681,17 @@ def arguments(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--wall", type=float, metavar="SECONDS")
     p.add_argument("--serve", nargs="?", const=47420, type=int, default=None, metavar="PORT")
     p.add_argument("--profile", type=Path, default=None, metavar="PATH")
-    raw = argv if argv is not None else sys.argv[sys.argv.index("--") + 1:]
-    args = p.parse_args(raw)
+    raw = list(argv if argv is not None else sys.argv[sys.argv.index("--") + 1:])
+    norm_raw = []
+    i = 0
+    while i < len(raw):
+        if raw[i] == "--jet" and i + 1 < len(raw):
+            norm_raw.append(f"--jet={raw[i + 1]}")
+            i += 2
+        else:
+            norm_raw.append(raw[i])
+            i += 1
+    args = p.parse_args(norm_raw)
     if args.target:
         mesh = project(args.target)
         if mesh.suffix.lower() != ".obj" or not mesh.is_file():
@@ -622,4 +729,11 @@ def arguments(argv: list[str] | None = None) -> argparse.Namespace:
             p.error("--wind-smoke-color must be R,G,B in 0..1 or #RRGGBB")
     if args.wind_smoke_opacity is not None and (not math.isfinite(args.wind_smoke_opacity) or not (0.0 <= args.wind_smoke_opacity <= 1.0)):
         p.error("--wind-smoke-opacity must be in 0..1")
+    parsed_jets = []
+    for raw_j in args.jet:
+        try:
+            parsed_jets.append(parse_jet_cli(raw_j))
+        except ValueError as exc:
+            p.error(f"--jet {raw_j!r}: {exc}")
+    args.jets = tuple(parsed_jets)
     return args

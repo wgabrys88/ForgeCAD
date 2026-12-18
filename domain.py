@@ -210,6 +210,63 @@ class Item:
     photo: bool = False
     rotation: Rotation = IDENTITY
 
+MAX_JETS = 8
+
+@dataclass(frozen=True, slots=True)
+class Jet:
+    position: XYZ
+    direction: XYZ
+    radius_m: float
+    speed_ms: float
+    temperature_c: float | None = None
+    enabled: bool = True
+
+def make_jet(position: XYZ, direction: XYZ, radius_m: float, speed_ms: float,
+             temperature_c: float | None = None, enabled: bool = True) -> Jet:
+    pos = tuple(float(v) for v in position)
+    if len(pos) != 3 or not all(math.isfinite(v) for v in pos):
+        raise ValueError(f"Invalid jet position: {position!r}")
+    dx, dy, dz = (float(v) for v in direction)
+    if not (math.isfinite(dx) and math.isfinite(dy) and math.isfinite(dz)):
+        raise ValueError(f"Invalid jet direction: {direction!r}")
+    mag = math.sqrt(dx * dx + dy * dy + dz * dz)
+    jdir = (dx / mag, dy / mag, dz / mag) if mag > 1e-8 else (1.0, 0.0, 0.0)
+    rad = float(radius_m)
+    spd = float(speed_ms)
+    if not math.isfinite(rad) or rad <= 0.0:
+        raise ValueError(f"Jet radius_m must be positive and finite, got {radius_m!r}")
+    if not math.isfinite(spd) or spd < 0.0:
+        raise ValueError(f"Jet speed_ms must be non-negative and finite, got {speed_ms!r}")
+    temp = None if temperature_c is None else float(temperature_c)
+    if temp is not None and not math.isfinite(temp):
+        raise ValueError(f"Jet temperature_c must be finite, got {temperature_c!r}")
+    return Jet(pos, jdir, rad, spd, temp, bool(enabled))
+
+def parse_jet_cli(spec: str) -> Jet:
+    parts = [s.strip() for s in spec.split(",")]
+    if len(parts) not in (8, 9):
+        raise ValueError("Jet spec must be x,y,z,dx,dy,dz,radius_m,speed_ms[,temp_c]")
+    vals = [float(x) for x in parts[:8]]
+    temp = None
+    if len(parts) == 9 and parts[8] and parts[8].lower() not in ("none", "ambient"):
+        temp = float(parts[8])
+    return make_jet((vals[0], vals[1], vals[2]), (vals[3], vals[4], vals[5]), vals[6], vals[7], temp, True)
+
+def parse_jets_cfg(raw: list[dict] | None) -> tuple[Jet, ...]:
+    if not raw:
+        return ()
+    out = []
+    for row in raw[:MAX_JETS]:
+        out.append(make_jet(
+            tuple(row["position"]),
+            tuple(row["direction"]),
+            float(row["radius_m"]),
+            float(row["speed_ms"]),
+            None if row.get("temperature_c") is None else float(row["temperature_c"]),
+            bool(row.get("enabled", True)),
+        ))
+    return tuple(out)
+
 @dataclass(frozen=True, slots=True)
 class Scene:
     name: str
@@ -224,6 +281,7 @@ class Scene:
     ground_depth_m: float
     visuals: dict
     up_axis: str | None = None
+    jets: tuple[Jet, ...] = ()
 
 def _deep_merge(base: dict, over: dict) -> dict:
     out = copy.deepcopy(base)
@@ -325,7 +383,7 @@ def make_wind_keys(speed: float, angle_deg: float) -> tuple[XYZ, ...]:
     return ((0., float(speed), ang), (30., float(speed), ang))
 
 def bodies_scene(path: Path, world_cfg: dict, config: Config, material: str, celsius: float,
-                 wind_speed: float, wind_angle: float) -> Scene:
+                 wind_speed: float, wind_angle: float, jets: tuple[Jet, ...] = ()) -> Scene:
     materials = build_materials(world_cfg["materials"])
     known = {row.name for row in materials}
     relative = path.resolve().relative_to(ROOT).as_posix()
@@ -346,11 +404,14 @@ def bodies_scene(path: Path, world_cfg: dict, config: Config, material: str, cel
     g = w["ground"]
     ground = Environment(g["material"], terrain=True, initial_c=config.ambient_c)
     sun = tuple(float(v) for v in w["sun"])
+    cfg_jets = parse_jets_cfg(w.get("jets"))
+    all_jets = (cfg_jets + tuple(jets))[:MAX_JETS]
     return Scene(
         path.stem, ground, materials, tuple(items), make_wind_keys(wind_speed, wind_angle),
         sun, float(w["sky_light"]), bool(g.get("enabled", True)),
         float(g["margin_m"]), float(g["depth_m"]), world_cfg["visuals"],
         up_axis=world_cfg.get("up_axis"),
+        jets=all_jets,
     )
 
 def basis(pose: np.ndarray) -> np.ndarray:
@@ -783,7 +844,8 @@ class Occupancy:
         self.revision += 1
 
 def scene_physics_flags(scene: Scene, items: tuple[Item, ...], config: Config) -> tuple[bool, bool, float]:
-    temps = [config.ambient_c, scene.environment.initial_c, *(item.initial_c for item in items)]
+    jet_temps = [j.temperature_c for j in getattr(scene, "jets", ()) if j.enabled and j.temperature_c is not None]
+    temps = [config.ambient_c, scene.environment.initial_c, *(item.initial_c for item in items), *jet_temps]
     max_c, min_c = max(temps), min(temps)
     has_contrast = max(abs(max_c - config.ambient_c), abs(min_c - config.ambient_c)) > 1e-3
     used = {item.material for item in items}
@@ -796,16 +858,19 @@ def scene_physics_flags(scene: Scene, items: tuple[Item, ...], config: Config) -
     return thermal_active, combustion_active, max_c
 
 def paces(config: Config, grid: Grid, keys: tuple[XYZ, ...], items: tuple[Item, ...],
-          thermal_active: bool = True, ground_enabled: bool = True) -> tuple[float, float, int]:
+          thermal_active: bool = True, ground_enabled: bool = True,
+          jets: tuple[Jet, ...] = ()) -> tuple[float, float, int]:
     dx = float(grid.step) * MM
     wind_speeds = [float(key[1]) for key in keys]
+    jet_speeds = [min(float(j.speed_ms), 15.0) for j in jets if j.enabled and j.speed_ms > 0.0]
     if thermal_active:
         z_floor = max(0., float(grid.low[2]) * MM) if ground_enabled else float(grid.low[2]) * MM
         h_air = max(dx, float(grid.high[2]) * MM - z_floor)
-        speeds = [math.sqrt(2. * config.gravity * h_air), *wind_speeds]
+        speeds = [math.sqrt(2. * config.gravity * h_air), *wind_speeds, *jet_speeds]
     else:
         max_wind = max(wind_speeds) if wind_speeds else 0.
-        speeds = [max(1.35 * max_wind, 0.5)]
+        max_jet = max(jet_speeds) if jet_speeds else 0.
+        speeds = [max(1.35 * max_wind, max_jet, 0.5)]
     steps = max(1, math.ceil(max(speeds) / (config.lattice_speed * dx * config.fps)))
     return dx, 1. / (config.fps * steps), steps
 

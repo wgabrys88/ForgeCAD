@@ -15,7 +15,7 @@ from mathutils import Euler, Matrix, Quaternion, Vector
 import domain as _domain
 from domain import (
     Arrays, COURSED, Config, GAS_FUEL, GAS_OXYGEN, GAS_VAPOR, GRAIN, Grid,
-    HALF, Item, K0, METAL, MM, Material, SOIL, Scene, XYZ,
+    HALF, Item, Jet, K0, METAL, MM, Material, SOIL, Scene, XYZ,
     basis, bounds, import_named_meshes, link, mesh_world, place, project,
     rest, select, subject_bounds,
 )
@@ -519,6 +519,130 @@ def _sample_cavity_seeds(grid: Grid, cavity_mask: np.ndarray, target: int) -> np
     step_m, lo_g = float(grid.step) * MM, np.asarray(grid.low, np.float32) * MM
     return lo_g + (coords[:, ::-1].astype(np.float32) + 0.5) * step_m
 
+def _jet_seeds(jets: tuple[Jet, ...], lo_g: np.ndarray, hi_g: np.ndarray, step_m: float) -> np.ndarray:
+    pts = []
+    lo_c = lo_g + 0.5 * step_m
+    hi_c = hi_g - 0.5 * step_m
+    for j in jets:
+        if not j.enabled or j.speed_ms <= 0.0:
+            continue
+        pos = np.asarray(j.position, np.float32)
+        jdir = np.asarray(j.direction, np.float32)
+        dn = float(np.linalg.norm(jdir))
+        if dn <= 1e-6:
+            continue
+        jdir = jdir / dn
+        ref = np.array((0., 0., 1.), np.float32) if abs(float(jdir[2])) < 0.9 else np.array((1., 0., 0.), np.float32)
+        t1 = np.cross(jdir, ref); t1 = t1 / max(float(np.linalg.norm(t1)), 1e-6)
+        t2 = np.cross(jdir, t1)
+        rad = max(float(j.radius_m), 0.75 * step_m)
+        base = pos + (0.65 * step_m) * jdir
+        pts.append(np.clip(base, lo_c, hi_c))
+        for ring_frac, count in ((0.38, 6), (0.76, 10)):
+            r_ring = ring_frac * rad
+            for k in range(count):
+                ang = 2.0 * math.pi * k / count
+                p = base + r_ring * (math.cos(ang) * t1 + math.sin(ang) * t2)
+                pts.append(np.clip(p, lo_c, hi_c))
+    return np.asarray(pts, np.float32) if pts else np.empty((0, 3), np.float32)
+
+
+def _nozzle_material() -> bpy.types.Material:
+    if (existing := bpy.data.materials.get("Jet nozzle")) is not None:
+        return existing
+    mat = bpy.data.materials.new("Jet nozzle")
+    mat.use_nodes = True
+    nodes = Nodes(mat.node_tree); nodes.tree.nodes.clear()
+    bsdf = nodes.node(
+        "ShaderNodeBsdfPrincipled",
+        Base_Color=(0.55, 0.58, 0.62, 1.0),
+        Metallic=0.92,
+        Roughness=0.28,
+        Emission_Color=(0.22, 0.55, 0.85, 1.0),
+        Emission_Strength=0.18,
+    )
+    nodes.wire(bsdf, "BSDF", nodes.node("ShaderNodeOutputMaterial"), "Surface")
+    return mat
+
+
+class JetNozzles:
+    def __init__(self):
+        self.obj = None
+        self._key = None
+
+    def hide(self) -> None:
+        if self.obj is not None:
+            self.obj.hide_viewport = self.obj.hide_render = True
+
+    def update(self, jets: tuple[Jet, ...]) -> None:
+        active = [j for j in jets if j.enabled and j.speed_ms > 0.0]
+        if not active:
+            self.hide()
+            self._key = ()
+            return
+        key = tuple(
+            (round(j.position[0], 4), round(j.position[1], 4), round(j.position[2], 4),
+             round(j.direction[0], 4), round(j.direction[1], 4), round(j.direction[2], 4),
+             round(j.radius_m, 4))
+            for j in active
+        )
+        if self._key == key and self.obj is not None:
+            self.obj.hide_viewport = self.obj.hide_render = False
+            return
+        self._key = key
+        bm = bmesh.new()
+        segs = 24
+        for j in active:
+            pos = Vector(j.position)
+            jdir = Vector(j.direction)
+            if jdir.length < 1e-6:
+                jdir = Vector((1.0, 0.0, 0.0))
+            else:
+                jdir.normalize()
+            rot = jdir.to_track_quat("Z", "Y").to_matrix().to_4x4()
+            r = max(float(j.radius_m), 0.015)
+            length = max(0.08, 1.6 * r)
+            wall = max(0.008, 0.14 * r)
+            r_out_front = r + wall
+            r_out_back = r * 1.28 + wall
+            r_in_front = r
+            r_in_back = r * 1.22
+            z_front = 0.0
+            z_back = -length
+            ring_of, ring_ob, ring_if, ring_ib = [], [], [], []
+            for k in range(segs):
+                a = 2.0 * math.pi * k / segs
+                ca, sa = math.cos(a), math.sin(a)
+                for lst, rad, zz in (
+                    (ring_of, r_out_front, z_front),
+                    (ring_ob, r_out_back, z_back),
+                    (ring_if, r_in_front, z_front),
+                    (ring_ib, r_in_back, z_back),
+                ):
+                    pt = pos + (rot @ Vector((rad * ca, rad * sa, zz)))
+                    lst.append(bm.verts.new(pt))
+            for k in range(segs):
+                kn = (k + 1) % segs
+                bm.faces.new((ring_ob[k], ring_ob[kn], ring_of[kn], ring_of[k]))
+                bm.faces.new((ring_of[k], ring_of[kn], ring_if[kn], ring_if[k]))
+                bm.faces.new((ring_if[k], ring_if[kn], ring_ib[kn], ring_ib[k]))
+                bm.faces.new((ring_ib[k], ring_ib[kn], ring_ob[kn], ring_ob[k]))
+        mesh = bpy.data.meshes.new("Jet Nozzles")
+        bm.to_mesh(mesh)
+        bm.free()
+        for p in mesh.polygons:
+            p.use_smooth = True
+        mesh.materials.append(_nozzle_material())
+        mesh.update()
+        if self.obj is None:
+            self.obj = link("Jet Nozzles", mesh)
+        else:
+            old, self.obj.data = self.obj.data, mesh
+            if old.users == 0:
+                bpy.data.meshes.remove(old)
+        self.obj.hide_viewport = self.obj.hide_render = False
+
+
 class WindStreamlines:
     def __init__(self, vis: dict):
         self.obj, self.vis, self._gpu = None, vis, None
@@ -529,7 +653,8 @@ class WindStreamlines:
             self.obj.hide_viewport = self.obj.hide_render = True
 
     def update(self, grid: Grid, data: Arrays, subject_box: tuple[np.ndarray, np.ndarray] | None,
-               cavity_mask: np.ndarray | None = None, solver=None, cavity_grid: Grid | None = None) -> None:
+               cavity_mask: np.ndarray | None = None, solver=None, cavity_grid: Grid | None = None,
+               jets: tuple[Jet, ...] = ()) -> None:
         clock = time.perf_counter()
         nx, ny, nz = (int(v) for v in grid.shape); shape, step_m = (nz, ny, nx), float(grid.step) * MM
         w_dir, w_perp, w_ref = _wind_basis(data["wind"])
@@ -580,37 +705,48 @@ class WindStreamlines:
         if _p is not None: _p.add_stage("streamlines_cavity_mask", time.perf_counter() - _t_cav)
 
         _t_int = time.perf_counter() if _p is not None else 0.0
+        has_wind = float(np.linalg.norm(data["wind"][:2])) > 0.05
+        active_jets = tuple(j for j in jets if j.enabled and j.speed_ms > 0.0)
+        jet_pts = _jet_seeds(active_jets, lo_g, hi_g, fine_step_m) if active_jets else np.empty((0, 3), np.float32)
+        if not has_wind and len(jet_pts):
+            rake_pts = np.empty((0, 3), np.float32)
         rake_steps = max(48, min(720, int(math.ceil(1.55 * span / ds))))
-        n_rake, n_cpts = len(rake_pts), len(cavity_pts)
+        n_rake, n_jet, n_cpts = len(rake_pts), len(jet_pts), len(cavity_pts)
+        seed_chunks, sign_chunks, lim_chunks = [], [], []
+        max_st = rake_steps
+        if n_rake:
+            seed_chunks.append(rake_pts)
+            sign_chunks.append(np.ones(n_rake, dtype=np.float32))
+            lim_chunks.append(np.full(n_rake, rake_steps, dtype=np.int32))
+        if n_jet:
+            seed_chunks.append(jet_pts)
+            sign_chunks.append(np.ones(n_jet, dtype=np.float32))
+            lim_chunks.append(np.full(n_jet, rake_steps, dtype=np.int32))
         if n_cpts:
             c_steps = max(40, min(460, int(math.ceil(span / ds))))
-            all_seeds = np.concatenate((rake_pts, cavity_pts, cavity_pts), axis=0)
-            all_signs = np.concatenate((
-                np.ones(n_rake, dtype=np.float32),
-                np.ones(n_cpts, dtype=np.float32),
-                -np.ones(n_cpts, dtype=np.float32),
-            ))
-            all_lims = np.concatenate((
-                np.full(n_rake, rake_steps, dtype=np.int32),
-                np.full(2 * n_cpts, c_steps, dtype=np.int32),
-            ))
-            max_st = max(rake_steps, c_steps)
-        else:
-            all_seeds = rake_pts
-            all_signs = np.ones(n_rake, dtype=np.float32)
-            all_lims = np.full(n_rake, rake_steps, dtype=np.int32)
-            max_st = rake_steps
+            seed_chunks.extend((cavity_pts, cavity_pts))
+            sign_chunks.extend((np.ones(n_cpts, dtype=np.float32), -np.ones(n_cpts, dtype=np.float32)))
+            lim_chunks.append(np.full(2 * n_cpts, c_steps, dtype=np.int32))
+            max_st = max(max_st, c_steps)
+        if not seed_chunks:
+            self.hide(); return
+        all_seeds = np.concatenate(seed_chunks, axis=0)
+        all_signs = np.concatenate(sign_chunks, axis=0)
+        all_lims = np.concatenate(lim_chunks, axis=0)
         all_t, all_s = self._gpu.integrate_batch(
             all_seeds, all_signs, all_lims, shape, lo_g, hi_g, step_m, STREAM_MIN_SPEED, max_st,
             gpu_vel=gpu_vel, gpu_mat=gpu_mat, vel_scale=vel_scale,
             **fine_kw,
         )
-        traces, speeds = all_t[:n_rake], all_s[:n_rake]
-        is_cavity = [False] * n_rake
+        traces = list(all_t[:n_rake + n_jet])
+        speeds = list(all_s[:n_rake + n_jet])
+        is_cavity = [False] * (n_rake + n_jet)
+        is_jet = [False] * n_rake + [True] * n_jet
         n_cav = 0
         if n_cpts:
-            ft_l, fs_l = all_t[n_rake:n_rake + n_cpts], all_s[n_rake:n_rake + n_cpts]
-            bt_l, bs_l = all_t[n_rake + n_cpts:], all_s[n_rake + n_cpts:]
+            c0 = n_rake + n_jet
+            ft_l, fs_l = all_t[c0:c0 + n_cpts], all_s[c0:c0 + n_cpts]
+            bt_l, bs_l = all_t[c0 + n_cpts:], all_s[c0 + n_cpts:]
             for ft, fs, bt, bs in zip(ft_l, fs_l, bt_l, bs_l):
                 if len(bt) > 1 and len(ft):
                     ct, cs = np.concatenate((bt[:0:-1], ft)), np.concatenate((bs[:0:-1], fs))
@@ -619,14 +755,14 @@ class WindStreamlines:
                 else:
                     ct, cs = bt[::-1], bs[::-1]
                 if len(ct) >= 4:
-                    n_cav += 1; traces.append(ct); speeds.append(cs); is_cavity.append(True)
+                    n_cav += 1; traces.append(ct); speeds.append(cs); is_cavity.append(True); is_jet.append(False)
         if _p is not None:
             _p.add_stage("streamlines_integrate_gpu", time.perf_counter() - _t_int)
             _t_mesh = time.perf_counter()
 
         # Zero-cost analytic far-field continuation beyond active physics domain (steady u_inf)
-        has_wind = float(np.linalg.norm(data["wind"][:2])) > 0.05
         r_ext, r_cav = max(0.0024, 0.068 * step_m), max(0.0036, 0.105 * step_m)
+        r_jet = max(0.0032, 0.095 * step_m)
         l_far = max(24.0, 5.5 * span)
         z_floor = max(float(lo_g[2]) + 0.04, 0.03)
         u_inf = w_ref * w_dir
@@ -640,12 +776,12 @@ class WindStreamlines:
             return (1.0 - t * t * (3.0 - 2.0 * t)).astype(np.float32)
 
         ext_valid = []
-        for P, S, cav in zip(traces, speeds, is_cavity):
+        for P, S, cav, jline in zip(traces, speeds, is_cavity, is_jet):
             if len(P) < 4:
                 continue
-            r0 = r_cav if cav else r_ext
+            r0 = r_jet if jline else (r_cav if cav else r_ext)
             R = np.full(len(P), r0, dtype=np.float32)
-            if has_wind:
+            if has_wind and not jline:
                 # Upstream analytic continuation for any line starting at an open boundary
                 if (not cav) or bool(np.any(P[0] <= lo_bnd) or np.any(P[0] >= hi_bnd)):
                     p0, s0 = P[0], float(S[0])
@@ -744,9 +880,10 @@ class WindStreamlines:
             dn = np.maximum(np.linalg.norm(dP, axis=-1, keepdims=True), 1e-6)
             ref_idx[li] = int(np.argmin(np.abs(dP / dn).max(axis=0)))
 
+        speed_ref = w_ref if has_wind else (max(0.5, 0.65 * max(j.speed_ms for j in active_jets)) if active_jets else w_ref)
         verts, colors = self._gpu.build_tubes(
             p_pad, s_pad, r_pad, lengths, ref_idx,
-            w_ref, STREAM_SIDES, self.vis["stream_stops"], self.vis["stream_rgb"],
+            speed_ref, STREAM_SIDES, self.vis["stream_stops"], self.vis["stream_rgb"],
         )
 
         mesh_key = (k_cap, m_cap)
@@ -826,7 +963,7 @@ class WindSmokeTracer:
         if self._gpu is not None: self._gpu.reset()
 
     def step(self, grid: Grid, data: Arrays, frame: int, fps: float, subject_box,
-             vis: dict, geo_rev: int = -1, solver=None) -> np.ndarray:
+             vis: dict, geo_rev: int = -1, solver=None, jets: tuple[Jet, ...] = ()) -> np.ndarray:
         clock = time.perf_counter()
         factor = _air_factor(grid, vis)
         nx, ny, nz = (int(v) for v in grid.shape)
@@ -855,25 +992,34 @@ class WindSmokeTracer:
         z1 = min(float(hi_s[2]) + 0.18 * max(float(hi_s[2] - lo_s[2]), 0.4), float(hi_g[2]) - 2.0 * t_step_m)
         if z1 <= z0 + 0.10: z1 = min(float(hi_g[2]) - t_step_m, z0 + 0.16)
         feather_z = max(0.08, 0.22 * max(z1 - z0, 0.16))
-        key = (shape, geo_rev, round(float(w_dir[0]), 3), round(float(w_dir[1]), 3), round(u_emit, 3))
+        has_wind = float(np.linalg.norm(data["wind"][:2])) > 0.05
+        active_jets = tuple(j for j in jets if j.enabled and j.speed_ms > 0.0)
+        jets_key = tuple(
+            (round(j.position[0], 3), round(j.position[1], 3), round(j.position[2], 3),
+             round(j.direction[0], 3), round(j.direction[1], 3), round(j.direction[2], 3),
+             round(j.radius_m, 3), round(j.speed_ms, 2))
+            for j in active_jets
+        )
+        key = (shape, geo_rev, has_wind, round(float(w_dir[0]), 3), round(float(w_dir[1]), 3), round(u_emit, 3), jets_key)
         if self._emitter_key != key:
             self._emitter_key, self.last_frame = key, None
             self._u_min, self._u_max = u_dom_min, u_dom_max
             if self._gpu is not None: self._gpu.reset()
         priming = self.last_frame is None or frame <= self.last_frame
-        dt_sim = (min(4.2, 1.15 * u_dom_span / max(w_ref, 0.5))
+        v_ref = w_ref if has_wind else (max(0.5, 0.65 * max(j.speed_ms for j in active_jets)) if active_jets else w_ref)
+        dt_sim = (min(4.2, 1.15 * u_dom_span / max(v_ref, 0.5))
                   if priming
                   else min((frame - self.last_frame) / max(fps, 1.), 1.5))
         self.last_frame = frame
         sub_cap = 48 if priming else 24
-        n_sub = max(1, min(sub_cap, int(math.ceil(max(2.2 * w_ref, 1.0) * dt_sim / (1.15 * t_step_m)))))
+        n_sub = max(1, min(sub_cap, int(math.ceil(max(2.2 * v_ref, 1.0) * dt_sim / (1.15 * t_step_m)))))
         from nvidia import TracerGPU
         if self._gpu is None or self._gpu.shape != shape: self._gpu = TracerGPU(shape)
         emitter_params = (w_dir, w_perp, u_emit, sigma_u, v0, v1, feather_v, z0, z1, feather_z, u_dom_min, u_dom_max)
         self.field_gpu = self._gpu.step(
             solver, lo_g, t_step_m, emitter_params, key, n_sub,
             float(dt_sim / (n_sub * t_step_m)), int(vis["air_reach"]),
-            return_numpy=False,
+            return_numpy=False, has_wind=has_wind, jets=active_jets,
         )
         print(f"Wind smoke volume (GPU {t_step_m / MM:.0f} mm): {n_sub} substeps ({dt_sim:.2f} s sim) in {time.perf_counter() - clock:.3f} s", flush=True)
         return self.field_gpu
@@ -890,7 +1036,7 @@ class View:
         self.orbit_deg_s, self.orbit_active, self._orbit_angle_deg = float(orbit_deg_s), False, 0.0
         self._orbit_last_t = self._orbit_last_rot = None
         self._shot_warm = False
-        self.subject_box = self.streamlines = self.smoke_tracer = self.fields = self.vis = None
+        self.subject_box = self.streamlines = self.smoke_tracer = self.fields = self.vis = self.jet_nozzles = None
         self._cavity_cache = None
         self._body_ids_cache, self._body_kelvin_cache, self._body_pose_cache = [], [], []
 
@@ -908,7 +1054,7 @@ class View:
             for block in list(col):
                 if block.users == 0: col.remove(block)
         self.bodies.clear(); self.environment.clear(); self.glowing.clear()
-        self.fields = self.streamlines = self.smoke_tracer = self.subject_box = self._cavity_cache = None
+        self.fields = self.streamlines = self.smoke_tracer = self.subject_box = self._cavity_cache = self.jet_nozzles = None
         self._body_ids_cache, self._body_kelvin_cache, self._body_pose_cache = [], [], []
         self.vis = spec.visuals
         self.materials = {m.name: (m, surface_material(m, self.vis)) for m in spec.materials}
@@ -1095,6 +1241,9 @@ class View:
                 self._body_kelvin_cache[index] = np.array(new_k, np.float32, copy=True)
         if _p is not None:
             _p.add_stage("present_bodies_kelvin", time.perf_counter() - _t0)
+        jets = tuple(getattr(solver, "jets", ())) if solver is not None else ()
+        if jets or self.jet_nozzles is not None:
+            self.update_jets(jets)
         cmask, cgrid = self._get_cavity_mask(grid, data, geo_rev, solver=solver) if wind_streamlines else (None, grid)
         tracer_gpu = None
         if wind_smoke:
@@ -1102,17 +1251,24 @@ class View:
             if reuse_tracer and self.smoke_tracer.field_gpu is not None:
                 tracer_gpu = self.smoke_tracer.field_gpu
             else:
-                tracer_gpu = self.smoke_tracer.step(grid, data, frame, self.config.fps, self.subject_box, self.vis, geo_rev, solver=solver)
+                tracer_gpu = self.smoke_tracer.step(grid, data, frame, self.config.fps, self.subject_box, self.vis, geo_rev, solver=solver, jets=jets)
         elif self.smoke_tracer is not None:
             self.smoke_tracer.reset()
         if self.fields is None: self.fields = AirVolume(self.vis)
         self.fields.update(grid, data, self.config.ambient_c, ground_enabled=getattr(self, 'ground_enabled', True), solver=solver, tracer_gpu=tracer_gpu)
         if wind_streamlines:
             if self.streamlines is None: self.streamlines = WindStreamlines(self.vis)
-            self.streamlines.update(grid, data, self.subject_box, cmask, solver=solver, cavity_grid=cgrid)
+            self.streamlines.update(grid, data, self.subject_box, cmask, solver=solver, cavity_grid=cgrid, jets=jets)
         elif self.streamlines is not None:
             self.streamlines.hide()
         self.area.tag_redraw()
+
+    def update_jets(self, jets: tuple[Jet, ...]) -> None:
+        if not jets and self.jet_nozzles is None:
+            return
+        if self.jet_nozzles is None:
+            self.jet_nozzles = JetNozzles()
+        self.jet_nozzles.update(jets)
 
     def screenshot(self, path: Path):
         if self.fields is not None:

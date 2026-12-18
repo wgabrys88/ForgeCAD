@@ -5,8 +5,8 @@ import warp as wp
 
 import domain as _domain
 from domain import (
-    Arrays, Config, FACE_LINKS, GAS_OXYGEN, Grid, Item, K0,
-    LATTICE_DIRECTIONS, LATTICE_WEIGHTS, MM, Occupancy, Q,
+    Arrays, Config, FACE_LINKS, GAS_OXYGEN, Grid, Item, Jet, K0,
+    LATTICE_DIRECTIONS, LATTICE_WEIGHTS, MAX_JETS, MM, Occupancy, Q,
     SUBSTEPS_PER_BATCH, Scene, Tables, XYZ,
     paces, prime_state, relocate_bodies, require_physical, scene_physics_flags,
     sample_environment, shift_stored, wind_at,
@@ -441,6 +441,140 @@ def flow_boundary(d: Domain, geom: Geometry, mat: Substance, state: Fields,
 def _eq_dev_rho(e: wp.vec3, rho: float, drho: float, u: wp.vec3, weight: float) -> float:
     v = wp.dot(e, u)
     return weight * (drho + rho * (3.0 * v + 4.5 * v * v - 1.5 * wp.dot(u, u)))
+
+
+@wp.kernel(enable_backward=False)
+def apply_jets_flow(
+    d: Domain, geom: Geometry, state: Fields, low_m: wp.vec3,
+    jet_count: wp.array(dtype=int),
+    jet_pos: wp.array(dtype=wp.vec3),
+    jet_dir: wp.array(dtype=wp.vec3),
+    jet_params: wp.array(dtype=wp.vec4),
+    f_dst: wp.array(dtype=wp.float16),
+):
+    n_jets = jet_count[0]
+    if n_jets <= 0:
+        return
+    i = wp.tid()
+    if geom.material[i] != 0 or geom.porosity[i] <= 0.0:
+        return
+    nx = d.n[0]; ny = d.n[1]
+    x = i % nx
+    y = (i // nx) % ny
+    z = i // (nx * ny)
+    dx = d.dx
+    px = low_m[0] + (float(x) + 0.5) * dx
+    py = low_m[1] + (float(y) + 0.5) * dx
+    pz = low_m[2] + (float(z) + 0.5) * dx
+
+    best_w = float(0.0)
+    w_sum = float(0.0)
+    u_acc = wp.vec3(0.0, 0.0, 0.0)
+    for k in range(n_jets):
+        pos = jet_pos[k]
+        jdir = jet_dir[k]
+        prm = jet_params[k]
+        rad = wp.max(prm[0], 0.85 * dx)
+        spd = prm[1]
+        if spd <= 0.0:
+            continue
+        rx = px - pos[0]; ry = py - pos[1]; rz = pz - pos[2]
+        axial = rx * jdir[0] + ry * jdir[1] + rz * jdir[2]
+        if axial >= -0.5 * dx and axial <= 1.5 * dx:
+            ox = rx - axial * jdir[0]
+            oy = ry - axial * jdir[1]
+            oz = rz - axial * jdir[2]
+            r2 = ox * ox + oy * oy + oz * oz
+            if r2 <= rad * rad:
+                rn = wp.sqrt(r2) / rad
+                t = wp.clamp((rn - 0.5) / 0.5, 0.0, 1.0)
+                w_rad = 1.0 - t * t * (3.0 - 2.0 * t)
+                if w_rad > 0.0:
+                    u_acc = u_acc + jdir * (spd * w_rad)
+                    w_sum = w_sum + w_rad
+                    if w_rad > best_w:
+                        best_w = w_rad
+    if best_w <= 0.0:
+        return
+    u_tgt = u_acc / wp.max(w_sum, 1.0e-6)
+    spd_t = wp.length(u_tgt)
+    if spd_t > 0.16:
+        u_tgt = u_tgt * (0.16 / spd_t)
+    blend = 0.85 * best_w
+    u_cur = state.velocity[i]
+    u_new = u_cur * (1.0 - blend) + u_tgt * blend
+    state.velocity[i] = u_new
+    drho = wp.clamp(state.density[i] - 1.0, -0.08, 0.08)
+    rho = 1.0 + drho
+    state.density[i] = rho
+    count = geom.porosity.shape[0]
+    for q in range(19):
+        e_i = d.directions[q]
+        e = wp.vec3(float(e_i[0]), float(e_i[1]), float(e_i[2]))
+        feq = _eq_dev_rho(e, rho, drho, u_new, d.weights[q])
+        f_old = float(f_dst[q * count + i])
+        f_dst[q * count + i] = wp.float16((1.0 - blend) * f_old + blend * feq)
+
+
+@wp.kernel(enable_backward=False)
+def apply_jets_thermal(
+    d: Domain, geom: Geometry, db: Substance, state: Fields, low_m: wp.vec3,
+    jet_count: wp.array(dtype=int),
+    jet_pos: wp.array(dtype=wp.vec3),
+    jet_dir: wp.array(dtype=wp.vec3),
+    jet_params: wp.array(dtype=wp.vec4),
+    gas_dst: wp.array(dtype=wp.vec4),
+):
+    n_jets = jet_count[0]
+    if n_jets <= 0:
+        return
+    i = wp.tid()
+    if geom.material[i] != 0 or geom.porosity[i] <= 0.0:
+        return
+    nx = d.n[0]; ny = d.n[1]
+    x = i % nx
+    y = (i // nx) % ny
+    z = i // (nx * ny)
+    dx = d.dx
+    px = low_m[0] + (float(x) + 0.5) * dx
+    py = low_m[1] + (float(y) + 0.5) * dx
+    pz = low_m[2] + (float(z) + 0.5) * dx
+
+    best_w = float(0.0)
+    w_sum = float(0.0)
+    h_acc = float(0.0)
+    for k in range(n_jets):
+        pos = jet_pos[k]
+        jdir = jet_dir[k]
+        prm = jet_params[k]
+        rad = wp.max(prm[0], 0.85 * dx)
+        if prm[1] <= 0.0:
+            continue
+        rx = px - pos[0]; ry = py - pos[1]; rz = pz - pos[2]
+        axial = rx * jdir[0] + ry * jdir[1] + rz * jdir[2]
+        if axial >= -0.5 * dx and axial <= 1.5 * dx:
+            ox = rx - axial * jdir[0]
+            oy = ry - axial * jdir[1]
+            oz = rz - axial * jdir[2]
+            r2 = ox * ox + oy * oy + oz * oz
+            if r2 <= rad * rad:
+                rn = wp.sqrt(r2) / rad
+                t = wp.clamp((rn - 0.5) / 0.5, 0.0, 1.0)
+                w_rad = 1.0 - t * t * (3.0 - 2.0 * t)
+                if w_rad > 0.0:
+                    h_acc = h_acc + prm[2] * w_rad
+                    w_sum = w_sum + w_rad
+                    if w_rad > best_w:
+                        best_w = w_rad
+    if best_w <= 0.0:
+        return
+    h_tgt = h_acc / wp.max(w_sum, 1.0e-6)
+    blend = 0.85 * best_w
+    g_old = gas_dst[i]
+    g_tgt = wp.vec4(h_tgt, d.air[2], 0.0, 0.0)
+    g_new = g_old * (1.0 - blend) + g_tgt * blend
+    gas_dst[i] = g_new
+    state.gas_props[i] = properties(0, g_new[0], db)
 
 @wp.kernel(enable_backward=False)
 def coarse_to_fine(
@@ -1025,8 +1159,9 @@ def exchange(d: Domain, geom: Geometry, db: Substance, s: Fields, updated: wp.ar
     updated[i] = g
 
 def lattice(config: Config, grid: Grid, keys: tuple[XYZ, ...], items: tuple[Item, ...],
-            thermal_active: bool = True, ground_enabled: bool = True) -> tuple[Domain, int]:
-    dx, dt, steps = paces(config, grid, keys, items, thermal_active=thermal_active, ground_enabled=ground_enabled)
+            thermal_active: bool = True, ground_enabled: bool = True,
+            jets: tuple[Jet, ...] = ()) -> tuple[Domain, int]:
+    dx, dt, steps = paces(config, grid, keys, items, thermal_active=thermal_active, ground_enabled=ground_enabled, jets=jets)
     d = Domain()
     d.directions = wp.array(LATTICE_DIRECTIONS, dtype=wp.vec3i)
     d.weights = wp.array(LATTICE_WEIGHTS, dtype=float)
@@ -1049,9 +1184,11 @@ class Solver:
         self.grid, self.config = grid, config
         self.wind = () if calm else scene.wind
         self.thermal_active, self.combustion_active, _ = scene_physics_flags(scene, items, config)
+        self.jets: tuple[Jet, ...] = tuple(getattr(scene, "jets", ()))
         self.d, self.steps = lattice(config, grid, self.wind, items,
                                      thermal_active=self.thermal_active,
-                                     ground_enabled=scene.ground_enabled)
+                                     ground_enabled=scene.ground_enabled,
+                                     jets=self.jets)
         mode = ("coupled thermal" + (" + combustion" if self.combustion_active else "")) if self.thermal_active else "isothermal flow-only"
         print(f"Solver mode: {mode} ({self.steps} substeps/frame, dt={self.d.dt * 1e3:.3f} ms)", flush=True)
         self.scale = self.d.dx / self.d.dt
@@ -1159,6 +1296,17 @@ class Solver:
             self.fine_gusts = (wp.zeros(self.fine_steps, dtype=wp.vec3), wp.zeros(self.fine_steps, dtype=wp.vec3))
             self._fine_wind_buf = (np.empty((self.fine_steps, 3), np.float32), np.empty((self.fine_steps, 3), np.float32))
             print(f"Nested fine solver: {'x'.join(str(int(v)) for v in fg.shape)} at {fg.step:g} mm ({self.n_fine_interior} int, {self.n_fine_boundary} bnd, {self.n_fine_ghost} ghost, {self.n_restrict_coarse} restrict; {self.fine_steps} fine substeps/frame)", flush=True)
+        self._coarse_low_m = wp.vec3(*(grid.low * MM).tolist())
+        self._fine_low_m = wp.vec3(*(self.fine_grid.low * MM).tolist()) if self.fine_grid is not None else wp.vec3(0.0, 0.0, 0.0)
+        self.jet_count = wp.zeros(1, dtype=int)
+        self.jet_pos = wp.zeros(MAX_JETS, dtype=wp.vec3)
+        self.jet_dir = wp.zeros(MAX_JETS, dtype=wp.vec3)
+        self.jet_params = wp.zeros(MAX_JETS, dtype=wp.vec4)
+        self._jets_in_graph = any(j.enabled and j.speed_ms > 0.0 for j in self.jets)
+        self._upload_jets(self.jets)
+        if self._jets_in_graph:
+            active_n = sum(1 for j in self.jets if j.enabled and j.speed_ms > 0.0)
+            print(f"Forced-air jets active: {active_n}", flush=True)
         self._posed = None
         if _p is not None:
             wp.synchronize()
@@ -1168,6 +1316,31 @@ class Solver:
         if _p is not None:
             wp.synchronize()
             _p.add_startup("cuda_graph_record_s", time.perf_counter() - _t0)
+
+    def _upload_jets(self, jets: tuple[Jet, ...]) -> None:
+        active = [j for j in jets if j.enabled and j.speed_ms > 0.0][:MAX_JETS]
+        pos_np = np.zeros((MAX_JETS, 3), dtype=np.float32)
+        dir_np = np.zeros((MAX_JETS, 3), dtype=np.float32)
+        prm_np = np.zeros((MAX_JETS, 4), dtype=np.float32)
+        for k, j in enumerate(active):
+            pos_np[k] = j.position
+            dir_np[k] = j.direction
+            spd_lat = min(float(j.speed_ms) / max(self.scale, 1e-6), 0.16)
+            temp_c = self.config.ambient_c if j.temperature_c is None else float(j.temperature_c)
+            h_jet = float(self.tables.enthalpy(0, temp_c))
+            prm_np[k] = (float(j.radius_m), spd_lat, h_jet, 0.0)
+        wp.copy(self.jet_count, wp.array(np.array([len(active)], dtype=np.int32), dtype=int))
+        wp.copy(self.jet_pos, wp.array(pos_np, dtype=wp.vec3))
+        wp.copy(self.jet_dir, wp.array(dir_np, dtype=wp.vec3))
+        wp.copy(self.jet_params, wp.array(prm_np, dtype=wp.vec4))
+
+    def set_jets(self, jets: tuple[Jet, ...]) -> None:
+        self.jets = tuple(jets)
+        self._upload_jets(self.jets)
+        if not self._jets_in_graph and any(j.enabled and j.speed_ms > 0.0 for j in self.jets):
+            wp.synchronize()
+            self._jets_in_graph = True
+            self._record()
 
     def carry_fields(self, shift: tuple[int, int, int]):
         def bind(array, stride: int, population: bool = False):
@@ -1317,6 +1490,9 @@ class Solver:
                         if self.n_boundary > 0:
                             wp.launch(flow_boundary, self.n_boundary, [self.d, g, db, s, self.boundary_ids, self.gusts[slot], step, pop[src], pop[dst], vel[src]],
                                       device="cuda:0", block_dim=block[flow_boundary])
+                        if self._jets_in_graph:
+                            wp.launch(apply_jets_flow, n, [self.d, g, s, self._coarse_low_m, self.jet_count, self.jet_pos, self.jet_dir, self.jet_params, pop[dst]],
+                                      device="cuda:0", block_dim=256)
                         for fsub, alpha in ((0, 0.0), (1, 0.5)):
                             fsrc, fdst = fsub, 1 - fsub
                             if self.n_fine_ghost > 0:
@@ -1332,6 +1508,9 @@ class Solver:
                             if self.n_fine_boundary > 0:
                                 wp.launch(flow_boundary, self.n_fine_boundary, [self.fine_d, fg_dev, db, fs, self.fine_boundary_ids, self.fine_gusts[slot], 2 * step + fsub, f_pop[fsrc], f_pop[fdst], f_vel[fsrc]],
                                           device="cuda:0", block_dim=block[flow_boundary])
+                            if self._jets_in_graph:
+                                wp.launch(apply_jets_flow, self.fine_grid.count, [self.fine_d, fg_dev, fs, self._fine_low_m, self.jet_count, self.jet_pos, self.jet_dir, self.jet_params, f_pop[fdst]],
+                                          device="cuda:0", block_dim=256)
                         # 4. Restrict fine -> interior coarse at t + dt_c
                         if self.n_restrict_coarse > 0:
                             wp.launch(fine_to_coarse, self.n_restrict_coarse,
@@ -1360,6 +1539,9 @@ class Solver:
                         if self.n_boundary > 0:
                             wp.launch(flow_boundary, self.n_boundary, [self.d, g, db, s, self.boundary_ids, self.gusts[slot], step, pop[src], pop[dst], vel[src]],
                                       device="cuda:0", block_dim=block[flow_boundary])
+                        if self._jets_in_graph:
+                            wp.launch(apply_jets_flow, n, [self.d, g, s, self._coarse_low_m, self.jet_count, self.jet_pos, self.jet_dir, self.jet_params, pop[dst]],
+                                      device="cuda:0", block_dim=256)
                     if self.steps % 2:
                         wp.copy(pop[0], pop[1]); wp.copy(vel[0], vel[1])
                 elif self.fine_grid is not None:
@@ -1386,9 +1568,15 @@ class Solver:
                             if self.n_boundary > 0:
                                 wp.launch(flow_boundary, self.n_boundary, [self.d, g, db, s, self.boundary_ids, self.gusts[slot], step, pop[src], pop[dst], vel[src]],
                                           device="cuda:0", block_dim=block[flow_boundary])
+                            if self._jets_in_graph:
+                                wp.launch(apply_jets_flow, n, [self.d, g, s, self._coarse_low_m, self.jet_count, self.jet_pos, self.jet_dir, self.jet_params, pop[dst]],
+                                          device="cuda:0", block_dim=256)
                             if self.combustion_active:
                                 wp.launch(devolatilize, n, [self.d, g, db, s], device="cuda:0", block_dim=block[devolatilize])
                             wp.launch(exchange, n, [self.d, g, db, s, gas[dst]], device="cuda:0", block_dim=block[exchange])
+                            if self._jets_in_graph:
+                                wp.launch(apply_jets_thermal, n, [self.d, g, db, s, self._coarse_low_m, self.jet_count, self.jet_pos, self.jet_dir, self.jet_params, gas[dst]],
+                                          device="cuda:0", block_dim=256)
                             s.gas = gas[dst]
                             # 2. Advance fine 2 substeps
                             for fsub, alpha in ((0, 0.0), (1, 0.5)):
@@ -1406,9 +1594,15 @@ class Solver:
                                 if self.n_fine_boundary > 0:
                                     wp.launch(flow_boundary, self.n_fine_boundary, [self.fine_d, fg_dev, db, fs, self.fine_boundary_ids, self.fine_gusts[slot], 2 * step + fsub, f_pop[fsrc], f_pop[fdst], f_vel[fsrc]],
                                               device="cuda:0", block_dim=block[flow_boundary])
+                                if self._jets_in_graph:
+                                    wp.launch(apply_jets_flow, nf, [self.fine_d, fg_dev, fs, self._fine_low_m, self.jet_count, self.jet_pos, self.jet_dir, self.jet_params, f_pop[fdst]],
+                                              device="cuda:0", block_dim=256)
                                 if self.combustion_active:
                                     wp.launch(devolatilize, nf, [self.fine_d, fg_dev, db, fs], device="cuda:0", block_dim=block[devolatilize])
                                 wp.launch(exchange, nf, [self.fine_d, fg_dev, db, fs, f_gas[fdst]], device="cuda:0", block_dim=block[exchange])
+                                if self._jets_in_graph:
+                                    wp.launch(apply_jets_thermal, nf, [self.fine_d, fg_dev, db, fs, self._fine_low_m, self.jet_count, self.jet_pos, self.jet_dir, self.jet_params, f_gas[fdst]],
+                                              device="cuda:0", block_dim=256)
                                 fs.gas = f_gas[fdst]
                             # 3. Restrict fine -> interior coarse at t + dt_c
                             if self.n_restrict_coarse > 0:
@@ -1444,9 +1638,15 @@ class Solver:
                             if self.n_boundary > 0:
                                 wp.launch(flow_boundary, self.n_boundary, [self.d, g, db, s, self.boundary_ids, self.gusts[slot], step, pop[src], pop[dst], vel[src]],
                                           device="cuda:0", block_dim=block[flow_boundary])
+                            if self._jets_in_graph:
+                                wp.launch(apply_jets_flow, n, [self.d, g, s, self._coarse_low_m, self.jet_count, self.jet_pos, self.jet_dir, self.jet_params, pop[dst]],
+                                          device="cuda:0", block_dim=256)
                             if self.combustion_active:
                                 wp.launch(devolatilize, n, [self.d, g, db, s], device="cuda:0", block_dim=block[devolatilize])
                             wp.launch(exchange, n, [self.d, g, db, s, gas[dst]], device="cuda:0", block_dim=block[exchange])
+                            if self._jets_in_graph:
+                                wp.launch(apply_jets_thermal, n, [self.d, g, db, s, self._coarse_low_m, self.jet_count, self.jet_pos, self.jet_dir, self.jet_params, gas[dst]],
+                                          device="cuda:0", block_dim=256)
                             s.gas = gas[dst]
                             step += 1
                     if self.steps % 2:
@@ -1926,6 +2126,45 @@ def _tracer_build_emitter(
     emitter[i] = val if val > 0.005 else 0.0
 
 @wp.kernel(enable_backward=False)
+def _tracer_add_jet_emitters(
+    air: wp.array(dtype=wp.int8), lo_g: wp.vec3, t_step_m: float,
+    tnx: int, tny: int, tnz: int,
+    n_jets: int,
+    jet_pos: wp.array(dtype=wp.vec3),
+    jet_dir: wp.array(dtype=wp.vec3),
+    jet_rad: wp.array(dtype=float),
+    emitter: wp.array(dtype=float),
+):
+    idx = wp.tid()
+    if air[idx] == wp.int8(0):
+        return
+    ix = idx % tnx
+    iy = (idx // tnx) % tny
+    iz = idx // (tnx * tny)
+    px = lo_g[0] + (float(ix) + 0.5) * t_step_m
+    py = lo_g[1] + (float(iy) + 0.5) * t_step_m
+    pz = lo_g[2] + (float(iz) + 0.5) * t_step_m
+    val = emitter[idx]
+    for k in range(n_jets):
+        pos = jet_pos[k]
+        jdir = jet_dir[k]
+        rad = wp.max(jet_rad[k], 1.1 * t_step_m)
+        rx = px - pos[0]; ry = py - pos[1]; rz = pz - pos[2]
+        axial = rx * jdir[0] + ry * jdir[1] + rz * jdir[2]
+        if axial >= -0.25 * t_step_m and axial <= wp.max(2.5 * t_step_m, 1.5 * rad):
+            ox = rx - axial * jdir[0]
+            oy = ry - axial * jdir[1]
+            oz = rz - axial * jdir[2]
+            r2 = ox * ox + oy * oy + oz * oz
+            if r2 <= rad * rad:
+                rn = wp.sqrt(r2) / rad
+                t = wp.clamp((rn - 0.35) / 0.65, 0.0, 1.0)
+                w_rad = 1.0 - t * t * (3.0 - 2.0 * t)
+                val = wp.max(val, 0.95 * w_rad)
+    emitter[idx] = val
+
+
+@wp.kernel(enable_backward=False)
 def _tracer_inject(src: wp.array(dtype=float), emitter: wp.array(dtype=float),
                    dst: wp.array(dtype=float)):
     i = wp.tid()
@@ -2025,7 +2264,7 @@ class TracerGPU:
 
     def step(self, solver, lo_g: np.ndarray, t_step_m: float,
              emitter_params: tuple, emitter_key, n_sub: int, scale: float, reach: int,
-             return_numpy: bool = False):
+             return_numpy: bool = False, has_wind: bool = True, jets: tuple[Jet, ...] = ()):
         tnz, tny, tnx = self.shape
         _p = _domain.ACTIVE_PROFILER
         _t0 = time.perf_counter() if _p is not None else 0.0
@@ -2056,15 +2295,28 @@ class TracerGPU:
                 device="cuda:0",
             )
         if emitter_key != self._emitter_key:
-            w_dir, w_perp, u_emit, sigma_u, v0, v1, feather_v, z0, z1, feather_z, _, _ = emitter_params
-            wp.launch(
-                _tracer_build_emitter, self.n,
-                [self.air, lo_v, float(t_step_m), tnx, tny, tnz,
-                 wp.vec3(*w_dir.tolist()), wp.vec3(*w_perp.tolist()),
-                 float(u_emit), float(sigma_u), float(v0), float(v1), float(feather_v),
-                 float(z0), float(z1), float(feather_z), self.emitter],
-                device="cuda:0",
-            )
+            if has_wind:
+                w_dir, w_perp, u_emit, sigma_u, v0, v1, feather_v, z0, z1, feather_z, _, _ = emitter_params
+                wp.launch(
+                    _tracer_build_emitter, self.n,
+                    [self.air, lo_v, float(t_step_m), tnx, tny, tnz,
+                     wp.vec3(*w_dir.tolist()), wp.vec3(*w_perp.tolist()),
+                     float(u_emit), float(sigma_u), float(v0), float(v1), float(feather_v),
+                     float(z0), float(z1), float(feather_z), self.emitter],
+                    device="cuda:0",
+                )
+            else:
+                self.emitter.zero_()
+            active_jets = [j for j in jets if j.enabled and j.speed_ms > 0.0][:MAX_JETS]
+            if active_jets:
+                jp = wp.array(np.array([j.position for j in active_jets], dtype=np.float32), dtype=wp.vec3)
+                jd = wp.array(np.array([j.direction for j in active_jets], dtype=np.float32), dtype=wp.vec3)
+                jr = wp.array(np.array([j.radius_m for j in active_jets], dtype=np.float32), dtype=float)
+                wp.launch(
+                    _tracer_add_jet_emitters, self.n,
+                    [self.air, lo_v, float(t_step_m), tnx, tny, tnz, len(active_jets), jp, jd, jr, self.emitter],
+                    device="cuda:0",
+                )
             self._emitter_key = emitter_key
         for _ in range(n_sub):
             wp.launch(_tracer_inject, self.n, [self.f, self.emitter, self.f_inj], device="cuda:0")

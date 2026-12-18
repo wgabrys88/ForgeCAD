@@ -16,7 +16,7 @@ from mathutils import Matrix, Vector
 from display import add_glow, link, material, mesh_object, node, surface
 from lattice import K, Source
 
-ROOT = Path(__file__).resolve().parent.parent
+ROOT = Path(__file__).resolve().parent
 UNITS = {"m": 1., "mm": .001, "cm": .01, "in": .0254}
 CAD = {".stp", ".step", ".igs", ".iges"}
 KINDS = {
@@ -56,7 +56,7 @@ def arguments(argv=None):
     add("--wind-smoke-color")
     add("--slice")
     add("--shot-at", nargs=2, action="append", default=[])
-    for key in ("start", "calm", "wind-smoke", "wind-streamlines", "panel", "no-refine", "auto-ground", "align-wind"):
+    for key in ("start", "wind-smoke", "wind-streamlines", "panel", "no-refine", "auto-ground", "align-wind"):
         add("--" + key, action="store_true")
     for key, default in (("cell", 20.), ("scale", 1.), ("temperature", None), ("wind-speed", None),
                          ("wind-angle", None), ("wind-smoke-opacity", None), ("wall", None),

@@ -408,7 +408,7 @@ def run_phase3_checks(blender: Path, out_dir: Path) -> list[dict]:
     t0 = time.perf_counter()
     p5 = subprocess.run([
         str(blender), "--background", "--python-exit-code", "1", "--python", str(ROOT / "forgecad.py"), "--",
-        "MESH-CUBE.obj", "--device", "cpu", "--cell", "80", "--calm", "--wind-smoke", "--wind-streamlines",
+        "MESH-CUBE.obj", "--device", "cpu", "--cell", "80", "--wind-speed", "0", "--wind-smoke", "--wind-streamlines",
         "--jet=-1.2,0,0.2,1,0,0.2,0.2,4,20",
         "--heat-source=0,0,0.2,0.4,0.4,0.3,18000,1100",
         "--species=0,0,0.6,0.3,1.5",
@@ -416,7 +416,7 @@ def run_phase3_checks(blender: Path, out_dir: Path) -> list[dict]:
     ], cwd=str(ROOT), capture_output=True, text=True, check=False)
     out5 = (p5.stdout or "") + (p5.stderr or "")
     shot5_bytes = (ROOT / shot5).stat().st_size if (ROOT / shot5).is_file() else 0
-    hard_cuda = [i + 1 for i, line in enumerate((ROOT / "nvidia.py").read_text(encoding="utf-8").splitlines())
+    hard_cuda = [i + 1 for i, line in enumerate((ROOT / "lattice.py").read_text(encoding="utf-8").splitlines())
                  if 'device="cuda:0"' in line]
     cpu_ok = {
         "cpu_backend": "Backend warp CPU fallback" in out5,

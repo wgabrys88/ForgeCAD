@@ -3,8 +3,8 @@ import bpy
 import numpy as np
 import warp as wp
 
-import engine as _engine
-from engine import (
+import domain as _domain
+from domain import (
     Arrays, Config, FACE_LINKS, GAS_OXYGEN, Grid, Item, K0,
     LATTICE_DIRECTIONS, LATTICE_WEIGHTS, MM, Occupancy, Q,
     SUBSTEPS_PER_BATCH, Scene, Tables, XYZ,
@@ -816,7 +816,7 @@ class Solver:
         print(f"Solver mode: {mode} ({self.steps} substeps/frame, dt={self.d.dt * 1e3:.3f} ms)", flush=True)
         self.scale = self.d.dx / self.d.dt
         self.tables = Tables(scene.materials, config)
-        _p = _engine.ACTIVE_PROFILER
+        _p = _domain.ACTIVE_PROFILER
         _t0 = time.perf_counter() if _p is not None else 0.0
         static = sample_environment(grid, scene.environment, objects, self.tables)
         if _p is not None:
@@ -1194,7 +1194,7 @@ class Solver:
         return data
 
     def snapshot(self, frame: int) -> Arrays:
-        s, _p = self.s, _engine.ACTIVE_PROFILER
+        s, _p = self.s, _domain.ACTIVE_PROFILER
         _t0 = time.perf_counter() if _p is not None else 0.0
         self._bad.zero_()
         wp.launch(publish_state, self.grid.count, [s.velocity, s.gas, s.gas_props, s.density, s.solid_props,
@@ -1715,7 +1715,7 @@ class TracerGPU:
     def step(self, solver, lo_g: np.ndarray, t_step_m: float,
              emitter_params: tuple, emitter_key, n_sub: int, scale: float, reach: int) -> np.ndarray:
         tnz, tny, tnx = self.shape
-        _p = _engine.ACTIVE_PROFILER
+        _p = _domain.ACTIVE_PROFILER
         _t0 = time.perf_counter() if _p is not None else 0.0
         cgrid = solver.grid
         cnx, cny, cnz = (int(v) for v in cgrid.shape)

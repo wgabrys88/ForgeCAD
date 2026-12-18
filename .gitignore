@@ -1,8 +1,11 @@
 *
 !/.gitignore
+!/domain.py
 !/engine.py
 !/forgecad.py
 !/nvidia.py
+!/verify.py
+!/viz.py
 !/world.json
 !/docs/
 !/docs/*.png

@@ -1,0 +1,843 @@
+import copy
+import json
+import math
+import time
+from dataclasses import dataclass, replace
+from pathlib import Path
+
+import bmesh
+import bpy
+import numpy as np
+from mathutils import Matrix, Quaternion
+
+ROOT = Path(__file__).resolve().parent
+
+ACTIVE_PROFILER = None
+
+class Profiler:
+    def __init__(self, out_path: Path):
+        self.out_path = Path(out_path)
+        self.t_app_start = time.perf_counter()
+        self.last_slice_end = None
+        self.startup: dict[str, float] = {}
+        self.stages: dict[str, list[float]] = {}
+        self.meta: dict[str, object] = {}
+        self.frames_per_slice: list[int] = []
+        self.vdb_bytes: list[int] = []
+
+    def add_startup(self, name: str, dt: float) -> None:
+        self.startup[name] = self.startup.get(name, 0.0) + dt
+
+    def add_stage(self, name: str, dt: float) -> None:
+        self.stages.setdefault(name, []).append(dt)
+
+    def summarize(self, wall_elapsed_s: float) -> dict:
+        stage_stats = {}
+        for name, vals in self.stages.items():
+            arr = np.asarray(vals, dtype=np.float64)
+            tot = float(arr.sum())
+            stage_stats[name] = {
+                "count": int(arr.size),
+                "total_s": round(tot, 4),
+                "mean_ms": round(float(arr.mean() * 1000.0), 3) if arr.size else 0.0,
+                "p50_ms": round(float(np.percentile(arr, 50) * 1000.0), 3) if arr.size else 0.0,
+                "p95_ms": round(float(np.percentile(arr, 95) * 1000.0), 3) if arr.size else 0.0,
+                "pct_wall": round(100.0 * tot / max(wall_elapsed_s, 1e-9), 2),
+            }
+        return {
+            "wall_elapsed_s": round(wall_elapsed_s, 4),
+            "startup_s": {k: round(v, 4) for k, v in self.startup.items()},
+            "stages": stage_stats,
+            "frames_per_slice": {
+                "count": len(self.frames_per_slice),
+                "total": int(sum(self.frames_per_slice)),
+                "mean": round(float(np.mean(self.frames_per_slice)), 2) if self.frames_per_slice else 0.0,
+                "min": int(min(self.frames_per_slice)) if self.frames_per_slice else 0,
+                "max": int(max(self.frames_per_slice)) if self.frames_per_slice else 0,
+            },
+            "vdb_io": {
+                "files_written": len(self.vdb_bytes),
+                "total_mb": round(sum(self.vdb_bytes) / (1024.0 * 1024.0), 2),
+                "mean_mb": round((sum(self.vdb_bytes) / len(self.vdb_bytes)) / (1024.0 * 1024.0), 3) if self.vdb_bytes else 0.0,
+            },
+            "meta": self.meta,
+        }
+
+    def save(self, wall_elapsed_s: float) -> None:
+        report = self.summarize(wall_elapsed_s)
+        self.out_path.parent.mkdir(parents=True, exist_ok=True)
+        self.out_path.write_text(json.dumps(report, indent=2), encoding="utf-8")
+        print(f"Profile written to {self.out_path}", flush=True)
+        print("=== PROFILE SUMMARY ===", flush=True)
+        for k, v in report["startup_s"].items():
+            print(f"  startup.{k}: {v:.3f} s", flush=True)
+        for k, st in sorted(report["stages"].items(), key=lambda kv: kv[1]["total_s"], reverse=True):
+            print(f"  stage.{k:28s}: {st['total_s']:7.3f} s ({st['pct_wall']:5.1f}%) | n={st['count']:3d} | mean={st['mean_ms']:7.2f} ms | p50={st['p50_ms']:7.2f} ms | p95={st['p95_ms']:7.2f} ms", flush=True)
+
+    def record_run(self, app, solver, elapsed: float) -> None:
+        nx, ny, nz = (int(v) for v in app.grid.shape)
+        por, own, n_tot = solver.geo.p, solver.geo.owner, int(app.grid.count)
+        n_solid = int(np.count_nonzero(por == 0.0))
+        n_porous = int(np.count_nonzero((por > 0.0) & (por < 1.0)))
+        n_air = int(np.count_nonzero(por == 1.0))
+        n_ground = int(np.count_nonzero((own < 0) & (por < 1.0)))
+        n_subj = int(np.count_nonzero(own >= 0))
+        far_air = 0
+        if app.view.subject_box is not None:
+            lo_s, hi_s = np.asarray(app.view.subject_box[0], float) / MM - 100.0, np.asarray(app.view.subject_box[1], float) / MM + 100.0
+            cx = app.grid.low[0] + (np.arange(nx) + 0.5) * app.grid.step
+            cy = app.grid.low[1] + (np.arange(ny) + 0.5) * app.grid.step
+            cz = app.grid.low[2] + (np.arange(nz) + 0.5) * app.grid.step
+            in_near = ((cz[:, None, None] >= lo_s[2]) & (cz[:, None, None] <= hi_s[2]) &
+                       (cy[None, :, None] >= lo_s[1]) & (cy[None, :, None] <= hi_s[1]) &
+                       (cx[None, None, :] >= lo_s[0]) & (cx[None, None, :] <= hi_s[0])).ravel()
+            far_air = int(np.count_nonzero((por == 1.0) & (~in_near)))
+        total_substeps = int(app.frame) * int(solver.steps)
+        burst_s = sum(self.stages.get("solver_burst_gpu", []))
+        self.meta.update({
+            "grid_shape": [nx, ny, nz], "total_cells": n_tot, "cell_mm": float(app.grid.step),
+            "dx_m": float(solver.d.dx), "dt_s": float(solver.d.dt), "steps_per_frame": int(solver.steps),
+            "fps": int(app.config.fps), "total_frames": int(app.frame), "total_substeps": total_substeps,
+            "sim_seconds": round(float(app.frame) / float(app.config.fps), 3),
+            "sim_s_per_wall_s": round((float(app.frame) / float(app.config.fps)) / max(elapsed, 1e-9), 4),
+            "mlups_wall": round((n_tot * total_substeps) / max(elapsed, 1e-9) / 1e6, 2),
+            "mlups_burst": round((n_tot * total_substeps) / max(burst_s, 1e-9) / 1e6, 2),
+            "mlups_active_fluid_burst": round(((n_air + n_porous) * total_substeps) / max(burst_s, 1e-9) / 1e6, 2),
+            "cell_breakdown": {
+                "solid_cells": n_solid, "solid_pct": round(100.0 * n_solid / n_tot, 2),
+                "porous_partial_cells": n_porous, "porous_pct": round(100.0 * n_porous / n_tot, 2),
+                "air_cells": n_air, "air_pct": round(100.0 * n_air / n_tot, 2),
+                "ground_cells": n_ground, "ground_pct": round(100.0 * n_ground / n_tot, 2),
+                "subject_cells": n_subj, "subject_pct": round(100.0 * n_subj / n_tot, 2),
+                "far_field_air_gt100mm_cells": far_air, "far_field_air_pct": round(100.0 * far_air / n_tot, 2),
+            },
+            "published_bytes_per_slice": int(solver.published.numpy().nbytes),
+            "nested_refinement": None if solver.fine_grid is None else {
+                "coarse_shape": [int(v) for v in solver.grid.shape], "coarse_cells": int(solver.grid.count),
+                "coarse_cell_mm": float(solver.grid.step), "fine_shape": [int(v) for v in solver.fine_grid.shape],
+                "fine_cells": int(solver.fine_grid.count), "fine_cell_mm": float(solver.fine_grid.step),
+                "fine_offset": list(solver.fine_offset), "fine_steps_per_frame": int(solver.fine_steps),
+                "n_fine_interior": int(solver.n_fine_interior), "n_fine_boundary": int(solver.n_fine_boundary),
+                "n_fine_ghost": int(solver.n_fine_ghost), "n_restrict_coarse": int(solver.n_restrict_coarse),
+                "total_nested_cells": int(solver.grid.count + solver.fine_grid.count),
+            },
+            "kernel_calibration": solver.profile_kernels(),
+        })
+        self.save(elapsed)
+
+
+
+type XYZ = tuple[float, float, float]
+type Rotation = tuple[float, float, float, float]
+type Curve = tuple[tuple[float, float], ...]
+type Arrays = dict[str, np.ndarray]
+
+IDENTITY = (1., 0., 0., 0.)
+K0, MM, HALF = 273.15, 0.001, 0.5
+SUBSTEPS_PER_BATCH, Q, FACE_LINKS, EDGE_LINKS = 24, 19, 6, 12
+TABLE_COUNT, TABLE_TOP_C = 8192, 5000.
+LATTICE_REST, LATTICE_FACE, LATTICE_EDGE = 1. / 3., 1. / 18., 1. / 36.
+GAS_ENTHALPY, GAS_OXYGEN, GAS_FUEL, GAS_VAPOR = 0, 1, 2, 3
+MESH_MARGIN_MM, SEAT_CLEARANCE_MM = (400., 400., 400.), 2.
+COURSED, GRAIN, SOIL, METAL = "coursed", "grain", "soil", "metal"
+
+
+def _lattice_directions() -> tuple[tuple[int, int, int], ...]:
+    dirs = [(0, 0, 0)]
+    for v in ((1, 0, 0), (0, 1, 0), (0, 0, 1), (1, 1, 0), (1, -1, 0),
+              (1, 0, 1), (1, 0, -1), (0, 1, 1), (0, 1, -1)):
+        dirs.extend((v, tuple(-c for c in v)))
+    return tuple(dirs)
+
+LATTICE_DIRECTIONS = _lattice_directions()
+LATTICE_WEIGHTS = (LATTICE_REST, *([LATTICE_FACE] * FACE_LINKS), *([LATTICE_EDGE] * EDGE_LINKS))
+
+@dataclass(frozen=True, slots=True)
+class Config:
+    cell_mm: float = 20.
+    fps: int = 24
+    gravity: float = 9.81
+    lattice_speed: float = 0.085
+    smagorinsky: float = 0.14
+    ambient_c: float = 14.
+    air_density: float = 1.2041183
+    oxygen: float = 0.2314
+    heat_per_oxygen: float = 12_298_000.
+    diffusivity: float = 2.e-5
+    air_cp: Curve = ((14., 1006.37), (226.85, 1029.87), (526.85, 1098.69),
+                     (726.85, 1140.95), (1026.85, 1187.83), (1326.85, 1219.11))
+    oxidation_rate: float = 240.
+    gas_ignition_c: float = 376.85
+    gas_hot_c: float = 826.85
+    gas_soot_yield: float = .012
+    soot_oxidation: float = 6.
+    end_frame: int = 1_000_000
+
+@dataclass(frozen=True, slots=True)
+class Material:
+    name: str
+    density: float
+    cp: Curve
+    conductivity: Curve
+    color: XYZ
+    roughness: float
+    metallic: float = 0.
+    emissivity: float = 0.9
+    grain_mm: float = 4.
+    void: float = 0.
+    particle_mm: float = 0.
+    heating_value: float = 0.
+    ignition_c: float = 0.
+    hot_c: float = 0.
+    rate: float = 0.
+    soot_yield: float = 0.
+    finish: str = GRAIN
+
+@dataclass(frozen=True, slots=True)
+class Environment:
+    material: str
+    terrain: bool = True
+    initial_c: float = 14.
+
+@dataclass(frozen=True, slots=True)
+class Item:
+    name: str
+    material: str
+    position: XYZ
+    initial_c: float = 14.
+    fixed_to: str = ""
+    file: str = ""
+    photo: bool = False
+    rotation: Rotation = IDENTITY
+
+@dataclass(frozen=True, slots=True)
+class Scene:
+    name: str
+    environment: Environment
+    materials: tuple[Material, ...]
+    items: tuple[Item, ...]
+    wind: tuple[XYZ, ...]
+    sun: XYZ
+    sky_light: float
+    ground_enabled: bool
+    ground_margin_m: float
+    ground_depth_m: float
+    visuals: dict
+    up_axis: str | None = None
+
+def _deep_merge(base: dict, over: dict) -> dict:
+    out = copy.deepcopy(base)
+    for k, v in over.items():
+        if isinstance(v, dict) and isinstance(out.get(k), dict):
+            out[k] = _deep_merge(out[k], v)
+        else:
+            out[k] = copy.deepcopy(v)
+    return out
+
+def load_world(mesh_path: Path | None = None) -> dict:
+    data = json.loads((ROOT / "world.json").read_text(encoding="utf-8"))
+    if mesh_path is not None:
+        for sidecar in (Path(f"{mesh_path}.json"), mesh_path.with_suffix(".json")):
+            if sidecar.is_file():
+                over = json.loads(sidecar.read_text(encoding="utf-8"))
+                if "materials" in over:
+                    by_name = {m["name"]: m for m in data["materials"]}
+                    for m in over["materials"]:
+                        by_name[m["name"]] = _deep_merge(by_name.get(m["name"], {}), m)
+                    data["materials"] = list(by_name.values())
+                    over = {k: v for k, v in over.items() if k != "materials"}
+                data = _deep_merge(data, over)
+                break
+    return data
+
+def build_materials(raw: list[dict]) -> tuple[Material, ...]:
+    out = []
+    for m in raw:
+        out.append(Material(
+            name=m["name"], density=float(m["density"]),
+            cp=tuple((float(t), float(v)) for t, v in m["cp"]),
+            conductivity=tuple((float(t), float(v)) for t, v in m["conductivity"]),
+            color=tuple(float(c) for c in m["color"]),
+            roughness=float(m["roughness"]),
+            metallic=float(m.get("metallic", 0.)),
+            emissivity=float(m.get("emissivity", 0.9)),
+            grain_mm=float(m.get("grain_mm", 4.)),
+            void=float(m.get("void", 0.)),
+            particle_mm=float(m.get("particle_mm", 0.)),
+            heating_value=float(m.get("heating_value", 0.)),
+            ignition_c=float(m.get("ignition_c", 0.)),
+            hot_c=float(m.get("hot_c", 0.)),
+            rate=float(m.get("rate", 0.)),
+            soot_yield=float(m.get("soot_yield", 0.)),
+            finish=str(m.get("finish", GRAIN)),
+        ))
+    return tuple(out)
+
+def parse_body(token: str) -> tuple[str, float, str, str]:
+    parts = token.split("@")
+    if len(parts) not in (3, 4) or any(not part for part in parts):
+        raise ValueError(f"Object {token!r} must be Material@celsius@name or Material@celsius@name@fixedto")
+    material, raw, name = parts[0], parts[1], parts[2]
+    parent = parts[3] if len(parts) == 4 else ""
+    try:
+        temperature = float(raw)
+    except ValueError as error:
+        raise ValueError(f"Temperature in {token!r} is not a number") from error
+    if not math.isfinite(temperature):
+        raise ValueError(f"Temperature in {token!r} is not finite")
+    return material, temperature, name, parent
+
+_TOKENS: dict[str, list[str]] = {}
+_KIND: dict[str, str] = {}
+
+def photo_mapped(path: Path) -> bool:
+    with path.open(encoding="utf-8", errors="replace") as lines:
+        libraries = [word for line in lines if line.startswith("mtllib ") for word in line.split()[1:]]
+    for library in libraries:
+        mtl = path.parent / library
+        if mtl.is_file():
+            with mtl.open(encoding="utf-8", errors="replace") as lines:
+                if any(line.startswith("map_Kd ") for line in lines):
+                    return True
+    return False
+
+def body_tokens(path: Path) -> list[str]:
+    key = str(path.resolve())
+    if key not in _TOKENS:
+        with path.open(encoding="utf-8", errors="replace") as lines:
+            tokens = [line[2:].strip() for line in lines if line.startswith("o ")]
+        if any("@" in token for token in tokens):
+            _KIND[key] = "bodies"
+        else:
+            _KIND[key] = "photo" if not tokens or photo_mapped(path) else "plain"
+            tokens = []
+        _TOKENS[key] = tokens
+    return _TOKENS[key]
+
+def plain_kind(path: Path) -> str:
+    body_tokens(path)
+    return _KIND[str(path.resolve())]
+
+def make_wind_keys(speed: float, angle_deg: float) -> tuple[XYZ, ...]:
+    if speed <= 0.:
+        return ()
+    ang = float(angle_deg) % 360.
+    return ((0., float(speed), ang), (30., float(speed), ang))
+
+def bodies_scene(path: Path, world_cfg: dict, config: Config, material: str, celsius: float,
+                 wind_speed: float, wind_angle: float) -> Scene:
+    materials = build_materials(world_cfg["materials"])
+    known = {row.name for row in materials}
+    relative = path.resolve().relative_to(ROOT).as_posix()
+    tokens = body_tokens(path)
+    photo = plain_kind(path) == "photo"
+    specs = [parse_body(token) for token in tokens] or [(material, celsius, path.stem, "")]
+    names = [name for _, _, name, _ in specs]
+    if len(names) != len(set(names)):
+        raise ValueError(f"Body names in {path.name} must be unique")
+    items = []
+    for mat, temp, name, parent in specs:
+        if mat not in known:
+            raise ValueError(f"Unknown material {mat} on {name}")
+        if parent and parent not in names:
+            raise ValueError(f"{name} is fixed to unknown body {parent}")
+        items.append(Item(name, mat, (0., 0., 0.), initial_c=temp, fixed_to=parent, file=relative, photo=photo))
+    w = world_cfg["world"]
+    g = w["ground"]
+    ground = Environment(g["material"], terrain=True, initial_c=config.ambient_c)
+    sun = tuple(float(v) for v in w["sun"])
+    return Scene(
+        path.stem, ground, materials, tuple(items), make_wind_keys(wind_speed, wind_angle),
+        sun, float(w["sky_light"]), bool(g.get("enabled", True)),
+        float(g["margin_m"]), float(g["depth_m"]), world_cfg["visuals"],
+        up_axis=world_cfg.get("up_axis"),
+    )
+
+def basis(pose: np.ndarray) -> np.ndarray:
+    return np.array(Quaternion(pose[3:]).normalized().to_matrix())
+
+def rest(item: Item) -> np.ndarray:
+    return np.array((*item.position, *item.rotation), float)
+
+def bounds(item: Item, pose: np.ndarray, local=None) -> tuple[np.ndarray, np.ndarray]:
+    if local is None:
+        raise ValueError(f"Mesh bounds are unknown for {item.name}")
+    lo, hi = (np.asarray(local[0], float), np.asarray(local[1], float))
+    corners = np.array([[x, y, z] for x in (lo[0], hi[0]) for y in (lo[1], hi[1]) for z in (lo[2], hi[2])])
+    world = corners @ basis(pose).T + pose[:3]
+    return world.min(0), world.max(0)
+
+def subject_bounds(items: tuple[Item, ...], local_bounds) -> tuple[np.ndarray, np.ndarray]:
+    boxes = np.stack([bounds(item, rest(item), local_bounds[i]) for i, item in enumerate(items)])
+    return boxes[:, 0].min(0), boxes[:, 1].max(0)
+
+def mesh_world(mesh: bpy.types.Mesh, matrix: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    coords = np.empty((len(mesh.vertices), 3), np.float32)
+    mesh.vertices.foreach_get("co", coords.ravel())
+    world = (coords @ matrix[:3, :3].T + matrix[:3, 3]) / MM
+    mesh.calc_loop_triangles()
+    tris = np.empty((len(mesh.loop_triangles), 3), np.int32)
+    mesh.loop_triangles.foreach_get("vertices", tris.ravel())
+    return world, tris
+
+@dataclass(slots=True)
+class Grid:
+    low: np.ndarray
+    shape: np.ndarray
+    step: float
+
+    @classmethod
+    def around(cls, items: tuple[Item, ...], config: Config, local_bounds=(),
+               margin: tuple[float, ...] = MESH_MARGIN_MM, sink_mm: float = 0.):
+        b_lo, b_hi = subject_bounds(items, local_bounds)
+        if len(margin) == 6:
+            mx0, mx1, my0, my1, mz0, mz1 = margin
+        else:
+            mx0 = mx1 = margin[0]; my0 = my1 = margin[1]; mz0 = min(mx0, my0); mz1 = margin[2]
+        h = config.cell_mm
+        below = sink_mm if sink_mm else mz0
+        lo = np.floor((b_lo - (mx0, my0, below)) / h)
+        hi = np.ceil((b_hi + (mx1, my1, mz1)) / h)
+        return cls(lo * h, (hi - lo).astype(int), h)
+
+    @property
+    def count(self) -> int:
+        return int(self.shape.prod())
+
+    @property
+    def high(self) -> np.ndarray:
+        return self.low + self.shape * self.step
+
+    def indices(self, xyz: np.ndarray) -> np.ndarray:
+        x, y, z = np.clip(np.floor((xyz - self.low) / self.step).astype(int), 0, self.shape - 1).T
+        return x + self.shape[0] * (y + self.shape[1] * z)
+
+    def centres(self, ids: np.ndarray) -> np.ndarray:
+        nx, ny, nz = self.shape
+        xyz = np.column_stack((ids % nx, ids // nx % ny, ids // (nx * ny)))
+        return self.low + (xyz + .5) * self.step
+
+    def cells(self, low: XYZ, high: XYZ) -> np.ndarray:
+        begin = np.maximum(0, np.floor((low - self.low) / self.step).astype(int))
+        end = np.minimum(self.shape, np.ceil((high - self.low) / self.step).astype(int))
+        x, y, z = (np.arange(a, b) for a, b in zip(begin, end))
+        return (x + self.shape[0] * (y[:, None] + self.shape[1] * z[:, None, None])).ravel()
+
+def domain_margins(
+    b_lo: np.ndarray, b_hi: np.ndarray, wind_vec: np.ndarray,
+    dx_outer: float, sink_mm: float, thermal_active: bool,
+) -> tuple[float, float, float, float, float, float]:
+    span = b_hi - b_lo
+    l_wake = float(np.clip(max(float(span[2]), 0.45 * float(min(span[0], span[1]))), 400.0, 2200.0))
+    m_min = np.array((MESH_MARGIN_MM[0], MESH_MARGIN_MM[0], MESH_MARGIN_MM[1], MESH_MARGIN_MM[1], MESH_MARGIN_MM[2]), float)
+    m_lat = max(650.0, 1.35 * l_wake)
+    m_top = max(900.0, 2.00 * l_wake) if thermal_active else max(700.0, 1.50 * l_wake)
+    w_xy = np.array((float(wind_vec[0]), float(wind_vec[1])), float)
+    w_spd = float(np.linalg.norm(w_xy))
+    if w_spd > 0.05:
+        wx, wy = float(w_xy[0] / w_spd), float(w_xy[1] / w_spd)
+        m_up = max(600.0, 1.30 * l_wake)
+        m_down = max(1800.0, 4.80 * l_wake)
+        mx0 = m_lat + (m_down - m_lat) * max(0.0, -wx) + (m_up - m_lat) * max(0.0, wx)
+        mx1 = m_lat + (m_down - m_lat) * max(0.0, wx) + (m_up - m_lat) * max(0.0, -wx)
+        my0 = m_lat + (m_down - m_lat) * max(0.0, -wy) + (m_up - m_lat) * max(0.0, wy)
+        my1 = m_lat + (m_down - m_lat) * max(0.0, wy) + (m_up - m_lat) * max(0.0, -wy)
+    else:
+        mx0 = mx1 = my0 = my1 = m_lat
+    m_des = np.array((mx0, mx1, my0, my1, m_top), float)
+
+    def _count(m5: np.ndarray) -> int:
+        below = sink_mm if sink_mm else min(float(m5[0]), float(m5[2]))
+        lo = np.floor((b_lo - (m5[0], m5[2], below)) / dx_outer)
+        hi = np.ceil((b_hi + (m5[1], m5[3], m5[4])) / dx_outer)
+        return int(np.maximum(hi - lo, 1).prod())
+
+    n_subj = int(np.maximum(np.ceil(span / dx_outer), 1).prod())
+    budget = (max(620_000, min(950_000, int(3.2 * n_subj))) if thermal_active
+              else max(550_000, min(1_150_000, int(2.6 * n_subj))))
+    if _count(m_des) <= budget:
+        m_use = m_des
+    elif _count(m_min) >= budget:
+        m_use = m_min
+    else:
+        a_lo, a_hi = 0.0, 1.0
+        for _ in range(14):
+            mid = 0.5 * (a_lo + a_hi)
+            if _count(m_min + mid * (m_des - m_min)) <= budget:
+                a_lo = mid
+            else:
+                a_hi = mid
+        m_use = m_min + a_lo * (m_des - m_min)
+    return (float(m_use[0]), float(m_use[1]), float(m_use[2]), float(m_use[3]),
+            min(float(m_use[0]), float(m_use[2])), float(m_use[4]))
+
+def plan_nested_grids(
+    items: tuple[Item, ...], config: Config, local_bounds,
+    margin: XYZ, full_depth_mm: float, ground_enabled: bool,
+    thermal_active: bool, allow_refine: bool = True,
+    wind_keys: tuple[XYZ, ...] = (),
+) -> tuple[Grid, Grid | None, tuple[int, int, int] | None]:
+    dx_f = float(config.cell_mm)
+    dx_c = 2.0 * dx_f
+    use_nested = bool(items) and allow_refine and not thermal_active
+    b_lo, b_hi = subject_bounds(items, local_bounds)
+    w0 = wind_at(wind_keys, 0.)
+    depth_u = (min(full_depth_mm, max(300., 4. * dx_f)) if thermal_active else min(full_depth_mm, 2. * dx_f)) if ground_enabled else 0.
+    depth_c = min(full_depth_mm, 2.0 * dx_c) if ground_enabled else 0.0
+    ext_margin = domain_margins(b_lo, b_hi, w0, dx_c if use_nested else dx_f,
+                                depth_c if use_nested else depth_u, thermal_active) if items else margin
+    uniform = Grid.around(items, config, local_bounds, ext_margin, depth_u)
+    if not use_nested:
+        return uniform, None, None
+    coarse_cfg = replace(config, cell_mm=dx_c)
+    coarse = Grid.around(items, coarse_cfg, local_bounds, ext_margin, depth_c)
+    cnx, cny, cnz = (int(v) for v in coarse.shape)
+    span = b_hi - b_lo
+    pad_xy = max(2.0 * dx_c, 0.08 * float(min(span[0], span[1])))
+    pad_top = max(2.0 * dx_c, 0.15 * float(span[2]))
+    pad_bot = dx_c
+    w_xy = np.array((float(w0[0]), float(w0[1])), float)
+    w_spd = float(np.linalg.norm(w_xy))
+    l_wake = float(np.clip(max(float(span[2]), 0.45 * float(min(span[0], span[1]))), 400.0, 2200.0))
+    pad_dn = min(0.35 * l_wake, 400.0) if w_spd > 0.05 else 0.0
+    wx, wy = (float(w_xy[0] / w_spd), float(w_xy[1] / w_spd)) if w_spd > 0.05 else (0.0, 0.0)
+
+    i0 = max(1, int(math.floor((float(b_lo[0]) - pad_xy - pad_dn * max(0.0, -wx) - float(coarse.low[0])) / dx_c)))
+    i1 = min(cnx - 1, int(math.ceil((float(b_hi[0]) + pad_xy + pad_dn * max(0.0, wx) - float(coarse.low[0])) / dx_c)))
+    j0 = max(1, int(math.floor((float(b_lo[1]) - pad_xy - pad_dn * max(0.0, -wy) - float(coarse.low[1])) / dx_c)))
+    j1 = min(cny - 1, int(math.ceil((float(b_hi[1]) + pad_xy + pad_dn * max(0.0, wy) - float(coarse.low[1])) / dx_c)))
+    k0_raw = int(math.floor((float(b_lo[2]) - pad_bot - float(coarse.low[2])) / dx_c))
+    k0 = 0 if k0_raw <= 0 else max(1, k0_raw)
+    k1 = min(cnz - 1, int(math.ceil((float(b_hi[2]) + pad_top - float(coarse.low[2])) / dx_c)))
+
+    if (i1 - i0) < 4 or (j1 - j0) < 4 or (k1 - k0) < 3:
+        return uniform, None, None
+    fine_low = coarse.low + np.array([i0, j0, k0], float) * dx_c
+    fine_shape = np.array([(i1 - i0) * 2, (j1 - j0) * 2, (k1 - k0) * 2], dtype=int)
+    fine = Grid(fine_low, fine_shape, dx_f)
+
+    n_u, n_c, n_f = uniform.count, coarse.count, fine.count
+    fine_vol_frac = n_f / max(n_u, 1)
+    work_ratio = (n_c + 2 * n_f) / max(2 * n_u, 1)
+    if (fine_vol_frac < 0.60 and work_ratio < 0.68) or (n_u > 1_800_000 and fine_vol_frac < 0.75):
+        return coarse, fine, (i0, j0, k0)
+    return uniform, None, None
+
+def wind_at(keys: tuple[XYZ, ...], seconds: float) -> np.ndarray:
+    if not keys:
+        return np.zeros(3)
+    t = seconds % keys[-1][0]
+    for a, b in zip(keys, keys[1:]):
+        if t < b[0]:
+            f = .5 - .5 * math.cos(math.pi * (t - a[0]) / (b[0] - a[0]))
+            speed = a[1] + f * (b[1] - a[1])
+            angle = math.radians(a[2] + f * math.remainder(b[2] - a[2], 360))
+            return speed * np.array((math.cos(angle), math.sin(angle), 0.))
+    raise ValueError("Wind keys must start at zero and end at a positive time")
+
+class Tables:
+    def __init__(self, materials: tuple[Material, ...], config: Config):
+        self.ids = {m.name: i for i, m in enumerate(materials, 1)}
+        air = Material("Atmosphere", config.air_density, config.air_cp, (), (1, 1, 1), 0)
+        self.rows = (air, *materials)
+        self.capacity = np.array([m.density * m.heating_value / config.heat_per_oxygen for m in self.rows])
+        count = TABLE_COUNT
+        t = np.linspace(config.ambient_c, TABLE_TOP_C, count)
+        kelvin = t + K0
+        self.step = np.empty(len(self.rows))
+        self.curves = np.empty((len(self.rows), count, 3), np.float32)
+        for i, m in enumerate(self.rows):
+            cp = np.interp(t, *zip(*m.cp)) * m.density
+            k = np.interp(t, *zip(*m.conductivity)) if i else .0241 * (kelvin / 273.) ** 1.5 * 467. / (kelvin + 194.)
+            h = np.r_[0., np.cumsum(.5 * (cp[1:] + cp[:-1]) * np.diff(t))]
+            self.step[i] = h[-1] / (count - 1)
+            energy = np.arange(count) * self.step[i]
+            self.curves[i] = np.column_stack([np.interp(energy, h, v) for v in (kelvin, k, cp)])
+        from nvidia import bind_tables
+        self.device = bind_tables(self)
+
+    def enthalpy(self, m: int, celsius: float) -> float:
+        curve = self.curves[m, :, 0]
+        return self.step[m] * np.interp(celsius + K0, curve, np.arange(curve.size))
+
+def sample_environment(grid: Grid, env: Environment, objects: list[bpy.types.Object],
+                       tables: Tables) -> tuple[np.ndarray, np.ndarray]:
+    air = np.zeros(grid.count, np.int32), np.ones(grid.count, np.float32)
+    if not objects:
+        return air
+    vertices, faces, offset = [], [], 0
+    for ob in objects:
+        world, tris = mesh_world(ob.data, np.array(ob.matrix_world))
+        for chunk in np.array_split(tris, 1 + len(tris) // 100000):
+            points = world[chunk]
+            choose = np.all((points.max(1) >= grid.low) & (points.min(1) <= grid.high), axis=1)
+            faces.append(chunk[choose] + offset)
+        vertices.append(world)
+        offset += len(world)
+    chunks = [chunk for chunk in faces if len(chunk)]
+    if not chunks:
+        return air
+    indices = np.concatenate(chunks)
+    if not indices.size:
+        return air
+    used, flat = np.unique(indices.ravel(), return_inverse=True)
+    points = np.vstack(vertices)[used]
+    from nvidia import sample_solid
+    solid = sample_solid(grid, points, flat, env.terrain)
+    mid = np.where(solid > 0, tables.ids[env.material], 0).astype(np.int32)
+    return mid, 1. - solid * np.array([1. - r.void for r in tables.rows], np.float32)[mid]
+
+def shift_stored(grid: Grid, shift: tuple[int, int, int], fields) -> None:
+    ox, oy, oz = (int(v) for v in shift)
+    if (ox, oy, oz) == (0, 0, 0):
+        return
+    nx, ny, nz = (int(v) for v in grid.shape)
+    span = lambda n, d: (slice(0, n - d), slice(d, n)) if d >= 0 else (slice(-d, n), slice(0, n + d))
+    (zs, zd), (ys, yd), (xs, xd) = span(nz, oz), span(ny, oy), span(nx, ox)
+    for read, write, stride, population in fields:
+        data = read()
+        orig_dtype = np.asarray(data).dtype
+        flat = np.ascontiguousarray(data, orig_dtype).ravel()
+        vol = flat.reshape(stride, nz, ny, nx).transpose(1, 2, 3, 0) if population else flat.reshape(nz, ny, nx, stride)
+        out = vol.copy()
+        out[zd, yd, xd] = vol[zs, ys, xs]
+        moved = out.transpose(3, 0, 1, 2) if population else out
+        write(np.ascontiguousarray(moved, orig_dtype).reshape(np.shape(data)))
+
+def nearest_occupied(grid: Grid, occupied: np.ndarray, points: np.ndarray) -> np.ndarray:
+    guess = grid.indices(np.asarray(points, np.float64))
+    occupied = np.asarray(occupied, np.int64)
+    member = np.zeros(int(grid.count), np.bool_); member[occupied] = True
+    donor = guess.copy()
+    missing = np.flatnonzero(~member[guess])
+    if not missing.size:
+        return donor
+    nx, ny, nz = (int(v) for v in grid.shape)
+    base = guess[missing]
+    bx, by, bz = (base % nx).astype(np.int32), ((base // nx) % ny).astype(np.int32), (base // (nx * ny)).astype(np.int32)
+    unresolved = np.ones(missing.size, np.bool_)
+    chosen = np.full(missing.size, int(occupied[0]), np.int64)
+    for r in range(1, 31):
+        still = np.flatnonzero(unresolved)
+        if not still.size: break
+        ax = np.arange(-r, r + 1, dtype=np.int32)
+        ox, oy, oz = (a.ravel() for a in np.meshgrid(ax, ax, ax, indexing="ij"))
+        sh = np.maximum(np.maximum(np.abs(ox), np.abs(oy)), np.abs(oz)) == r
+        ox, oy, oz = ox[sh], oy[sh], oz[sh]
+        for s in range(0, still.size, 2048):
+            part = still[s:s + 2048]
+            x, y, z = bx[part, None] + ox, by[part, None] + oy, bz[part, None] + oz
+            valid = (x >= 0) & (x < nx) & (y >= 0) & (y < ny) & (z >= 0) & (z < nz)
+            lin = np.where(valid, x + nx * (y + ny * z), 0).astype(np.int64)
+            hit = np.where(valid, member[lin], False)
+            rows = np.flatnonzero(hit.any(axis=1))
+            if rows.size:
+                chosen[part[rows]] = lin[rows, hit[rows].argmax(axis=1)]
+                unresolved[part[rows]] = False
+    donor[missing] = chosen
+    return donor
+
+def relocate_bodies(solver, poses: np.ndarray, expose, read_extensive, write_extensive) -> None:
+    geo = solver.geo
+    old_cells, old_p, old_poses, old_owner = geo.cells, geo.p, geo.poses, geo.owner
+    geo.update(poses, 1. / solver.config.fps)
+    poses = geo.poses
+    solver.carry_fields(geo.carry)
+    freed = np.flatnonzero((old_p == 0) & (geo.p > 0))
+    if freed.size:
+        expose(freed)
+    energy, fuel = read_extensive()
+    previous = np.column_stack((energy, fuel))
+    covered = (old_owner < 0) & (geo.owner >= 0)
+    solver.buried[covered] = previous[covered]
+    uncovered = (old_owner >= 0) & (geo.owner < 0)
+    energy[uncovered], fuel[uncovered] = solver.buried[uncovered].T
+    for old, new, before, now in zip(old_cells, geo.cells, old_poses, poses):
+        if not len(new): continue
+        if not len(old):
+            energy[new], fuel[new] = 0., solver.tables.capacity[geo.mid[new]]
+            continue
+        points = (solver.grid.centres(new) - now[:3]) @ basis(now) @ basis(before).T + before[:3]
+        sample = nearest_occupied(solver.grid, old, points)
+        values = previous[sample]
+        total = (1. - old_p[old]).astype(float) @ previous[old]
+        weight = 1. - geo.p[new]
+        for k in range(2):
+            integral = weight.astype(float) @ values[:, k]
+            values[:, k] = values[:, k] * (total[k] / integral) if integral > 0. else total[k] / weight.sum()
+        energy[new], fuel[new] = values.T
+    write_extensive(energy, fuel)
+
+def require_physical(frame: int, data: dict) -> dict:
+    if not all(np.isfinite(v).all() for v in data.values()):
+        raise FloatingPointError(f"Nonfinite physical state at frame {frame}")
+    if min(data["temperature"].min(), data["surface"].min()) <= 0.:
+        raise FloatingPointError(f"Invalid absolute temperature at frame {frame}")
+    if data["rho"].min() <= 0. or data["gas"][:, 1:].min() < -1.e-6:
+        raise FloatingPointError(f"Invalid density or concentration at frame {frame}")
+    return data
+
+def live_mesh(obj: bpy.types.Object) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    evaluated = obj.evaluated_get(bpy.context.evaluated_depsgraph_get())
+    mesh = evaluated.to_mesh()
+    try:
+        world, triangles = mesh_world(mesh, np.array(evaluated.matrix_world))
+    finally:
+        evaluated.to_mesh_clear()
+    pose = np.array((*(evaluated.matrix_world.translation / MM), *evaluated.matrix_world.to_quaternion()), float)
+    return world, triangles, pose
+
+class Occupancy:
+    def __init__(self, grid: Grid, items: tuple[Item, ...], tables: Tables, background: tuple[np.ndarray, np.ndarray], scale: float, bodies=()):
+        self.grid, self.items, self.db, self.background, self.scale, self.bodies = grid, items, tables, background, scale, tuple(bodies)
+        from nvidia import bind_geometry
+        self.device = bind_geometry(grid)
+        self.poses = np.stack([rest(item) for item in items]) if items else np.zeros((0, 7))
+        self.carry = (0, 0, 0)
+        self.revision = 0
+        self.update(self.poses, 1.)
+
+    def update(self, poses: np.ndarray, dt: float):
+        from nvidia import sample_solid
+        n = self.grid.count; poses = np.array(poses, float, copy=True)
+        bpy.context.view_layer.update()
+        live = []
+        for idx, item in enumerate(self.items):
+            if idx >= len(self.bodies): raise RuntimeError(f"No Blender object for {item.name}")
+            world, tris, pose = live_mesh(self.bodies[idx]); poses[idx] = pose
+            live.append(None if not world.size or not tris.size else (world, tris))
+        self.mid, self.p = (a.copy() for a in self.background)
+        self.owner, self.wall = np.full(n, -1, np.int32), np.zeros((n, 3), np.float32)
+        self.cells, mesh_shifts, kept = [], [], []
+        for i, (item, old, pose) in enumerate(zip(self.items, self.poses, poses)):
+            if live[i] is None:
+                ids, share = np.empty(0, np.int64), np.empty(0, np.float32)
+            else:
+                world, tris = live[i]
+                cand = self.grid.cells(tuple(world.min(0).tolist()), tuple(world.max(0).tolist()))
+                if cand.size:
+                    frac = sample_solid(self.grid, world, tris, False, cand)
+                    hit = frac > 0.
+                    ids, share = cand[hit], frac[hit]
+                else:
+                    ids, share = np.empty(0, np.int64), np.empty(0, np.float32)
+            mat = self.db.ids[item.material]
+            keep = share >= 1. - self.p[ids]; ids, share = ids[keep], share[keep]
+            self.mid[ids], self.owner[ids], self.p[ids] = mat, i, 1. - share * (1. - self.db.rows[mat].void)
+            local, slide = (self.grid.centres(ids) - pose[:3]) @ basis(pose), pose[:3] - old[:3]
+            whole = np.rint(slide / float(self.grid.step))
+            mesh_shifts.append(tuple(int(v) for v in whole))
+            full = slide + local @ (basis(pose) - basis(old)).T
+            kept.append((ids, full, full - whole * float(self.grid.step))); self.cells.append(ids)
+        self.cells = [ids[self.owner[ids] == i] for i, ids in enumerate(self.cells)]
+        self.carry = mesh_shifts[0] if mesh_shifts and all(s == mesh_shifts[0] for s in mesh_shifts) else (0, 0, 0)
+        factor = MM / (dt * self.scale)
+        for ids, full, rem in kept:
+            self.wall[ids] = (rem if self.carry != (0, 0, 0) else full) * factor
+        self.poses = poses
+        self.device.material.assign(self.mid); self.device.porosity.assign(self.p)
+        self.device.wall.assign(self.wall)
+        self.revision += 1
+
+def scene_physics_flags(scene: Scene, items: tuple[Item, ...], config: Config) -> tuple[bool, bool, float]:
+    temps = [config.ambient_c, scene.environment.initial_c, *(item.initial_c for item in items)]
+    max_c, min_c = max(temps), min(temps)
+    has_contrast = max(abs(max_c - config.ambient_c), abs(min_c - config.ambient_c)) > 1e-3
+    used = {item.material for item in items}
+    if scene.environment.material:
+        used.add(scene.environment.material)
+    combustibles = [m for m in scene.materials if m.name in used and m.rate > 0. and m.heating_value > 0.]
+    self_igniting = any(max_c > m.ignition_c for m in combustibles)
+    thermal_active = has_contrast or self_igniting
+    combustion_active = thermal_active and bool(combustibles)
+    return thermal_active, combustion_active, max_c
+
+def paces(config: Config, grid: Grid, keys: tuple[XYZ, ...], items: tuple[Item, ...],
+          thermal_active: bool = True, ground_enabled: bool = True) -> tuple[float, float, int]:
+    dx = float(grid.step) * MM
+    wind_speeds = [float(key[1]) for key in keys]
+    if thermal_active:
+        z_floor = max(0., float(grid.low[2]) * MM) if ground_enabled else float(grid.low[2]) * MM
+        h_air = max(dx, float(grid.high[2]) * MM - z_floor)
+        speeds = [math.sqrt(2. * config.gravity * h_air), *wind_speeds]
+    else:
+        max_wind = max(wind_speeds) if wind_speeds else 0.
+        speeds = [max(1.35 * max_wind, 0.5)]
+    steps = max(1, math.ceil(max(speeds) / (config.lattice_speed * dx * config.fps)))
+    return dx, 1. / (config.fps * steps), steps
+
+def prime_state(gas: np.ndarray, solid: np.ndarray, geo: Occupancy, scene: Scene) -> None:
+    tables = geo.db
+    for item, ids in zip(geo.items, geo.cells):
+        if len(ids) == 0: continue
+        solid[ids] = tables.enthalpy(tables.ids[item.material], item.initial_c)
+        gas[ids, GAS_ENTHALPY] = tables.enthalpy(0, item.initial_c)
+    name = scene.environment.material
+    if not name or name not in tables.ids:
+        return
+    earth = tables.ids[name]
+    body = np.flatnonzero((geo.mid == earth) & (geo.owner < 0) & (geo.p < 1.))
+    if body.size:
+        solid[body] = tables.enthalpy(earth, scene.environment.initial_c)
+        pores = body[geo.p[body] > 0.]
+        gas[pores, GAS_ENTHALPY] = tables.enthalpy(0, scene.environment.initial_c)
+
+def project(path: str | Path) -> Path:
+    result = (ROOT / path).resolve()
+    if not result.is_relative_to(ROOT):
+        raise ValueError(f"Outside the project directory: {path}")
+    return result
+
+def link(name: str, data) -> bpy.types.Object:
+    obj = bpy.data.objects.new(name, data)
+    bpy.context.scene.collection.objects.link(obj)
+    return obj
+
+def select(obj: bpy.types.Object):
+    for selected in bpy.context.selected_objects:
+        selected.select_set(False)
+    obj.select_set(True)
+    bpy.context.view_layer.objects.active = obj
+
+def _closed_volume(mesh: bpy.types.Mesh, label: str) -> float:
+    bm = bmesh.new(); bm.from_mesh(mesh); bm.normal_update()
+    vol = float(bm.calc_volume())
+    if vol < 0.:
+        bmesh.ops.recalc_face_normals(bm, faces=list(bm.faces)); vol = float(bm.calc_volume())
+    for f in bm.faces: f.smooth = False
+    bm.to_mesh(mesh); bm.free(); mesh.update()
+    if vol <= 0. or not math.isfinite(vol): raise ValueError(f"Non-positive volume for {label}")
+    return vol
+
+def import_named_meshes(path: Path, up_axis: str | None = None) -> dict[str, tuple[bpy.types.Mesh, float]]:
+    _pt0 = time.perf_counter() if ACTIVE_PROFILER is not None else 0.0
+    before = set(bpy.data.objects)
+    use_y = (up_axis == "Y") if up_axis is not None else (plain_kind(path) == "photo")
+    if use_y:
+        bpy.ops.wm.obj_import(filepath=str(path), forward_axis="NEGATIVE_Z", up_axis="Y")
+    else:
+        bpy.ops.wm.obj_import(filepath=str(path), forward_axis="Y", up_axis="Z")
+    added = [o for o in bpy.data.objects if o not in before and o.type == "MESH"]
+    if not added: raise ValueError(f"No mesh in {path.name}")
+    if not body_tokens(path):
+        if len(added) > 1:
+            with bpy.context.temp_override(active_object=added[0], selected_editable_objects=added):
+                bpy.ops.object.join()
+        added = [added[0]]
+        added[0].data.transform(added[0].matrix_world); added[0].matrix_world = Matrix.Identity(4)
+        added[0].name = f"Body@0@{path.stem}"
+    found = {}
+    for obj in added:
+        _, _, name, _ = parse_body(obj.name)
+        if name in found: raise ValueError(f"Duplicate body {name} in {path.name}")
+        found[name] = (obj.data, _closed_volume(obj.data, name))
+        bpy.data.objects.remove(obj, do_unlink=True)
+    if ACTIVE_PROFILER is not None:
+        ACTIVE_PROFILER.add_startup("obj_import_s", time.perf_counter() - _pt0)
+    return found
+
+def place(obj: bpy.types.Object, pose: np.ndarray):
+    obj.location = pose[:3] * MM
+    obj.rotation_mode = "QUATERNION"
+    obj.rotation_quaternion = pose[3:]
+

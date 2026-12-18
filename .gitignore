@@ -1,6 +1,5 @@
 *
 !/.gitignore
-!/README.md
 !/engine.py
 !/forgecad.py
 !/nvidia.py

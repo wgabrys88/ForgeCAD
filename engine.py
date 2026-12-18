@@ -1802,7 +1802,7 @@ class Application:
                     "subject_cells": n_subj, "subject_pct": round(100.0 * n_subj / n_tot, 2),
                     "far_field_air_gt100mm_cells": far_air, "far_field_air_pct": round(100.0 * far_air / n_tot, 2),
                 },
-                "published_bytes_per_slice": int(solver.published.capacity * solver.published.dtype._type_.__basicsize__) if hasattr(solver.published.dtype, "_type_") else int(solver.published.numpy().nbytes),
+                "published_bytes_per_slice": int(solver.published.numpy().nbytes),
                 "kernel_calibration": solver.profile_kernels(),
             })
             _p.save(elapsed)

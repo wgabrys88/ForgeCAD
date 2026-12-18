@@ -618,10 +618,31 @@ class Occupancy:
         self.device.wall.assign(self.wall)
         self.revision += 1
 
-def paces(config: Config, grid: Grid, keys: tuple[XYZ, ...], items: tuple[Item, ...]) -> tuple[float, float, int]:
+def scene_physics_flags(scene: Scene, items: tuple[Item, ...], config: Config) -> tuple[bool, bool, float]:
+    temps = [config.ambient_c, scene.environment.initial_c, *(item.initial_c for item in items)]
+    max_c, min_c = max(temps), min(temps)
+    has_contrast = max(abs(max_c - config.ambient_c), abs(min_c - config.ambient_c)) > 1e-3
+    used = {item.material for item in items}
+    if scene.environment.material:
+        used.add(scene.environment.material)
+    combustibles = [m for m in scene.materials if m.name in used and m.rate > 0. and m.heating_value > 0.]
+    self_igniting = any(max_c > m.ignition_c for m in combustibles)
+    thermal_active = has_contrast or self_igniting
+    combustion_active = thermal_active and bool(combustibles)
+    return thermal_active, combustion_active, max_c
+
+def paces(config: Config, grid: Grid, keys: tuple[XYZ, ...], items: tuple[Item, ...],
+          thermal_active: bool = True, ground_enabled: bool = True) -> tuple[float, float, int]:
     dx = float(grid.step) * MM
-    speeds = [math.sqrt(2 * config.gravity * float(grid.shape[2]) * dx), *(key[1] for key in keys)]
-    steps = math.ceil(max(speeds) / (config.lattice_speed * dx * config.fps))
+    wind_speeds = [float(key[1]) for key in keys]
+    if thermal_active:
+        z_floor = max(0., float(grid.low[2]) * MM) if ground_enabled else float(grid.low[2]) * MM
+        h_air = max(dx, float(grid.high[2]) * MM - z_floor)
+        speeds = [math.sqrt(2. * config.gravity * h_air), *wind_speeds]
+    else:
+        max_wind = max(wind_speeds) if wind_speeds else 0.
+        speeds = [max(1.35 * max_wind, 0.5)]
+    steps = max(1, math.ceil(max(speeds) / (config.lattice_speed * dx * config.fps)))
     return dx, 1. / (config.fps * steps), steps
 
 def prime_state(gas: np.ndarray, solid: np.ndarray, geo: Occupancy, scene: Scene) -> None:
@@ -1768,7 +1789,12 @@ class Application:
 
     def start(self):
         self.phase, self.frame, self.clock, self._poses, self._continued = Phase.RUNNING, 1, time.perf_counter(), None, False
-        depth_mm = self.spec.ground_depth_m / MM if self.spec.ground_enabled else 0.
+        thermal_active, _, _ = scene_physics_flags(self.spec, self.items, self.config)
+        if self.spec.ground_enabled:
+            full_depth_mm = self.spec.ground_depth_m / MM
+            depth_mm = full_depth_mm if thermal_active else min(full_depth_mm, 2. * self.config.cell_mm)
+        else:
+            depth_mm = 0.
         self.grid = Grid.around(self.items, self.config, self.view.local_bounds, MESH_MARGIN_MM, depth_mm)
         print(f"Grid {'x'.join(str(int(v)) for v in self.grid.shape)} at {self.grid.step:g} mm", flush=True)
         _p = ACTIVE_PROFILER

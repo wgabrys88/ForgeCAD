@@ -8,7 +8,7 @@ from engine import (
     Arrays, Config, FACE_LINKS, GAS_OXYGEN, Grid, Item, K0,
     LATTICE_DIRECTIONS, LATTICE_WEIGHTS, MM, Occupancy, Q,
     SUBSTEPS_PER_BATCH, Scene, Tables, XYZ,
-    paces, prime_state, relocate_bodies, require_physical,
+    paces, prime_state, relocate_bodies, require_physical, scene_physics_flags,
     sample_environment, shift_stored, wind_at,
 )
 
@@ -437,8 +437,9 @@ def exchange(d: Domain, geom: Geometry, db: Substance, s: Fields, updated: wp.ar
     s.gas_props[i] = properties(0, g[0], db)
     s.solid_props[i] = properties(geom.material[i], float(s.solid[i]), db)
 
-def lattice(config: Config, grid: Grid, keys: tuple[XYZ, ...], items: tuple[Item, ...]) -> tuple[Domain, int]:
-    dx, dt, steps = paces(config, grid, keys, items)
+def lattice(config: Config, grid: Grid, keys: tuple[XYZ, ...], items: tuple[Item, ...],
+            thermal_active: bool = True, ground_enabled: bool = True) -> tuple[Domain, int]:
+    dx, dt, steps = paces(config, grid, keys, items, thermal_active=thermal_active, ground_enabled=ground_enabled)
     d = Domain()
     d.directions = wp.array(LATTICE_DIRECTIONS, dtype=wp.vec3i)
     d.weights = wp.array(LATTICE_WEIGHTS, dtype=float)
@@ -459,7 +460,12 @@ class Solver:
         wp.set_device("cuda:0")
         self.grid, self.config = grid, config
         self.wind = () if calm else scene.wind
-        self.d, self.steps = lattice(config, grid, self.wind, items)
+        self.thermal_active, self.combustion_active, _ = scene_physics_flags(scene, items, config)
+        self.d, self.steps = lattice(config, grid, self.wind, items,
+                                     thermal_active=self.thermal_active,
+                                     ground_enabled=scene.ground_enabled)
+        mode = ("coupled thermal" + (" + combustion" if self.combustion_active else "")) if self.thermal_active else "isothermal flow-only"
+        print(f"Solver mode: {mode} ({self.steps} substeps/frame, dt={self.d.dt * 1e3:.3f} ms)", flush=True)
         self.scale = self.d.dx / self.d.dt
         self.tables = Tables(scene.materials, config)
         _p = _engine.ACTIVE_PROFILER
@@ -544,23 +550,33 @@ class Solver:
         for slot in range(2):
             s.velocity, s.gas = vel[0], gas[0]
             with wp.ScopedCapture(device="cuda:0") as capture:
-                wp.launch(temperatures, n, [g, db, s], device="cuda:0", block_dim=block[temperatures])
-                step = 0
-                while step < self.steps:
-                    s.velocity, s.gas = vel[step % 2], gas[step % 2]
-                    wp.launch(radiate, n, [self.d, g, db, s], device="cuda:0", block_dim=block[radiate])
-                    end = min(self.steps, step + SUBSTEPS_PER_BATCH)
-                    while step < end:
+                if not self.thermal_active:
+                    for step in range(self.steps):
                         src, dst = step % 2, 1 - (step % 2)
-                        s.velocity, s.gas = vel[dst], gas[src]
+                        s.velocity = vel[dst]
                         wp.launch(flow, n, [self.d, g, db, s, self.gusts[slot], step, pop[src], pop[dst], vel[src]],
                                   device="cuda:0", block_dim=block[flow])
-                        wp.launch(devolatilize, n, [self.d, g, db, s], device="cuda:0", block_dim=block[devolatilize])
-                        wp.launch(exchange, n, [self.d, g, db, s, gas[dst]], device="cuda:0", block_dim=block[exchange])
-                        s.gas = gas[dst]
-                        step += 1
-                if self.steps % 2:
-                    wp.copy(pop[0], pop[1]); wp.copy(vel[0], vel[1]); wp.copy(gas[0], gas[1])
+                    if self.steps % 2:
+                        wp.copy(pop[0], pop[1]); wp.copy(vel[0], vel[1])
+                else:
+                    wp.launch(temperatures, n, [g, db, s], device="cuda:0", block_dim=block[temperatures])
+                    step = 0
+                    while step < self.steps:
+                        s.velocity, s.gas = vel[step % 2], gas[step % 2]
+                        wp.launch(radiate, n, [self.d, g, db, s], device="cuda:0", block_dim=block[radiate])
+                        end = min(self.steps, step + SUBSTEPS_PER_BATCH)
+                        while step < end:
+                            src, dst = step % 2, 1 - (step % 2)
+                            s.velocity, s.gas = vel[dst], gas[src]
+                            wp.launch(flow, n, [self.d, g, db, s, self.gusts[slot], step, pop[src], pop[dst], vel[src]],
+                                      device="cuda:0", block_dim=block[flow])
+                            if self.combustion_active:
+                                wp.launch(devolatilize, n, [self.d, g, db, s], device="cuda:0", block_dim=block[devolatilize])
+                            wp.launch(exchange, n, [self.d, g, db, s, gas[dst]], device="cuda:0", block_dim=block[exchange])
+                            s.gas = gas[dst]
+                            step += 1
+                    if self.steps % 2:
+                        wp.copy(pop[0], pop[1]); wp.copy(vel[0], vel[1]); wp.copy(gas[0], gas[1])
             self.graphs.append(capture.graph)
         s.velocity, s.gas = vel[0], gas[0]
         self.f, self.next_f, self.old_u, self.next_gas = *pop, vel[1], gas[1]
@@ -657,43 +673,55 @@ class Solver:
         counts = {"temperatures": 0, "radiate": 0, "flow": 0, "devolatilize": 0, "exchange": 0}
         s.velocity, s.gas = vel[0], gas[0]
         wp.synchronize()
-        t0 = time.perf_counter()
-        wp.launch(temperatures, n, [g, db, s], device="cuda:0", block_dim=block[temperatures])
-        wp.synchronize()
-        totals["temperatures"] += time.perf_counter() - t0
-        counts["temperatures"] += 1
-        step = 0
-        while step < self.steps:
-            s.velocity, s.gas = vel[step % 2], gas[step % 2]
-            t0 = time.perf_counter()
-            wp.launch(radiate, n, [self.d, g, db, s], device="cuda:0", block_dim=block[radiate])
-            wp.synchronize()
-            totals["radiate"] += time.perf_counter() - t0
-            counts["radiate"] += 1
-            end = min(self.steps, step + SUBSTEPS_PER_BATCH)
-            while step < end:
+        if not self.thermal_active:
+            for step in range(self.steps):
                 src, dst = step % 2, 1 - (step % 2)
-                s.velocity, s.gas = vel[dst], gas[src]
+                s.velocity = vel[dst]
                 t0 = time.perf_counter()
                 wp.launch(flow, n, [self.d, g, db, s, self.gusts[0], step, pop[src], pop[dst], vel[src]],
                           device="cuda:0", block_dim=block[flow])
                 wp.synchronize()
                 totals["flow"] += time.perf_counter() - t0
                 counts["flow"] += 1
-
+        else:
+            t0 = time.perf_counter()
+            wp.launch(temperatures, n, [g, db, s], device="cuda:0", block_dim=block[temperatures])
+            wp.synchronize()
+            totals["temperatures"] += time.perf_counter() - t0
+            counts["temperatures"] += 1
+            step = 0
+            while step < self.steps:
+                s.velocity, s.gas = vel[step % 2], gas[step % 2]
                 t0 = time.perf_counter()
-                wp.launch(devolatilize, n, [self.d, g, db, s], device="cuda:0", block_dim=block[devolatilize])
+                wp.launch(radiate, n, [self.d, g, db, s], device="cuda:0", block_dim=block[radiate])
                 wp.synchronize()
-                totals["devolatilize"] += time.perf_counter() - t0
-                counts["devolatilize"] += 1
+                totals["radiate"] += time.perf_counter() - t0
+                counts["radiate"] += 1
+                end = min(self.steps, step + SUBSTEPS_PER_BATCH)
+                while step < end:
+                    src, dst = step % 2, 1 - (step % 2)
+                    s.velocity, s.gas = vel[dst], gas[src]
+                    t0 = time.perf_counter()
+                    wp.launch(flow, n, [self.d, g, db, s, self.gusts[0], step, pop[src], pop[dst], vel[src]],
+                              device="cuda:0", block_dim=block[flow])
+                    wp.synchronize()
+                    totals["flow"] += time.perf_counter() - t0
+                    counts["flow"] += 1
 
-                t0 = time.perf_counter()
-                wp.launch(exchange, n, [self.d, g, db, s, gas[dst]], device="cuda:0", block_dim=block[exchange])
-                wp.synchronize()
-                totals["exchange"] += time.perf_counter() - t0
-                counts["exchange"] += 1
-                s.gas = gas[dst]
-                step += 1
+                    if self.combustion_active:
+                        t0 = time.perf_counter()
+                        wp.launch(devolatilize, n, [self.d, g, db, s], device="cuda:0", block_dim=block[devolatilize])
+                        wp.synchronize()
+                        totals["devolatilize"] += time.perf_counter() - t0
+                        counts["devolatilize"] += 1
+
+                    t0 = time.perf_counter()
+                    wp.launch(exchange, n, [self.d, g, db, s, gas[dst]], device="cuda:0", block_dim=block[exchange])
+                    wp.synchronize()
+                    totals["exchange"] += time.perf_counter() - t0
+                    counts["exchange"] += 1
+                    s.gas = gas[dst]
+                    step += 1
         s.velocity, s.gas = vel[0], gas[0]
         ungraphed_tot_ms = sum(totals.values()) * 1000.0
         kernels = {}

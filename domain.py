@@ -305,6 +305,39 @@ class SpeciesSource:
     diffusivity: float = 1.0e-4
     enabled: bool = True
 
+@dataclass(frozen=True, slots=True)
+class BodyMotion:
+    name: str
+    linear: XYZ
+    angular: XYZ = (0.0, 0.0, 0.0)
+
+def parse_move_body_cli(spec: str) -> BodyMotion:
+    if ":" not in spec:
+        raise ValueError("Move-body spec must be name:vx,vy,vz[,wx,wy,wz]")
+    name, rest = spec.split(":", 1)
+    name = name.strip()
+    if not name:
+        raise ValueError("Move-body name cannot be empty")
+    parts = [float(s.strip()) for s in rest.split(",")]
+    if len(parts) == 3:
+        lin, ang = (parts[0], parts[1], parts[2]), (0.0, 0.0, 0.0)
+    elif len(parts) == 6:
+        lin, ang = (parts[0], parts[1], parts[2]), (parts[3], parts[4], parts[5])
+    else:
+        raise ValueError("Move-body velocity must have 3 (vx,vy,vz) or 6 (vx,vy,vz,wx,wy,wz) numbers")
+    if not all(math.isfinite(v) for v in (*lin, *ang)):
+        raise ValueError("Move-body velocities must be finite")
+    return BodyMotion(name, lin, ang)
+
+def parse_body_motions_cfg(raw: list[dict] | None) -> tuple[BodyMotion, ...]:
+    if not raw: return ()
+    out = []
+    for r in raw:
+        lin = tuple(float(v) for v in r.get("linear", (0.0, 0.0, 0.0)))
+        ang = tuple(float(v) for v in r.get("angular", (0.0, 0.0, 0.0)))
+        out.append(BodyMotion(str(r["name"]), lin, ang))
+    return tuple(out)
+
 def make_heat_source(position: XYZ, half_size: XYZ, watts: float,
                      target_c: float | None = None, enabled: bool = True) -> HeatSource:
     pos = tuple(float(v) for v in position)
@@ -414,6 +447,7 @@ class Scene:
     outlets: tuple[PressureOutlet, ...] = ()
     porous_zones: tuple[PorousZone, ...] = ()
     species_sources: tuple[SpeciesSource, ...] = ()
+    body_motions: tuple[BodyMotion, ...] = ()
 
 def _deep_merge(base: dict, over: dict) -> dict:
     out = copy.deepcopy(base)
@@ -523,7 +557,8 @@ def make_wind_keys(speed: float, angle_deg: float) -> tuple[XYZ, ...]:
 def bodies_scene(path: Path, world_cfg: dict, config: Config, material: str, celsius: float,
                  wind_speed: float, wind_angle: float, jets: tuple[Jet, ...] = (),
                  heat_sources: tuple[HeatSource, ...] = (), outlets: tuple[PressureOutlet, ...] = (),
-                 porous_zones: tuple[PorousZone, ...] = (), species_sources: tuple[SpeciesSource, ...] = ()) -> Scene:
+                 porous_zones: tuple[PorousZone, ...] = (), species_sources: tuple[SpeciesSource, ...] = (),
+                 body_motions: tuple[BodyMotion, ...] = (), body_materials: dict[str, str] | None = None) -> Scene:
     materials = build_materials(world_cfg["materials"])
     known = {row.name for row in materials}
     relative = path.resolve().relative_to(ROOT).as_posix()
@@ -534,7 +569,9 @@ def bodies_scene(path: Path, world_cfg: dict, config: Config, material: str, cel
     if len(names) != len(set(names)):
         raise ValueError(f"Body names in {path.name} must be unique")
     items = []
+    bm_map = body_materials or {}
     for mat, temp, name, parent in specs:
+        mat = bm_map.get(name, mat)
         if mat not in known:
             raise ValueError(f"Unknown material {mat} on {name}")
         if parent and parent not in names:
@@ -560,6 +597,7 @@ def bodies_scene(path: Path, world_cfg: dict, config: Config, material: str, cel
         outlets=all_outlets,
         porous_zones=all_porous,
         species_sources=all_species,
+        body_motions=(parse_body_motions_cfg(w.get("body_motions")) + tuple(body_motions)),
     )
 
 def basis(pose: np.ndarray) -> np.ndarray:
@@ -987,7 +1025,10 @@ class Occupancy:
         self.carry = mesh_shifts[0] if mesh_shifts and all(s == mesh_shifts[0] for s in mesh_shifts) else (0, 0, 0)
         factor = MM / (dt * self.scale)
         for ids, full, rem in kept:
-            self.wall[ids] = (rem if self.carry != (0, 0, 0) else full) * factor
+            wv = (rem if self.carry != (0, 0, 0) else full) * factor
+            spd = np.linalg.norm(wv, axis=-1, keepdims=True)
+            wv = np.where(spd > 0.14, wv * (0.14 / np.maximum(spd, 1e-8)), wv)
+            self.wall[ids] = wv
         self.poses = poses
         self.device.material.assign(self.mid); self.device.porosity.assign(self.p)
         self.device.wall.assign(self.wall)

@@ -236,7 +236,18 @@ def set_solid_velocity(geom: Geometry, u0: wp.array(dtype=wp.vec3), u1: wp.array
 def expose(d: Domain, geom: Geometry, ids: wp.array(dtype=int), f: wp.array(dtype=wp.float16),
            u: wp.array(dtype=wp.vec3)):
     i = ids[wp.tid()]
-    v = geom.wall[i]
+    pos = coord(i, d.n)
+    v_acc = wp.vec3(0.0, 0.0, 0.0)
+    n_nb = float(0.0)
+    for q in range(1, 7):
+        j = address(pos + d.directions[q], d.n)
+        if j >= 0 and geom.porosity[j] > 0.0:
+            v_acc = v_acc + u[j]
+            n_nb = n_nb + 1.0
+    v = (v_acc / n_nb) if n_nb > 0.0 else geom.wall[i]
+    spd = wp.length(v)
+    if spd > 0.15:
+        v = v * (0.15 / spd)
     u[i] = v
     count = u.shape[0]
     for q in range(19):
@@ -1302,7 +1313,7 @@ def radiate(d: Domain, geom: Geometry, db: Substance, s: Fields):
 
 @wp.func
 def harmonic(a: float, b: float):
-    return 2.0 * a * b / (a + b)
+    return 2.0 * a * b / wp.max(a + b, 1.0e-12)
 
 @wp.kernel
 def devolatilize(d: Domain, geom: Geometry, db: Substance, s: Fields):
@@ -1349,7 +1360,10 @@ def exchange(d: Domain, geom: Geometry, db: Substance, s: Fields, updated: wp.ar
             r = geom.porosity[j]
             if p < 1.0 and r < 1.0:
                 b = s.solid_props[j]
-                solid_heat += diff * (1.0 - wp.max(p, r)) * harmonic(b[1], body[1]) * (b[0] - body[0])
+                k_eff = harmonic(b[1], body[1])
+                c_lim = 0.14 * wp.min(body[2], b[2])
+                coeff = wp.min(diff * (1.0 - wp.max(p, r)) * k_eff, c_lim)
+                solid_heat += coeff * (b[0] - body[0])
             if p > 0.0 and r > 0.0:
                 a = s.gas_props[j]
                 common = wp.min(p, r)
@@ -1416,7 +1430,7 @@ def exchange(d: Domain, geom: Geometry, db: Substance, s: Fields, updated: wp.ar
         s.power[i] = 0.0
         s.emission[i] = 0.0
     if p < 1.0:
-        new_solid = s.solid[i] + wp.float64(solid_heat / (1.0 - p))
+        new_solid = wp.max(wp.float64(0.0), s.solid[i] + wp.float64(solid_heat / (1.0 - p)))
         s.solid[i] = new_solid
         s.solid_props[i] = properties(m, float(new_solid), db)
     updated[i] = g

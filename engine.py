@@ -15,10 +15,10 @@ import numpy as np
 
 import domain as _domain
 from domain import (
-    Arrays, CAD_BREP_EXTS, Config, Grid, HALF, HeatSource, Item, Jet, K0, MESH_MARGIN_MM, MM,
+    Arrays, BodyMotion, CAD_BREP_EXTS, Config, Grid, HALF, HeatSource, Item, Jet, K0, MESH_MARGIN_MM, MM,
     PorousZone, PressureOutlet, Profiler, SEAT_CLEARANCE_MM, SUPPORTED_MESH_EXTS, Scene,
     SpeciesSource, XYZ, bodies_scene, domain_margins, import_named_meshes, link, load_world,
-    make_jet, make_wind_keys, parse_heat_source_cli, parse_jet_cli, parse_outlet_cli,
+    make_jet, make_wind_keys, parse_heat_source_cli, parse_jet_cli, parse_move_body_cli, parse_outlet_cli,
     parse_porous_cli, parse_species_cli, place, plan_nested_grids, project, rest,
     scene_physics_flags, select, subject_bounds, wind_at,
 )
@@ -162,10 +162,13 @@ class Application:
             cli_outlets = tuple(getattr(args, "outlets", ()))
             cli_porous = tuple(getattr(args, "porous_zones", ()))
             cli_species = tuple(getattr(args, "species_sources", ()))
+            cli_motions = tuple(getattr(args, "body_motions", ()))
+            cli_bmats = dict(getattr(args, "body_materials", {}))
             scene = bodies_scene(
                 args.mesh, world_cfg, self.config, mat, temp, self.wind_speed, self.wind_angle,
                 jets=cli_jets, heat_sources=cli_heat, outlets=cli_outlets,
                 porous_zones=cli_porous, species_sources=cli_species,
+                body_motions=cli_motions, body_materials=cli_bmats,
             )
             self.jets: list[Jet] = list(scene.jets)
             self.heat_sources: list[HeatSource] = list(scene.heat_sources)
@@ -323,6 +326,8 @@ class Application:
         _p = _domain.ACTIVE_PROFILER
         _t0 = time.perf_counter() if _p is not None else 0.0
         self.motion = Dynamics(self.view, self.items, self.config)
+        self._motion_map = {bm.name: bm for bm in getattr(self.spec, "body_motions", ())}
+        self._base_poses = np.array([rest(item) for item in self.items], float) if self.items else np.zeros((0, 7))
         if _p is not None:
             _p.add_startup("dynamics_init_s", time.perf_counter() - _t0)
             _t0 = time.perf_counter()
@@ -352,11 +357,37 @@ class Application:
             self.frame = self.solver.burst(self._poses, self.frame, self.clock + self.args.wall)
             self.finish()
 
+    def _prescribed_poses(self, frame: int) -> np.ndarray | None:
+        if not getattr(self, "_motion_map", None):
+            return None
+        t_s = max(0.0, float(frame - 1) / float(self.config.fps))
+        poses = self._base_poses.copy()
+        for idx, (item, ob) in enumerate(zip(self.items, self.view.bodies)):
+            bm = self._motion_map.get(item.name) or self._motion_map.get("*")
+            if bm is None:
+                continue
+            poses[idx, 0] += (bm.linear[0] * t_s) / MM
+            poses[idx, 1] += (bm.linear[1] * t_s) / MM
+            poses[idx, 2] += (bm.linear[2] * t_s) / MM
+            wx, wy, wz = bm.angular
+            wmag = math.sqrt(wx * wx + wy * wy + wz * wz)
+            if wmag > 1e-8:
+                dq = Quaternion((wx / wmag, wy / wmag, wz / wmag), wmag * t_s)
+                q0 = Quaternion(poses[idx, 3:])
+                qn = (dq @ q0).normalized()
+                poses[idx, 3:] = (qn.w, qn.x, qn.y, qn.z)
+            place(ob, poses[idx])
+        bpy.context.view_layer.update()
+        return poses
+
     def _step_exact(self, count: int) -> None:
         for _ in range(count):
             start_f = self.frame + int(self._continued)
             if start_f > self.last:
                 break
+            presc = self._prescribed_poses(start_f)
+            if presc is not None:
+                self._poses = presc
             self.frame = self.solver.burst(self._poses, start_f, -1.0)
             self._continued = True
 
@@ -434,6 +465,10 @@ class Application:
             self._poses = self.motion.advance(self.frame)
             if _p is not None: _p.add_stage("dynamics_advance", time.perf_counter() - _t0)
         _start_frame = self.frame + int(self._continued)
+        presc = self._prescribed_poses(_start_frame)
+        if presc is not None:
+            self._poses = presc
+            horizon = -1.0
         _t0 = time.perf_counter() if _p is not None else 0.0
         self.frame = self.solver.burst(self._poses, _start_frame, horizon)
         if _p is not None:
@@ -803,6 +838,8 @@ def arguments(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--outlet", action="append", default=[], metavar="X,Y,Z,DX,DY,DZ,R,DP_PA")
     p.add_argument("--porous", action="append", default=[], metavar="X,Y,Z,RX,RY,RZ,DARCY,FORCHHEIMER")
     p.add_argument("--species", action="append", default=[], metavar="X,Y,Z,R,RATE[,DIFFUSIVITY]")
+    p.add_argument("--move-body", action="append", default=[], metavar="NAME:VX,VY,VZ[,WX,WY,WZ]")
+    p.add_argument("--body-material", action="append", default=[], metavar="NAME:MATERIAL")
     p.add_argument("--wind-smoke-color", default=None, metavar="R,G,B|#RRGGBB")
     p.add_argument("--wind-smoke-opacity", type=float, default=None, metavar="0..1")
     p.add_argument("--view-azimuth", type=float, default=None)
@@ -824,7 +861,7 @@ def arguments(argv: list[str] | None = None) -> argparse.Namespace:
     norm_raw = []
     i = 0
     while i < len(raw):
-        if raw[i] in ("--jet", "--heat-source", "--outlet", "--porous", "--species") and i + 1 < len(raw):
+        if raw[i] in ("--jet", "--heat-source", "--outlet", "--porous", "--species", "--move-body", "--body-material") and i + 1 < len(raw):
             norm_raw.append(f"{raw[i]}={raw[i + 1]}")
             i += 2
         else:
@@ -899,4 +936,18 @@ def arguments(argv: list[str] | None = None) -> argparse.Namespace:
             except ValueError as exc:
                 p.error(f"{flag} {item_str!r}: {exc}")
         setattr(args, attr, tuple(parsed))
+    parsed_motions = []
+    for raw_m in args.move_body:
+        try:
+            parsed_motions.append(parse_move_body_cli(raw_m))
+        except ValueError as exc:
+            p.error(f"--move-body {raw_m!r}: {exc}")
+    args.body_motions = tuple(parsed_motions)
+    bmats = {}
+    for raw_bm in args.body_material:
+        if ":" not in raw_bm:
+            p.error(f"--body-material {raw_bm!r}: expected NAME:MATERIAL")
+        bn, bm = raw_bm.split(":", 1)
+        bmats[bn.strip()] = bm.strip()
+    args.body_materials = bmats
     return args

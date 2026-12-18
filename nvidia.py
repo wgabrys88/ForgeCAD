@@ -1657,7 +1657,10 @@ def _tracer_finish(src: wp.array(dtype=float), emitter: wp.array(dtype=float),
 
 @wp.kernel(enable_backward=False)
 def _tracer_smooth_3d(src: wp.array(dtype=float), air: wp.array(dtype=wp.int8),
-                      nx: int, ny: int, nz: int, dst: wp.array(dtype=float)):
+                      nx: int, ny: int, nz: int,
+                      lo_g: wp.vec3, t_step_m: float, w_dir: wp.vec3,
+                      u_min_dom: float, u_max_dom: float,
+                      dst: wp.array(dtype=float)):
     i = wp.tid()
     if air[i] == wp.int8(0):
         dst[i] = 0.0
@@ -1680,7 +1683,19 @@ def _tracer_smooth_3d(src: wp.array(dtype=float), air: wp.array(dtype=wp.int8),
         tot += src[i - xy]; wt += 1.0
     if z + 1 < nz and air[i + xy] != wp.int8(0):
         tot += src[i + xy]; wt += 1.0
-    dst[i] = tot / wt
+    # Smooth outer-boundary & downwind wake fade so no rectangular box wall is ever visible
+    fx_n = (float(x) + 0.5) / float(nx)
+    fy_n = (float(y) + 0.5) / float(ny)
+    fz_n = (float(z) + 0.5) / float(nz)
+    env = (_smoothstep(0.0, 0.09, fx_n) * (1.0 - _smoothstep(0.91, 1.0, fx_n)) *
+           _smoothstep(0.0, 0.09, fy_n) * (1.0 - _smoothstep(0.91, 1.0, fy_n)) *
+           (1.0 - _smoothstep(0.84, 1.0, fz_n)))
+    p = lo_g + wp.vec3((float(x) + 0.5) * t_step_m, (float(y) + 0.5) * t_step_m, (float(z) + 0.5) * t_step_m)
+    u = wp.dot(p, w_dir)
+    u_span = wp.max(u_max_dom - u_min_dom, 0.5)
+    u_frac = (u - u_min_dom) / u_span
+    env = env * _smoothstep(0.02, 0.24, u_frac) * (1.0 - _smoothstep(0.74, 0.99, u_frac))
+    dst[i] = (tot / wt) * env
 
 class TracerGPU:
     def __init__(self, shape: tuple[int, int, int]):
@@ -1729,7 +1744,7 @@ class TracerGPU:
                 device="cuda:0",
             )
         if emitter_key != self._emitter_key:
-            w_dir, w_perp, u_emit, sigma_u, v0, v1, feather_v, z0, z1, feather_z = emitter_params
+            w_dir, w_perp, u_emit, sigma_u, v0, v1, feather_v, z0, z1, feather_z, _, _ = emitter_params
             wp.launch(
                 _tracer_build_emitter, self.n,
                 [self.air, lo_v, float(t_step_m), tnx, tny, tnz,
@@ -1746,8 +1761,15 @@ class TracerGPU:
             self.f, self.f_next = self.f_next, self.f
         wp.launch(_tracer_finish, self.n, [self.f, self.emitter, self.air, self.f_next], device="cuda:0")
         self.f, self.f_next = self.f_next, self.f
-        # Smooth + bleed into solid boundaries directly on GPU (no extra H2D/D2H round-trip)
-        wp.launch(_tracer_smooth_3d, self.n, [self.f, self.air, tnx, tny, tnz, self.f_inj], device="cuda:0")
+        # Smooth + outer-boundary fade + bleed into solid boundaries directly on GPU
+        w_dir = emitter_params[0]
+        u_min_dom, u_max_dom = float(emitter_params[10]), float(emitter_params[11])
+        wp.launch(
+            _tracer_smooth_3d, self.n,
+            [self.f, self.air, tnx, tny, tnz, lo_v, float(t_step_m), wp.vec3(*w_dir.tolist()),
+             u_min_dom, u_max_dom, self.f_inj],
+            device="cuda:0",
+        )
         v0, k0, v1, k1 = self.phi_hat, self.k0, self.f_next, self.k1
         wp.launch(_into_solids_init, self.n, [self.f_inj, self.air, v0, k0], device="cuda:0")
         for _ in range(reach):

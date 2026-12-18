@@ -27,6 +27,9 @@ if "--send" in sys.argv:
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
+if (ROOT / ".warp").is_dir() and str(ROOT / ".warp") not in sys.path:
+    sys.path.insert(0, str(ROOT / ".warp"))
+
 import bpy, engine
 
 def main():

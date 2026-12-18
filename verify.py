@@ -398,6 +398,42 @@ def run_phase3_checks(blender: Path, out_dir: Path) -> list[dict]:
     ], cwd=str(ROOT), capture_output=True, text=True, check=False)
     ok4 = bool(p4.returncode == 0 and "State stayed finite" in p4.stdout and (ROOT / shot4).is_file())
     results.append({"name": "phase3-step-import", "ok": ok4, "wall_s": round(time.perf_counter() - t0, 2), "detail": "AP214 STEP via OpenCASCADE"})
+    # 5. phase3-cpu-fallback
+    print("[verify] Running phase3-cpu-fallback (--device cpu: solver, smoke tracer, air volume, streamlines)...", flush=True)
+    shot5 = (out_dir / "phase3-cpu-fallback.png").relative_to(ROOT).as_posix()
+    prof5 = (out_dir / "phase3-cpu-fallback.json").relative_to(ROOT).as_posix()
+    for stale in (ROOT / shot5, ROOT / prof5):
+        if stale.exists():
+            stale.unlink()
+    t0 = time.perf_counter()
+    p5 = subprocess.run([
+        str(blender), "--background", "--python-exit-code", "1", "--python", str(ROOT / "forgecad.py"), "--",
+        "MESH-CUBE.obj", "--device", "cpu", "--cell", "80", "--calm", "--wind-smoke", "--wind-streamlines",
+        "--jet=-1.2,0,0.2,1,0,0.2,0.2,4,20",
+        "--heat-source=0,0,0.2,0.4,0.4,0.3,18000,1100",
+        "--species=0,0,0.6,0.3,1.5",
+        "--start", "--stop-at", "6", "--shot", shot5, "--profile", prof5,
+    ], cwd=str(ROOT), capture_output=True, text=True, check=False)
+    out5 = (p5.stdout or "") + (p5.stderr or "")
+    shot5_bytes = (ROOT / shot5).stat().st_size if (ROOT / shot5).is_file() else 0
+    hard_cuda = [i + 1 for i, line in enumerate((ROOT / "nvidia.py").read_text(encoding="utf-8").splitlines())
+                 if 'device="cuda:0"' in line]
+    cpu_ok = {
+        "cpu_backend": "Backend warp CPU fallback" in out5,
+        "nested_fine": "Nested fine solver" in out5,
+        "smoke_tracer": "Wind smoke volume" in out5,
+        "air_volume": "Air volume" in out5,
+        "streamlines": "Wind streamlines:" in out5,
+        "finite": "State stayed finite" in out5,
+        "profile": (ROOT / prof5).is_file(),
+        "screenshot": shot5_bytes >= 10_000,
+        "no_cuda_error": "Invalid device identifier" not in out5 and "Traceback" not in out5,
+        "no_hardcoded_cuda": not hard_cuda,
+    }
+    ok5 = p5.returncode == 0 and all(cpu_ok.values())
+    missing5 = [k for k, v in cpu_ok.items() if not v]
+    det5 = "CPU solver+tracer+air+streamlines finite" if ok5 else "FAILED: " + ",".join(missing5 or [f"exit={p5.returncode}"])
+    results.append({"name": "phase3-cpu-fallback", "ok": ok5, "wall_s": round(time.perf_counter() - t0, 2), "detail": det5})
     return results
 
 

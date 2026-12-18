@@ -447,7 +447,7 @@ def domain_margins(
     l_wake = float(np.clip(max(float(span[2]), 0.45 * float(min(span[0], span[1]))), 400.0, 2200.0))
     m_min = np.array((MESH_MARGIN_MM[0], MESH_MARGIN_MM[0], MESH_MARGIN_MM[1], MESH_MARGIN_MM[1], MESH_MARGIN_MM[2]), float)
     m_lat = max(650.0, 1.35 * l_wake)
-    m_top = max(700.0, 1.50 * l_wake)
+    m_top = max(900.0, 2.00 * l_wake) if thermal_active else max(700.0, 1.50 * l_wake)
     w_xy = np.array((float(wind_vec[0]), float(wind_vec[1])), float)
     w_spd = float(np.linalg.norm(w_xy))
     if w_spd > 0.05:
@@ -469,7 +469,7 @@ def domain_margins(
         return int(np.maximum(hi - lo, 1).prod())
 
     n_subj = int(np.maximum(np.ceil(span / dx_outer), 1).prod())
-    budget = (max(450_000, min(850_000, int(2.4 * n_subj))) if thermal_active
+    budget = (max(620_000, min(950_000, int(3.2 * n_subj))) if thermal_active
               else max(550_000, min(1_150_000, int(2.6 * n_subj))))
     if _count(m_des) <= budget:
         m_use = m_des
@@ -498,7 +498,7 @@ def plan_nested_grids(
     use_nested = bool(items) and allow_refine and not thermal_active
     b_lo, b_hi = subject_bounds(items, local_bounds)
     w0 = wind_at(wind_keys, 0.)
-    depth_u = (full_depth_mm if thermal_active else min(full_depth_mm, 2. * dx_f)) if ground_enabled else 0.
+    depth_u = (min(full_depth_mm, max(300., 4. * dx_f)) if thermal_active else min(full_depth_mm, 2. * dx_f)) if ground_enabled else 0.
     depth_c = min(full_depth_mm, 2.0 * dx_c) if ground_enabled else 0.0
     ext_margin = domain_margins(b_lo, b_hi, w0, dx_c if use_nested else dx_f,
                                 depth_c if use_nested else depth_u, thermal_active) if items else margin
@@ -1043,9 +1043,20 @@ def surface_material(data: Material, vis: dict, ground_fade: tuple[float, float,
     if data.finish == COURSED:
         coursed_surface(nodes, data, output, vis)
     elif data.finish == SOIL:
-        so = vis["soil"]
-        bsdf = _noise_surface(nodes, data, output, so["scale"], so["detail"],
-                              (rgba(so["dark"]), rgba(so["light"])), so["bump"], vis["brick"]["bump_m"], vis)
+        gr = vis["ground"]
+        bsdf = _glow_bsdf(nodes, data, vis)
+        bsdf.inputs["Roughness"].default_value = 0.92
+        geom = nodes.node("ShaderNodeNewGeometry")
+        grid_tex = nodes.node(
+            "ShaderNodeTexBrick", Scale=1.0,
+            Color1=rgba(gr["base"]), Color2=rgba(gr["base"]), Mortar=rgba(gr["grid"]),
+            Brick_Width=float(gr["cell_m"]), Row_Height=float(gr["cell_m"]),
+            Mortar_Size=float(gr["line_m"]), Mortar_Smooth=0.008,
+        )
+        grid_tex.offset = 0.0
+        nodes.wire(geom, "Position", grid_tex, "Vector")
+        nodes.wire(grid_tex, "Color", bsdf, "Base Color")
+        nodes.wire(bsdf, "BSDF", output, "Surface")
         if ground_fade is not None:
             _apply_radial_fade(nodes, material, bsdf, ground_fade)
     elif data.finish == METAL:
@@ -1148,6 +1159,31 @@ def _into_solids(field: np.ndarray, air: np.ndarray, reach: int) -> np.ndarray:
     from nvidia import into_solids_gpu
     return into_solids_gpu(field, air, reach)
 
+_VOLUME_FADE_CACHE: dict[tuple[tuple[int, int, int], bool], np.ndarray] = {}
+
+def _volume_fade_envelope(shape: tuple[int, int, int], ground_enabled: bool = True) -> np.ndarray:
+    key = (shape, bool(ground_enabled))
+    cached = _VOLUME_FADE_CACHE.get(key)
+    if cached is not None:
+        return cached
+    def _sstep(e0: float, e1: float, x: np.ndarray) -> np.ndarray:
+        t = np.clip((x - e0) / max(e1 - e0, 1e-6), 0., 1.)
+        return (t * t * (3. - 2. * t)).astype(np.float32)
+    nx, ny, nz = shape
+    fx = (np.arange(nx, dtype=np.float32) + 0.5) / float(nx)
+    fy = (np.arange(ny, dtype=np.float32) + 0.5) / float(ny)
+    fz = (np.arange(nz, dtype=np.float32) + 0.5) / float(nz)
+    ex = _sstep(0.0, 0.10, fx) * (1. - _sstep(0.90, 1.0, fx))
+    ey = _sstep(0.0, 0.10, fy) * (1. - _sstep(0.90, 1.0, fy))
+    ez = 1. - _sstep(0.86, 1.0, fz)
+    if not ground_enabled:
+        ez = ez * _sstep(0.0, 0.10, fz)
+    env = (ex[:, None, None] * ey[None, :, None] * ez[None, None, :]).astype(np.float32)
+    if len(_VOLUME_FADE_CACHE) > 8:
+        _VOLUME_FADE_CACHE.clear()
+    _VOLUME_FADE_CACHE[key] = env
+    return env
+
 def air_signals(grid: Grid, data: Arrays, ambient_c: float, reach: int) -> dict[str, np.ndarray | np.float32]:
     nx, ny, nz = (int(v) for v in grid.shape); shape = (nz, ny, nx)
     gas = np.asarray(data["gas"], np.float32)
@@ -1162,10 +1198,6 @@ def air_signals(grid: Grid, data: Arrays, ambient_c: float, reach: int) -> dict[
         spent = np.clip(1. - ox3 / max(float(np.median(ox3[air])), 1e-4), 0., 1.)
     else:
         spent = zero
-    wind = np.asarray(data["wind"], np.float32).reshape(3)
-    vel = np.asarray(data["velocity"], np.float32).reshape(shape + (3,))
-    dv = vel - wind
-    stir = np.sqrt(dv[..., 0] * dv[..., 0] + dv[..., 1] * dv[..., 1] + dv[..., 2] * dv[..., 2]) / max(float(np.linalg.norm(wind)), 0.5)
     vap = gas[:, GAS_VAPOR]
     if float(vap.max()) > 0.:
         vap3 = vap.reshape(shape)
@@ -1176,12 +1208,7 @@ def air_signals(grid: Grid, data: Arrays, ambient_c: float, reach: int) -> dict[
     fuel = np.maximum(fuel_raw.reshape(shape), 0.) if float(fuel_raw.max()) > 0. else zero
     flame_raw = np.asarray(data["flame"], np.float32)
     flame = np.maximum(flame_raw.reshape(shape), 0.) if float(flame_raw.max()) > 0. else zero
-    if "radiation" in data:
-        rad_raw = np.asarray(data["radiation"], np.float32)
-        radiation = rad_raw.reshape(shape) if (float(rad_raw.max()) > 0. or float(rad_raw.min()) < 0.) else zero
-    else:
-        radiation = zero
-    raw = {"heat": heat, "spent": spent, "stir": stir, "vapor": vapor, "fuel": fuel, "flame": flame, "radiation": radiation}
+    raw = {"heat": heat, "spent": spent, "vapor": vapor, "fuel": fuel, "flame": flame}
     return {k: (_into_solids(v, air, reach) if isinstance(v, np.ndarray) and v.any() else zero) for k, v in raw.items()}
 
 def _air_factor(grid: Grid, vis: dict) -> int:
@@ -1190,7 +1217,7 @@ def _air_factor(grid: Grid, vis: dict) -> int:
         factor -= 1
     return factor
 
-def air_look(grid: Grid, data: Arrays, ambient_c: float, vis: dict, tracer: np.ndarray | None = None):
+def air_look(grid: Grid, data: Arrays, ambient_c: float, vis: dict, tracer: np.ndarray | None = None, ground_enabled: bool = True):
     pad, reach = int(vis["air_pad"]), int(vis["air_reach"])
     factor = _air_factor(grid, vis)
     shape = tuple(int(v) * factor + 2 * pad for v in grid.shape)
@@ -1199,56 +1226,56 @@ def air_look(grid: Grid, data: Arrays, ambient_c: float, vis: dict, tracer: np.n
     s = {k: (np.pad(_upsample(v, factor), pad).transpose(2, 1, 0) if isinstance(v, np.ndarray) and v.any() else zero) for k, v in signals.items()}
     heat = s["heat"]
     has_heat = isinstance(heat, np.ndarray)
-    warm = (1. - np.exp(-heat / 120.)).astype(np.float32) if has_heat else zero
-    hot = np.clip(heat / 900., 0., 1.).astype(np.float32) if has_heat else zero
+    incand = np.clip((heat - 380.) / 720., 0., 1.).astype(np.float32) if has_heat else zero
     has_flame = isinstance(s["flame"], np.ndarray)
-    fire = (1. - np.exp(-s["flame"] / 2.e4)).astype(np.float32) if has_flame else zero
-    has_rad = isinstance(s["radiation"], np.ndarray)
-    rad = (np.sign(s["radiation"]) * np.clip((np.abs(s["radiation"]) - 2.e4) / 1.6e5, 0., 1.)).astype(np.float32) if has_rad else zero
+    fire = (1. - np.exp(-s["flame"] / 1.8e4)).astype(np.float32) if has_flame else zero
     comb_parts = []
-    if has_heat: comb_parts.append((1.2 * warm, (1.00, 0.70, 0.45)))
-    if isinstance(s["spent"], np.ndarray): comb_parts.append((1.5 * np.clip(s["spent"], 0., 1.), (0.55, 0.55, 0.57)))
-    if isinstance(s["vapor"], np.ndarray): comb_parts.append((3.0 * (1. - np.exp(-s["vapor"] / 0.004)), (0.95, 0.95, 0.97)))
-    if isinstance(s["fuel"], np.ndarray): comb_parts.append((1.5 * (1. - np.exp(-s["fuel"] / 0.004)), (0.85, 0.70, 0.25)))
-    if has_flame: comb_parts.append((0.5 * fire, (1.00, 0.80, 0.50)))
+    if isinstance(s["spent"], np.ndarray):
+        soot = np.clip(s["spent"], 0., 1.).astype(np.float32)
+        comb_parts.append((6.5 * (1. - np.exp(-soot / 0.12)), (0.09, 0.09, 0.10)))
+    if isinstance(s["vapor"], np.ndarray):
+        comb_parts.append((2.6 * (1. - np.exp(-s["vapor"] / 0.004)), (0.92, 0.94, 0.96)))
+    if isinstance(s["fuel"], np.ndarray):
+        comb_parts.append((1.6 * (1. - np.exp(-s["fuel"] / 0.004)), (0.26, 0.20, 0.14)))
+    if has_flame or has_heat:
+        flame_d = np.maximum(fire, np.power(incand, 1.35)) if (has_flame and has_heat) else (fire if has_flame else np.power(incand, 1.35))
+        if isinstance(flame_d, np.ndarray) and flame_d.any():
+            comb_parts.append((0.65 * flame_d, (1.00, 0.60, 0.16)))
     parts = list(comb_parts)
-    if isinstance(s["stir"], np.ndarray):
-        parts.append((0.08 * np.clip((s["stir"] - 0.3) / 0.7, 0., 1.), (0.80, 0.90, 1.00)))
-    opacity = float(np.clip(vis.get("wind_smoke_opacity", 0.35), 0., 1.))
+    opacity = float(np.clip(vis.get("wind_smoke_opacity", 0.22), 0., 1.))
     if tracer is not None and opacity > 1e-4 and tracer.any():
         t_grid = np.pad(tracer, pad).transpose(2, 1, 0)
         tf = float(vis.get("tracer_floor", 0.015))
         t_norm = np.clip((t_grid - tf) / max(0.55 - tf, 0.05), 0., 1.)
-        t_d = (1.55 * opacity) * (t_norm * t_norm * (3.0 - 2.0 * t_norm))
+        t_d = (1.10 * opacity) * (t_norm * t_norm * (3.0 - 2.0 * t_norm))
         if comb_parts:
             comb_d = np.zeros(shape, np.float32)
             for p, _ in comb_parts: comb_d += p
-            t_d = (t_d * np.exp(-2.8 * comb_d)).astype(np.float32)
-        smoke_rgb = tuple(float(np.clip(c, 0., 1.)) for c in vis.get("wind_smoke_color", (0.45, 0.75, 0.96)))
+            t_d = (t_d * np.exp(-3.8 * comb_d)).astype(np.float32)
+        smoke_rgb = tuple(float(np.clip(c, 0., 1.)) for c in vis.get("wind_smoke_color", (0.58, 0.78, 0.96)))
         parts.append((t_d, smoke_rgb))
+    env = _volume_fade_envelope(shape, ground_enabled)
     density = np.zeros(shape, np.float32)
     for part, _ in parts: density += part
+    density *= env
     active = density >= float(vis["air_floor"]); density[~active] = 0.
     color, glow = np.zeros(shape + (3,), np.float32), np.zeros(shape + (3,), np.float32)
     if active.any():
-        d_act = density[active][..., None]
+        d_raw = np.maximum(density[active] / np.maximum(env[active], 1e-4), 1e-6)[..., None]
         col_acc = np.zeros((int(active.sum()), 3), np.float32)
         for p, t in parts:
             col_acc += p[active][..., None] * np.array(t, np.float32)
-        color[active] = col_acc / d_act
-        if has_heat or has_flame or has_rad:
+        color[active] = col_acc / d_raw
+        if has_heat or has_flame:
             lit = np.zeros((int(active.sum()), 3), np.float32)
             if has_heat:
                 shine = heat[active]
                 hs, hc = vis["heat_stops"], vis["heat_colors"]
                 ramp = np.stack([np.interp(shine, hs, [c[k] for c in hc]).astype(np.float32) for k in range(3)], -1)
-                lit += ramp * (8. * warm[active] ** 2 + 60. * hot[active])[..., None]
+                lit += ramp * (45. * np.power(incand[active], 1.6))[..., None]
             if has_flame:
-                lit += np.array((1.00, 0.85, 0.55), np.float32) * (12. * fire[active])[..., None]
-            if has_rad:
-                r_act = rad[active]
-                lit += np.where(r_act[..., None] >= 0., np.array((0.90, 0.15, 0.05), np.float32), np.array((0.20, 0.40, 1.00), np.float32)) * (0.8 * np.abs(r_act))[..., None]
-            glow[active] = lit
+                lit += np.array((1.00, 0.76, 0.28), np.float32) * (28. * fire[active])[..., None]
+            glow[active] = lit * env[active][..., None]
     return density, color, glow, factor
 
 def _air_material() -> bpy.types.Material:
@@ -1284,11 +1311,11 @@ class AirVolume:
         g.transform = self.vdb.createLinearTransform(voxelSize=voxel)
         return g
 
-    def update(self, grid: Grid, data: Arrays, ambient_c: float, tracer: np.ndarray | None = None) -> None:
+    def update(self, grid: Grid, data: Arrays, ambient_c: float, tracer: np.ndarray | None = None, ground_enabled: bool = True) -> None:
         clock = time.perf_counter()
         _p = ACTIVE_PROFILER
         _t0 = time.perf_counter() if _p is not None else 0.0
-        density, color, glow, factor = air_look(grid, data, ambient_c, self.vis, tracer)
+        density, color, glow, factor = air_look(grid, data, ambient_c, self.vis, tracer, ground_enabled)
         if _p is not None:
             _p.add_stage("air_look_cpu", time.perf_counter() - _t0)
             _t0 = time.perf_counter()
@@ -1346,7 +1373,7 @@ def _stream_material() -> bpy.types.Material:
     mat = bpy.data.materials.new("Wind streamlines"); mat.use_nodes = True
     nodes = Nodes(mat.node_tree); nodes.tree.nodes.clear()
     col = nodes.attribute("stream_color")
-    bsdf = nodes.node("ShaderNodeBsdfPrincipled", Roughness=0.35, Emission_Strength=0.18)
+    bsdf = nodes.node("ShaderNodeBsdfPrincipled", Roughness=0.45, Emission_Strength=0.30)
     nodes.wire(col, "Color", bsdf, "Base Color"); nodes.wire(col, "Color", bsdf, "Emission Color")
     nodes.wire(bsdf, "BSDF", nodes.node("ShaderNodeOutputMaterial"), "Surface")
     return mat
@@ -1764,6 +1791,7 @@ class View:
         self.vis = spec.visuals
         self.materials = {m.name: (m, surface_material(m, self.vis)) for m in spec.materials}
         self.ground = spec.environment.material
+        self.ground_enabled = spec.ground_enabled
         lighting(spec)
         self.space.region_3d.view_perspective = "PERSP"
         self.space.clip_start, self.space.clip_end = CLIP_START, CLIP_END
@@ -1878,8 +1906,8 @@ class View:
         mesh.attributes.new("kelvin", "FLOAT", "POINT").data.foreach_set("value", np.full(len(mesh.vertices), self.config.ambient_c + K0, np.float32))
         cx, cy = float((lo[0] + hi[0]) * HALF * MM), float((lo[1] + hi[1]) * HALF * MM)
         r_subj = 0.5 * math.hypot(float(hi[0] - lo[0]) * MM, float(hi[1] - lo[1]) * MM)
-        r_in = max(0.65, 1.35 * r_subj)
-        r_out = min(max(r_in + 1.4, 2.8 * r_subj), spec.ground_margin_m * 0.85)
+        r_in = max(2.2, 2.4 * r_subj)
+        r_out = min(max(r_in + 4.0, 5.5 * r_subj), spec.ground_margin_m * 0.94)
         mesh.materials.append(surface_material(replace(self.materials[self.ground][0], name="Ground", finish=SOIL), self.vis, ground_fade=(cx, cy, r_in, r_out)))
         ground_obj = link("Ground", mesh)
         if any(item.photo for item in items):
@@ -1950,7 +1978,7 @@ class View:
         elif self.smoke_tracer is not None:
             self.smoke_tracer.reset()
         if self.fields is None: self.fields = AirVolume(self.vis)
-        self.fields.update(grid, data, self.config.ambient_c, tracer)
+        self.fields.update(grid, data, self.config.ambient_c, tracer, ground_enabled=getattr(self, 'ground_enabled', True))
         if wind_streamlines:
             if self.streamlines is None: self.streamlines = WindStreamlines(self.vis)
             self.streamlines.update(grid, data, self.subject_box, cmask, solver=solver, cavity_grid=cgrid)

@@ -241,6 +241,90 @@ def _ensure_thin_baffle_stl(path: Path) -> Path:
     return path
 
 
+
+
+def _ensure_step_part(path: Path) -> Path:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    step_text = """ISO-10303-21;
+HEADER;
+FILE_DESCRIPTION(('ForgeCAD STEP verify block'),'2;1');
+FILE_NAME('verify_part.step','2026-12-18T12:00:00',('ForgeCAD'),('ForgeCAD'),'','','');
+FILE_SCHEMA(('AUTOMOTIVE_DESIGN { 1 0 10303 214 1 1 1 1 }'));
+ENDSEC;
+DATA;
+#10=APPLICATION_CONTEXT('configuration controlled 3d designs of mechanical parts and assemblies');
+#11=APPLICATION_PROTOCOL_DEFINITION('international standard','automotive_design',2000,#10);
+#12=PRODUCT_CONTEXT('',#10,'mechanical');
+#13=PRODUCT('Block','Block','',(#12));
+#14=PRODUCT_DEFINITION_FORMATION('','',#13);
+#15=PRODUCT_DEFINITION_CONTEXT('part definition',#10,'design');
+#16=PRODUCT_DEFINITION('design','',#14,#15);
+#17=PRODUCT_DEFINITION_SHAPE('','',#16);
+#18=SHAPE_DEFINITION_REPRESENTATION(#17,#19);
+#19=ADVANCED_BREP_SHAPE_REPRESENTATION('Block',(#20),#21);
+#20=MANIFOLD_SOLID_BREP('Block',#22);
+#21=(GEOMETRIC_REPRESENTATION_CONTEXT(3) GLOBAL_UNCERTAINTY_ASSIGNED_CONTEXT((#23)) GLOBAL_UNIT_ASSIGNED_CONTEXT((#24,#25,#26)) REPRESENTATION_CONTEXT('Context3D','3D Context'));
+#23=UNCERTAINTY_MEASURE_WITH_UNIT(LENGTH_MEASURE(1.E-05),#24,'distance_accuracy_value','confusion accuracy');
+#24=(LENGTH_UNIT() NAMED_UNIT(*) SI_UNIT(.MILLI.,.METRE.));
+#25=(NAMED_UNIT(*) PLANE_ANGLE_UNIT() SI_UNIT($,.RADIAN.));
+#26=(NAMED_UNIT(*) SI_UNIT($,.STERADIAN.) SOLID_ANGLE_UNIT());
+#22=CLOSED_SHELL('',(#30,#31,#32,#33,#34,#35));
+#40=CARTESIAN_POINT('',(0.,0.,0.));
+#41=CARTESIAN_POINT('',(400.,0.,0.));
+#42=CARTESIAN_POINT('',(400.,300.,0.));
+#43=CARTESIAN_POINT('',(0.,300.,0.));
+#44=CARTESIAN_POINT('',(0.,0.,250.));
+#45=CARTESIAN_POINT('',(400.,0.,250.));
+#46=CARTESIAN_POINT('',(400.,300.,250.));
+#47=CARTESIAN_POINT('',(0.,300.,250.));
+#50=VERTEX_POINT('',#40); #51=VERTEX_POINT('',#41); #52=VERTEX_POINT('',#42); #53=VERTEX_POINT('',#43);
+#54=VERTEX_POINT('',#44); #55=VERTEX_POINT('',#45); #56=VERTEX_POINT('',#46); #57=VERTEX_POINT('',#47);
+#60=DIRECTION('',(1.,0.,0.)); #61=DIRECTION('',(0.,1.,0.)); #62=DIRECTION('',(0.,0.,1.));
+#63=DIRECTION('',(-1.,0.,0.)); #64=DIRECTION('',(0.,-1.,0.)); #65=DIRECTION('',(0.,0.,-1.));
+#70=VECTOR('',#60,1.); #71=VECTOR('',#61,1.); #72=VECTOR('',#62,1.);
+#73=VECTOR('',#63,1.); #74=VECTOR('',#64,1.); #75=VECTOR('',#65,1.);
+#80=LINE('',#40,#70); #81=LINE('',#41,#71); #82=LINE('',#42,#73); #83=LINE('',#43,#74);
+#84=LINE('',#44,#70); #85=LINE('',#45,#71); #86=LINE('',#46,#73); #87=LINE('',#47,#74);
+#88=LINE('',#40,#72); #89=LINE('',#41,#72); #90=LINE('',#42,#72); #91=LINE('',#43,#72);
+#100=EDGE_CURVE('',#50,#51,#80,.T.); #101=EDGE_CURVE('',#51,#52,#81,.T.);
+#102=EDGE_CURVE('',#52,#53,#82,.T.); #103=EDGE_CURVE('',#53,#50,#83,.T.);
+#104=EDGE_CURVE('',#54,#55,#84,.T.); #105=EDGE_CURVE('',#55,#56,#85,.T.);
+#106=EDGE_CURVE('',#56,#57,#86,.T.); #107=EDGE_CURVE('',#57,#54,#87,.T.);
+#108=EDGE_CURVE('',#50,#54,#88,.T.); #109=EDGE_CURVE('',#51,#55,#89,.T.);
+#110=EDGE_CURVE('',#52,#56,#90,.T.); #111=EDGE_CURVE('',#53,#57,#91,.T.);
+#120=ORIENTED_EDGE('',*,*,#103,.F.); #121=ORIENTED_EDGE('',*,*,#102,.F.);
+#122=ORIENTED_EDGE('',*,*,#101,.F.); #123=ORIENTED_EDGE('',*,*,#100,.F.);
+#124=ORIENTED_EDGE('',*,*,#104,.T.); #125=ORIENTED_EDGE('',*,*,#105,.T.);
+#126=ORIENTED_EDGE('',*,*,#106,.T.); #127=ORIENTED_EDGE('',*,*,#107,.T.);
+#128=ORIENTED_EDGE('',*,*,#100,.T.); #129=ORIENTED_EDGE('',*,*,#109,.T.);
+#130=ORIENTED_EDGE('',*,*,#104,.F.); #131=ORIENTED_EDGE('',*,*,#108,.F.);
+#132=ORIENTED_EDGE('',*,*,#101,.T.); #133=ORIENTED_EDGE('',*,*,#110,.T.);
+#134=ORIENTED_EDGE('',*,*,#105,.F.); #135=ORIENTED_EDGE('',*,*,#109,.F.);
+#136=ORIENTED_EDGE('',*,*,#102,.T.); #137=ORIENTED_EDGE('',*,*,#111,.T.);
+#138=ORIENTED_EDGE('',*,*,#106,.F.); #139=ORIENTED_EDGE('',*,*,#110,.F.);
+#140=ORIENTED_EDGE('',*,*,#103,.T.); #141=ORIENTED_EDGE('',*,*,#108,.T.);
+#142=ORIENTED_EDGE('',*,*,#107,.F.); #143=ORIENTED_EDGE('',*,*,#111,.F.);
+#150=EDGE_LOOP('',(#120,#121,#122,#123)); #151=EDGE_LOOP('',(#124,#125,#126,#127));
+#152=EDGE_LOOP('',(#128,#129,#130,#131)); #153=EDGE_LOOP('',(#132,#133,#134,#135));
+#154=EDGE_LOOP('',(#136,#137,#138,#139)); #155=EDGE_LOOP('',(#140,#141,#142,#143));
+#160=FACE_OUTER_BOUND('',#150,.T.); #161=FACE_OUTER_BOUND('',#151,.T.);
+#162=FACE_OUTER_BOUND('',#152,.T.); #163=FACE_OUTER_BOUND('',#153,.T.);
+#164=FACE_OUTER_BOUND('',#154,.T.); #165=FACE_OUTER_BOUND('',#155,.T.);
+#170=AXIS2_PLACEMENT_3D('',#40,#65,#60); #171=AXIS2_PLACEMENT_3D('',#44,#62,#60);
+#172=AXIS2_PLACEMENT_3D('',#40,#64,#60); #173=AXIS2_PLACEMENT_3D('',#41,#60,#61);
+#174=AXIS2_PLACEMENT_3D('',#42,#61,#63); #175=AXIS2_PLACEMENT_3D('',#43,#63,#64);
+#180=PLANE('',#170); #181=PLANE('',#171); #182=PLANE('',#172);
+#183=PLANE('',#173); #184=PLANE('',#174); #185=PLANE('',#175);
+#30=ADVANCED_FACE('',(#160),#180,.T.); #31=ADVANCED_FACE('',(#161),#181,.T.);
+#32=ADVANCED_FACE('',(#162),#182,.T.); #33=ADVANCED_FACE('',(#163),#183,.T.);
+#34=ADVANCED_FACE('',(#164),#184,.T.); #35=ADVANCED_FACE('',(#165),#185,.T.);
+ENDSEC;
+END-ISO-10303-21;
+"""
+    path.write_text(step_text, encoding="ascii")
+    return path
+
+
 def run_phase3_checks(blender: Path, out_dir: Path) -> list[dict]:
     stl = _ensure_thin_baffle_stl(out_dir / "_verify_thin_baffle.stl")
     stl_rel = stl.relative_to(ROOT).as_posix()
@@ -300,6 +384,20 @@ def run_phase3_checks(blender: Path, out_dir: Path) -> list[dict]:
     ok3 = bool(p3.returncode == 0 and "State stayed finite" in p3.stdout and csv_ok and vtk_ok and (ROOT / shot3).is_file())
     vtk_mb = round((ROOT / vtk3).stat().st_size / (1024 * 1024), 2) if (ROOT / vtk3).is_file() else 0.0
     results.append({"name": "phase3-probes-slice", "ok": ok3, "wall_s": round(time.perf_counter() - t0, 2), "detail": f"CSV+VTK({vtk_mb}MB)+2D slice"})
+
+    # 4. phase3-step-import
+    print("[verify] Running phase3-step-import (ISO-10303-21 AP214 STEP B-Rep)...", flush=True)
+    step_p = _ensure_step_part(out_dir / "_verify_part.step")
+    step_rel = step_p.relative_to(ROOT).as_posix()
+    shot4 = (out_dir / "phase3-step-import.png").relative_to(ROOT).as_posix()
+    t0 = time.perf_counter()
+    p4 = subprocess.run([
+        str(blender), "--background", "--python", str(ROOT / "forgecad.py"), "--",
+        step_rel, "--auto-ground", "--min-wall-cells", "1", "--cell", "30",
+        "--wind-streamlines", "--start", "--stop-at", "12", "--shot", shot4,
+    ], cwd=str(ROOT), capture_output=True, text=True, check=False)
+    ok4 = bool(p4.returncode == 0 and "State stayed finite" in p4.stdout and (ROOT / shot4).is_file())
+    results.append({"name": "phase3-step-import", "ok": ok4, "wall_s": round(time.perf_counter() - t0, 2), "detail": "AP214 STEP via OpenCASCADE"})
     return results
 
 

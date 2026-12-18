@@ -1408,7 +1408,22 @@ def _import_3mf(path: Path) -> list[bpy.types.Object]:
     return [link(path.stem, mesh)]
 
 def _import_cad_brep(path: Path) -> list[bpy.types.Object]:
-    import tempfile
+    import sys, tempfile
+    warp_dir = str((ROOT / ".warp").resolve())
+    if Path(warp_dir).is_dir() and warp_dir not in sys.path:
+        sys.path.insert(0, warp_dir)
+    ext = path.suffix.lower()
+    ftype = "iges" if ext in (".igs", ".iges") else "step"
+    try:
+        import cascadio
+        glb_bytes = cascadio.load(path.read_bytes(), file_type=ftype, tol_linear=0.01, tol_angular=0.5)
+        tmp_glb = Path(tempfile.gettempdir()) / f"forgecad_brep_{path.stem}.glb"
+        tmp_glb.write_bytes(glb_bytes)
+        before = set(bpy.data.objects)
+        bpy.ops.import_scene.gltf(filepath=str(tmp_glb))
+        return [o for o in bpy.data.objects if o not in before and o.type == "MESH"]
+    except ImportError:
+        pass
     tmp_stl = Path(tempfile.gettempdir()) / f"forgecad_brep_{path.stem}.stl"
     try:
         import gmsh
@@ -1434,8 +1449,8 @@ def _import_cad_brep(path: Path) -> list[bpy.types.Object]:
     except ImportError:
         pass
     raise RuntimeError(
-        f"Cannot import CAD B-Rep file {path.name}: no STEP/IGES tessellator (gmsh or cadquery) is installed "
-        f"in Blender's Python. Install 'gmsh' or 'cadquery' into Blender's Python, or export as STL/3MF/OBJ/glTF."
+        f"Cannot import CAD B-Rep file {path.name}: no STEP/IGES tessellator (cascadio, gmsh, or cadquery) is installed "
+        f"in Blender's Python. Install with: pip install --no-deps --target .warp cascadio"
     )
 
 def _unit_scale_factor(ext: str, units: str, verts: np.ndarray) -> float:

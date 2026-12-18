@@ -152,94 +152,227 @@ def sample_mesh_ids(mesh: wp.uint64, low: wp.vec3, n: wp.vec3i, h: float, terrai
     fraction[k] = _sample_cell(mesh, low, n, h, terrain, ids[k])
 
 @wp.func
-def equilibrium(e: wp.vec3, u: wp.vec3, weight: float):
+def equilibrium_dev(e: wp.vec3, u: wp.vec3, weight: float):
     v = wp.dot(e, u)
-    return weight * (1.0 + 3.0 * v + 4.5 * v * v - 1.5 * wp.dot(u, u))
+    return weight * (3.0 * v + 4.5 * v * v - 1.5 * wp.dot(u, u))
 
 @wp.kernel
-def initialize_flow(d: Domain, geom: Geometry, wind: wp.vec3, f: wp.array(dtype=float),
+def initialize_flow(d: Domain, geom: Geometry, wind: wp.vec3, f: wp.array(dtype=wp.float16),
                     u: wp.array(dtype=wp.vec3)):
     i = wp.tid()
-    v = wind * geom.porosity[i]
+    p = geom.porosity[i]
+    v = wind * p if p > 0.0 else geom.wall[i]
     u[i] = v
+    count = u.shape[0]
     for q in range(19):
-        f[q * u.shape[0] + i] = equilibrium(wp.vec3(d.directions[q]), v, d.weights[q])
+        f[q * count + i] = wp.float16(equilibrium_dev(wp.vec3(d.directions[q]), v, d.weights[q]))
+
+@wp.kernel(enable_backward=False)
+def set_solid_velocity(geom: Geometry, u0: wp.array(dtype=wp.vec3), u1: wp.array(dtype=wp.vec3)):
+    i = wp.tid()
+    if geom.porosity[i] == 0.0:
+        w = geom.wall[i]
+        u0[i] = w
+        u1[i] = w
 
 @wp.kernel
-def expose(d: Domain, geom: Geometry, ids: wp.array(dtype=int), f: wp.array(dtype=float),
+def expose(d: Domain, geom: Geometry, ids: wp.array(dtype=int), f: wp.array(dtype=wp.float16),
            u: wp.array(dtype=wp.vec3)):
     i = ids[wp.tid()]
     v = geom.wall[i]
     u[i] = v
+    count = u.shape[0]
     for q in range(19):
-        f[q * u.shape[0] + i] = equilibrium(wp.vec3(d.directions[q]), v, d.weights[q])
+        f[q * count + i] = wp.float16(equilibrium_dev(wp.vec3(d.directions[q]), v, d.weights[q]))
 
 @wp.func
 def viscosity(t: float, a: wp.vec4):
-    return 1.716e-5 * wp.pow(t / 273.0, 1.5) * 384.0 / (t + 111.0) * t / (a[0] * a[1])
+    tr = t / 273.0
+    return 1.716e-5 * (tr * wp.sqrt(tr)) * 384.0 / (t + 111.0) * t / (a[0] * a[1])
 
 @wp.kernel(enable_backward=False)
-def flow(d: Domain, geom: Geometry, mat: Substance, state: Fields,
-         gust: wp.array(dtype=wp.vec3), gust_i: int,
-         f: wp.array(dtype=float), out: wp.array(dtype=float), previous: wp.array(dtype=wp.vec3)):
-    i = wp.tid()
-    wind = gust[gust_i]
-    p = geom.porosity[i]
-    if p == 0.0:
-        state.velocity[i] = geom.wall[i]
-        return
-    n = d.n
-    count = geom.porosity.shape[0]
-    pos = coord(i, n)
-    rho = float(0.0)
-    momentum = wp.vec3(0.0)
-    normal = wp.vec3(0.0)
-    shear = wp.vec3(0.0)
-    for q in range(19):
-        direction = d.directions[q]
-        e = wp.vec3(direction)
-        w = d.weights[q]
-        src = pos - direction
-        j = address(src, n)
-        val = float(0.0)
-        if j < 0:
-            wind_in = bool(False)
-            leaving = float(0.0)
-            for axis in range(3):
-                sign = float(0.0)
-                if src[axis] < 0:
-                    sign = float(-1.0)
-                    if wind[axis] > 0.0:
-                        wind_in = bool(True)
-                elif src[axis] >= n[axis]:
-                    sign = float(1.0)
-                    if wind[axis] < 0.0:
-                        wind_in = bool(True)
-                leaving = leaving + sign * previous[i][axis]
-            boundary = previous[i]
-            if wind_in or leaving <= 0.0:
-                boundary = wind
-            val = equilibrium(e, boundary, w)
-        elif geom.porosity[j] == 0.0:
-            reverse = q + 2 * (q % 2) - 1
-            val = wp.max(0.0, f[reverse * count + i] + 6.0 * w * wp.dot(e, geom.wall[j]))
-        else:
-            val = f[q * count + j]
-        rho += val
-        momentum += val * e
-        normal += val * wp.cw_mul(e, e)
-        shear += val * wp.vec3(e[0] * e[1], e[0] * e[2], e[1] * e[2])
+def flow_interior(d: Domain, state: Fields,
+                  interior_ids: wp.array(dtype=int),
+                  f: wp.array(dtype=wp.float16), out: wp.array(dtype=wp.float16)):
+    i = interior_ids[wp.tid()]
+    nx = d.n[0]
+    nxy = nx * d.n[1]
+    count = state.density.shape[0]
 
-    u = momentum / rho
-    normal -= rho * (wp.cw_mul(u, u) + wp.vec3(1.0 / 3.0))
-    shear -= rho * wp.vec3(u[0] * u[1], u[0] * u[2], u[1] * u[2])
-    stress = wp.sqrt(wp.dot(normal, normal) + 2.0 * wp.dot(shear, shear))
+    # Branch-free unrolled pull of FP16 deviations g_q = f_q - w_q, accumulating on the fly
+    g = float(f[i]); drho = g
+    g = float(f[ 1 * count + i - 1]);          drho += g; mx =  g; nxx = g
+    g = float(f[ 2 * count + i + 1]);          drho += g; mx -= g; nxx += g
+    g = float(f[ 3 * count + i - nx]);         drho += g; my =  g; nyy = g
+    g = float(f[ 4 * count + i + nx]);         drho += g; my -= g; nyy += g
+    g = float(f[ 5 * count + i - nxy]);        drho += g; mz =  g; nzz = g
+    g = float(f[ 6 * count + i + nxy]);        drho += g; mz -= g; nzz += g
+
+    g = float(f[ 7 * count + i - 1 - nx]);     drho += g; mx += g; my += g; nxx += g; nyy += g; sxy =  g
+    g = float(f[ 8 * count + i + 1 + nx]);     drho += g; mx -= g; my -= g; nxx += g; nyy += g; sxy += g
+    g = float(f[ 9 * count + i - 1 + nx]);     drho += g; mx += g; my -= g; nxx += g; nyy += g; sxy -= g
+    g = float(f[10 * count + i + 1 - nx]);     drho += g; mx -= g; my += g; nxx += g; nyy += g; sxy -= g
+
+    g = float(f[11 * count + i - 1 - nxy]);    drho += g; mx += g; mz += g; nxx += g; nzz += g; sxz =  g
+    g = float(f[12 * count + i + 1 + nxy]);    drho += g; mx -= g; mz -= g; nxx += g; nzz += g; sxz += g
+    g = float(f[13 * count + i - 1 + nxy]);    drho += g; mx += g; mz -= g; nxx += g; nzz += g; sxz -= g
+    g = float(f[14 * count + i + 1 - nxy]);    drho += g; mx -= g; mz += g; nxx += g; nzz += g; sxz -= g
+
+    g = float(f[15 * count + i - nx - nxy]);   drho += g; my += g; mz += g; nyy += g; nzz += g; syz =  g
+    g = float(f[16 * count + i + nx + nxy]);   drho += g; my -= g; mz -= g; nyy += g; nzz += g; syz += g
+    g = float(f[17 * count + i - nx + nxy]);   drho += g; my += g; mz -= g; nyy += g; nzz += g; syz -= g
+    g = float(f[18 * count + i + nx - nxy]);   drho += g; my -= g; mz += g; nyy += g; nzz += g; syz -= g
+
+    rho = 1.0 + drho
+    inv_rho = 1.0 / rho
+    ux = mx * inv_rho; uy = my * inv_rho; uz = mz * inv_rho
+    W0 = 1.0 / 3.0; W1 = 1.0 / 18.0; W2 = 1.0 / 36.0
+    nxx = nxx - drho * W0 - rho * ux * ux
+    nyy = nyy - drho * W0 - rho * uy * uy
+    nzz = nzz - drho * W0 - rho * uz * uz
+    sxy = sxy - rho * ux * uy
+    sxz = sxz - rho * ux * uz
+    syz = syz - rho * uy * uz
+
+    stress = wp.sqrt(nxx * nxx + nyy * nyy + nzz * nzz + 2.0 * (sxy * sxy + sxz * sxz + syz * syz))
     t = state.gas_props[i][0]
     nu = viscosity(t, d.air)
     tau = 0.5 + 3.0 * nu * d.dt / (d.dx * d.dx)
-    tau = 0.5 * (tau + wp.sqrt(tau * tau + 25.455844 * d.cs * d.cs * stress / rho))
-    force = wp.vec3(0.0, 0.0, d.gravity * d.dt * d.dt / d.dx * (1.0 - d.air[0] / t))
-    target = u + force
+    tau = 0.5 * (tau + wp.sqrt(tau * tau + 25.455844 * d.cs * d.cs * stress * inv_rho))
+    tx = ux; ty = uy; tz = uz + d.gravity * d.dt * d.dt / d.dx * (1.0 - d.air[0] / t)
+    state.velocity[i] = wp.vec3(tx, ty, tz)
+    state.density[i] = rho
+
+    relaxation = 1.0 - 1.0 / tau
+    u2 = 1.5 * (tx * tx + ty * ty + tz * tz)
+    trN = (nxx + nyy + nzz) * W0
+    c0 = 1.5 * relaxation; c1 = 0.25 * relaxation; c2 = 0.125 * relaxation
+    r0 = -0.999 * rho * W0; r1 = -0.999 * rho * W1; r2 = -0.999 * rho * W2
+
+    factor = float(1.0)
+    dq = c0 * (-trN)
+    if dq < 0.0: factor = wp.min(factor, r0 * (1.0 - u2) / dq)
+    dq = c1 * (nxx - trN)
+    if dq < 0.0: factor = wp.min(factor, r1 * (1.0 + 4.5 * tx * tx - u2 - 3.0 * wp.abs(tx)) / dq)
+    dq = c1 * (nyy - trN)
+    if dq < 0.0: factor = wp.min(factor, r1 * (1.0 + 4.5 * ty * ty - u2 - 3.0 * wp.abs(ty)) / dq)
+    dq = c1 * (nzz - trN)
+    if dq < 0.0: factor = wp.min(factor, r1 * (1.0 + 4.5 * tz * tz - u2 - 3.0 * wp.abs(tz)) / dq)
+    v = tx + ty; dq = c2 * (nxx + nyy - trN + 2.0 * sxy)
+    if dq < 0.0: factor = wp.min(factor, r2 * (1.0 + 4.5 * v * v - u2 - 3.0 * wp.abs(v)) / dq)
+    v = tx - ty; dq = c2 * (nxx + nyy - trN - 2.0 * sxy)
+    if dq < 0.0: factor = wp.min(factor, r2 * (1.0 + 4.5 * v * v - u2 - 3.0 * wp.abs(v)) / dq)
+    v = tx + tz; dq = c2 * (nxx + nzz - trN + 2.0 * sxz)
+    if dq < 0.0: factor = wp.min(factor, r2 * (1.0 + 4.5 * v * v - u2 - 3.0 * wp.abs(v)) / dq)
+    v = tx - tz; dq = c2 * (nxx + nzz - trN - 2.0 * sxz)
+    if dq < 0.0: factor = wp.min(factor, r2 * (1.0 + 4.5 * v * v - u2 - 3.0 * wp.abs(v)) / dq)
+    v = ty + tz; dq = c2 * (nyy + nzz - trN + 2.0 * syz)
+    if dq < 0.0: factor = wp.min(factor, r2 * (1.0 + 4.5 * v * v - u2 - 3.0 * wp.abs(v)) / dq)
+    v = ty - tz; dq = c2 * (nyy + nzz - trN - 2.0 * syz)
+    if dq < 0.0: factor = wp.min(factor, r2 * (1.0 + 4.5 * v * v - u2 - 3.0 * wp.abs(v)) / dq)
+
+    k1 = 3.0 * W1 * rho; k2 = 3.0 * W2 * rho
+    out[i] = wp.float16(W0 * (drho - rho * u2) + factor * (c0 * (-trN)))
+    ev = W1 * (drho + rho * (4.5 * tx * tx - u2)) + factor * (c1 * (nxx - trN)); od = k1 * tx
+    out[ 1 * count + i] = wp.float16(ev + od); out[ 2 * count + i] = wp.float16(ev - od)
+    ev = W1 * (drho + rho * (4.5 * ty * ty - u2)) + factor * (c1 * (nyy - trN)); od = k1 * ty
+    out[ 3 * count + i] = wp.float16(ev + od); out[ 4 * count + i] = wp.float16(ev - od)
+    ev = W1 * (drho + rho * (4.5 * tz * tz - u2)) + factor * (c1 * (nzz - trN)); od = k1 * tz
+    out[ 5 * count + i] = wp.float16(ev + od); out[ 6 * count + i] = wp.float16(ev - od)
+    v = tx + ty; ev = W2 * (drho + rho * (4.5 * v * v - u2)) + factor * (c2 * (nxx + nyy - trN + 2.0 * sxy)); od = k2 * v
+    out[ 7 * count + i] = wp.float16(ev + od); out[ 8 * count + i] = wp.float16(ev - od)
+    v = tx - ty; ev = W2 * (drho + rho * (4.5 * v * v - u2)) + factor * (c2 * (nxx + nyy - trN - 2.0 * sxy)); od = k2 * v
+    out[ 9 * count + i] = wp.float16(ev + od); out[10 * count + i] = wp.float16(ev - od)
+    v = tx + tz; ev = W2 * (drho + rho * (4.5 * v * v - u2)) + factor * (c2 * (nxx + nzz - trN + 2.0 * sxz)); od = k2 * v
+    out[11 * count + i] = wp.float16(ev + od); out[12 * count + i] = wp.float16(ev - od)
+    v = tx - tz; ev = W2 * (drho + rho * (4.5 * v * v - u2)) + factor * (c2 * (nxx + nzz - trN - 2.0 * sxz)); od = k2 * v
+    out[13 * count + i] = wp.float16(ev + od); out[14 * count + i] = wp.float16(ev - od)
+    v = ty + tz; ev = W2 * (drho + rho * (4.5 * v * v - u2)) + factor * (c2 * (nyy + nzz - trN + 2.0 * syz)); od = k2 * v
+    out[15 * count + i] = wp.float16(ev + od); out[16 * count + i] = wp.float16(ev - od)
+    v = ty - tz; ev = W2 * (drho + rho * (4.5 * v * v - u2)) + factor * (c2 * (nyy + nzz - trN - 2.0 * syz)); od = k2 * v
+    out[17 * count + i] = wp.float16(ev + od); out[18 * count + i] = wp.float16(ev - od)
+
+@wp.kernel(enable_backward=False)
+def flow_boundary(d: Domain, geom: Geometry, mat: Substance, state: Fields,
+                  boundary_ids: wp.array(dtype=int),
+                  gust: wp.array(dtype=wp.vec3), gust_i: int,
+                  f: wp.array(dtype=wp.float16), out: wp.array(dtype=wp.float16), previous: wp.array(dtype=wp.vec3)):
+    i = boundary_ids[wp.tid()]
+    p = geom.porosity[i]
+    wind = gust[gust_i]
+    prev_u = previous[i]
+    nx = d.n[0]; ny = d.n[1]; nz = d.n[2]
+    count = geom.porosity.shape[0]
+    x = i % nx
+    y = (i // nx) % ny
+    z = i // (nx * ny)
+
+    drho = float(f[i])
+    mx = float(0.0); my = float(0.0); mz = float(0.0)
+    nxx = float(0.0); nyy = float(0.0); nzz = float(0.0)
+    sxy = float(0.0); sxz = float(0.0); syz = float(0.0)
+
+    for q in range(1, 19):
+        direction = d.directions[q]
+        ex = direction[0]; ey = direction[1]; ez = direction[2]
+        w = d.weights[q]
+        sx = x - ex; sy = y - ey; sz = z - ez
+        g_val = float(0.0)
+        if sx < 0 or sy < 0 or sz < 0 or sx >= nx or sy >= ny or sz >= nz:
+            wind_in = int(0); leaving = float(0.0)
+            if sx < 0:
+                leaving -= prev_u[0]
+                if wind[0] > 0.0: wind_in = 1
+            elif sx >= nx:
+                leaving += prev_u[0]
+                if wind[0] < 0.0: wind_in = 1
+            if sy < 0:
+                leaving -= prev_u[1]
+                if wind[1] > 0.0: wind_in = 1
+            elif sy >= ny:
+                leaving += prev_u[1]
+                if wind[1] < 0.0: wind_in = 1
+            if sz < 0:
+                leaving -= prev_u[2]
+                if wind[2] > 0.0: wind_in = 1
+            elif sz >= nz:
+                leaving += prev_u[2]
+                if wind[2] < 0.0: wind_in = 1
+            bnd_u = wind if (wind_in != 0 or leaving <= 0.0) else prev_u
+            v = float(ex) * bnd_u[0] + float(ey) * bnd_u[1] + float(ez) * bnd_u[2]
+            g_val = w * (3.0 * v + 4.5 * v * v - 1.5 * wp.dot(bnd_u, bnd_u))
+        else:
+            j = sx + nx * (sy + ny * sz)
+            if geom.porosity[j] == 0.0:
+                rev = q + 2 * (q % 2) - 1
+                uw = geom.wall[j]
+                raw = w + float(f[rev * count + i]) + 6.0 * w * (float(ex) * uw[0] + float(ey) * uw[1] + float(ez) * uw[2])
+                g_val = wp.max(0.0, raw) - w
+            else:
+                g_val = float(f[q * count + j])
+        drho += g_val
+        fex = float(ex); fey = float(ey); fez = float(ez)
+        mx += g_val * fex; my += g_val * fey; mz += g_val * fez
+        nxx += g_val * (fex * fex); nyy += g_val * (fey * fey); nzz += g_val * (fez * fez)
+        sxy += g_val * (fex * fey); sxz += g_val * (fex * fez); syz += g_val * (fey * fez)
+
+    rho = 1.0 + drho
+    inv_rho = 1.0 / rho
+    ux = mx * inv_rho; uy = my * inv_rho; uz = mz * inv_rho
+    W0 = 1.0 / 3.0; W1 = 1.0 / 18.0; W2 = 1.0 / 36.0
+    nxx = nxx - drho * W0 - rho * ux * ux
+    nyy = nyy - drho * W0 - rho * uy * uy
+    nzz = nzz - drho * W0 - rho * uz * uz
+    sxy = sxy - rho * ux * uy
+    sxz = sxz - rho * ux * uz
+    syz = syz - rho * uy * uz
+
+    stress = wp.sqrt(nxx * nxx + nyy * nyy + nzz * nzz + 2.0 * (sxy * sxy + sxz * sxz + syz * syz))
+    t = state.gas_props[i][0]
+    nu = viscosity(t, d.air)
+    tau = 0.5 + 3.0 * nu * d.dt / (d.dx * d.dx)
+    tau = 0.5 * (tau + wp.sqrt(tau * tau + 25.455844 * d.cs * d.cs * stress * inv_rho))
+    target = wp.vec3(ux, uy, uz + d.gravity * d.dt * d.dt / d.dx * (1.0 - d.air[0] / t))
     if p < 1.0:
         scale = mat.surface[geom.material[i]][1]
         if scale == 0.0:
@@ -249,25 +382,58 @@ def flow(d: Domain, geom: Geometry, mat: Substance, state: Fields,
         b = 1.75 * d.dx * ratio / (p * p * p)
         rel = target - geom.wall[i]
         target = geom.wall[i] + 2.0 * rel / (a + wp.sqrt(a * a + 4.0 * b * wp.length(rel)))
-    relaxation = 1.0 - 1.0 / tau
     state.velocity[i] = target
     state.density[i] = rho
 
+    relaxation = 1.0 - 1.0 / tau
+    tx = target[0]; ty = target[1]; tz = target[2]
+    u2 = 1.5 * (tx * tx + ty * ty + tz * tz)
+    trN = (nxx + nyy + nzz) * W0
+    c0 = 1.5 * relaxation; c1 = 0.25 * relaxation; c2 = 0.125 * relaxation
+    r0 = -0.999 * rho * W0; r1 = -0.999 * rho * W1; r2 = -0.999 * rho * W2
+
     factor = float(1.0)
-    for q in range(19):
-        e = wp.vec3(d.directions[q])
-        diag = wp.cw_mul(e, e) - wp.vec3(1.0 / 3.0)
-        off = wp.vec3(e[0] * e[1], e[0] * e[2], e[1] * e[2])
-        dq = 4.5 * d.weights[q] * relaxation * (wp.dot(diag, normal) + 2.0 * wp.dot(off, shear))
-        if dq < 0.0:
-            factor = wp.min(factor, -0.999 * rho * equilibrium(e, target, d.weights[q]) / dq)
-    for q in range(19):
-        e = wp.vec3(d.directions[q])
-        diag = wp.cw_mul(e, e) - wp.vec3(1.0 / 3.0)
-        off = wp.vec3(e[0] * e[1], e[0] * e[2], e[1] * e[2])
-        dq = 4.5 * d.weights[q] * relaxation * (wp.dot(diag, normal) + 2.0 * wp.dot(off, shear))
-        eq = equilibrium(e, target, d.weights[q])
-        out[q * count + i] = rho * eq + factor * dq
+    dq = c0 * (-trN)
+    if dq < 0.0: factor = wp.min(factor, r0 * (1.0 - u2) / dq)
+    dq = c1 * (nxx - trN)
+    if dq < 0.0: factor = wp.min(factor, r1 * (1.0 + 4.5 * tx * tx - u2 - 3.0 * wp.abs(tx)) / dq)
+    dq = c1 * (nyy - trN)
+    if dq < 0.0: factor = wp.min(factor, r1 * (1.0 + 4.5 * ty * ty - u2 - 3.0 * wp.abs(ty)) / dq)
+    dq = c1 * (nzz - trN)
+    if dq < 0.0: factor = wp.min(factor, r1 * (1.0 + 4.5 * tz * tz - u2 - 3.0 * wp.abs(tz)) / dq)
+    v = tx + ty; dq = c2 * (nxx + nyy - trN + 2.0 * sxy)
+    if dq < 0.0: factor = wp.min(factor, r2 * (1.0 + 4.5 * v * v - u2 - 3.0 * wp.abs(v)) / dq)
+    v = tx - ty; dq = c2 * (nxx + nyy - trN - 2.0 * sxy)
+    if dq < 0.0: factor = wp.min(factor, r2 * (1.0 + 4.5 * v * v - u2 - 3.0 * wp.abs(v)) / dq)
+    v = tx + tz; dq = c2 * (nxx + nzz - trN + 2.0 * sxz)
+    if dq < 0.0: factor = wp.min(factor, r2 * (1.0 + 4.5 * v * v - u2 - 3.0 * wp.abs(v)) / dq)
+    v = tx - tz; dq = c2 * (nxx + nzz - trN - 2.0 * sxz)
+    if dq < 0.0: factor = wp.min(factor, r2 * (1.0 + 4.5 * v * v - u2 - 3.0 * wp.abs(v)) / dq)
+    v = ty + tz; dq = c2 * (nyy + nzz - trN + 2.0 * syz)
+    if dq < 0.0: factor = wp.min(factor, r2 * (1.0 + 4.5 * v * v - u2 - 3.0 * wp.abs(v)) / dq)
+    v = ty - tz; dq = c2 * (nyy + nzz - trN - 2.0 * syz)
+    if dq < 0.0: factor = wp.min(factor, r2 * (1.0 + 4.5 * v * v - u2 - 3.0 * wp.abs(v)) / dq)
+
+    k1 = 3.0 * W1 * rho; k2 = 3.0 * W2 * rho
+    out[i] = wp.float16(W0 * (drho - rho * u2) + factor * (c0 * (-trN)))
+    ev = W1 * (drho + rho * (4.5 * tx * tx - u2)) + factor * (c1 * (nxx - trN)); od = k1 * tx
+    out[ 1 * count + i] = wp.float16(ev + od); out[ 2 * count + i] = wp.float16(ev - od)
+    ev = W1 * (drho + rho * (4.5 * ty * ty - u2)) + factor * (c1 * (nyy - trN)); od = k1 * ty
+    out[ 3 * count + i] = wp.float16(ev + od); out[ 4 * count + i] = wp.float16(ev - od)
+    ev = W1 * (drho + rho * (4.5 * tz * tz - u2)) + factor * (c1 * (nzz - trN)); od = k1 * tz
+    out[ 5 * count + i] = wp.float16(ev + od); out[ 6 * count + i] = wp.float16(ev - od)
+    v = tx + ty; ev = W2 * (drho + rho * (4.5 * v * v - u2)) + factor * (c2 * (nxx + nyy - trN + 2.0 * sxy)); od = k2 * v
+    out[ 7 * count + i] = wp.float16(ev + od); out[ 8 * count + i] = wp.float16(ev - od)
+    v = tx - ty; ev = W2 * (drho + rho * (4.5 * v * v - u2)) + factor * (c2 * (nxx + nyy - trN - 2.0 * sxy)); od = k2 * v
+    out[ 9 * count + i] = wp.float16(ev + od); out[10 * count + i] = wp.float16(ev - od)
+    v = tx + tz; ev = W2 * (drho + rho * (4.5 * v * v - u2)) + factor * (c2 * (nxx + nzz - trN + 2.0 * sxz)); od = k2 * v
+    out[11 * count + i] = wp.float16(ev + od); out[12 * count + i] = wp.float16(ev - od)
+    v = tx - tz; ev = W2 * (drho + rho * (4.5 * v * v - u2)) + factor * (c2 * (nxx + nzz - trN - 2.0 * sxz)); od = k2 * v
+    out[13 * count + i] = wp.float16(ev + od); out[14 * count + i] = wp.float16(ev - od)
+    v = ty + tz; ev = W2 * (drho + rho * (4.5 * v * v - u2)) + factor * (c2 * (nyy + nzz - trN + 2.0 * syz)); od = k2 * v
+    out[15 * count + i] = wp.float16(ev + od); out[16 * count + i] = wp.float16(ev - od)
+    v = ty - tz; ev = W2 * (drho + rho * (4.5 * v * v - u2)) + factor * (c2 * (nyy + nzz - trN - 2.0 * syz)); od = k2 * v
+    out[17 * count + i] = wp.float16(ev + od); out[18 * count + i] = wp.float16(ev - od)
 
 @wp.func
 def properties(m: int, h: float, db: Substance):
@@ -484,7 +650,7 @@ class Solver:
         self.buried[:, 1] = self.tables.capacity[static[0]]
         self.done = wp.Event()
         n = grid.count
-        self.f = wp.empty(n * 19, dtype=float)
+        self.f = wp.empty(n * 19, dtype=wp.float16)
         self.next_f = wp.empty_like(self.f)
         s = self.s = Fields()
         s.velocity = wp.zeros(n, dtype=wp.vec3)
@@ -504,6 +670,8 @@ class Solver:
         wind = wp.vec3(*(wind_at(self.wind, 0.) / self.scale))
         wp.launch(initialize_flow, n, [self.d, self.geo.device, wind, self.f, s.velocity])
         wp.launch(temperatures, n, [self.geo.device, self.tables.device, s])
+        self._active_np = None
+        self._update_active_cells()
         self.gusts = (wp.zeros(self.steps, dtype=wp.vec3), wp.zeros(self.steps, dtype=wp.vec3))
         self._wind_buf = (np.empty((self.steps, 3), np.float32), np.empty((self.steps, 3), np.float32))
         self.published = wp.empty(n, dtype=Published)
@@ -530,6 +698,31 @@ class Solver:
             bind(self.s.density, 1), bind(self.f, Q, True),
         ))
 
+    def _update_active_cells(self) -> bool:
+        nx, ny, nz = (int(v) for v in self.grid.shape)
+        p3 = self.geo.p.reshape((nz, ny, nx))
+        fluid = p3 > 0.0
+        interior = np.zeros_like(fluid)
+        if nx > 2 and ny > 2 and nz > 2:
+            inner = p3[1:-1, 1:-1, 1:-1] == 1.0
+            for ex, ey, ez in LATTICE_DIRECTIONS[1:]:
+                inner &= fluid[1 - ez : nz - 1 - ez, 1 - ey : ny - 1 - ey, 1 - ex : nx - 1 - ex]
+            interior[1:-1, 1:-1, 1:-1] = inner
+        int_np = np.flatnonzero(interior.ravel()).astype(np.int32)
+        bnd_np = np.flatnonzero((fluid & ~interior).ravel()).astype(np.int32)
+        changed = (self._active_np is None or
+                   not np.array_equal(int_np, self._active_np[0]) or
+                   not np.array_equal(bnd_np, self._active_np[1]))
+        if changed:
+            self._active_np = (int_np, bnd_np)
+            self.n_interior = int(int_np.size)
+            self.n_boundary = int(bnd_np.size)
+            self.n_active = self.n_interior + self.n_boundary
+            self.interior_ids = wp.array(int_np, dtype=int) if self.n_interior > 0 else wp.empty(1, dtype=int)
+            self.boundary_ids = wp.array(bnd_np, dtype=int) if self.n_boundary > 0 else wp.empty(1, dtype=int)
+        wp.launch(set_solid_velocity, self.grid.count, [self.geo.device, self.s.velocity, self.old_u])
+        return changed
+
     def move(self, poses: np.ndarray):
         def expose_freed(freed: np.ndarray):
             wp.launch(expose, len(freed), [self.d, self.geo.device, wp.array(freed, dtype=int),
@@ -539,13 +732,15 @@ class Solver:
         def write(energy, fuel):
             self.s.solid.assign(energy); self.s.fuel.assign(fuel)
         relocate_bodies(self, poses, expose_freed, read, write)
+        if self._update_active_cells():
+            self._record()
 
     def _record(self):
         n, g, db, s = self.grid.count, self.geo.device, self.tables.device, self.s
         pop, vel, gas = (self.f, self.next_f), (s.velocity, self.old_u), (s.gas, self.next_gas)
         wp.load_module(device="cuda:0")
         block = {kernel: wp.get_suggested_block_size(kernel, device="cuda:0")[0]
-                 for kernel in (temperatures, radiate, flow, devolatilize, exchange)}
+                 for kernel in (temperatures, radiate, flow_interior, flow_boundary, devolatilize, exchange)}
         self.graphs = []
         for slot in range(2):
             s.velocity, s.gas = vel[0], gas[0]
@@ -554,8 +749,12 @@ class Solver:
                     for step in range(self.steps):
                         src, dst = step % 2, 1 - (step % 2)
                         s.velocity = vel[dst]
-                        wp.launch(flow, n, [self.d, g, db, s, self.gusts[slot], step, pop[src], pop[dst], vel[src]],
-                                  device="cuda:0", block_dim=block[flow])
+                        if self.n_interior > 0:
+                            wp.launch(flow_interior, self.n_interior, [self.d, s, self.interior_ids, pop[src], pop[dst]],
+                                      device="cuda:0", block_dim=256)
+                        if self.n_boundary > 0:
+                            wp.launch(flow_boundary, self.n_boundary, [self.d, g, db, s, self.boundary_ids, self.gusts[slot], step, pop[src], pop[dst], vel[src]],
+                                      device="cuda:0", block_dim=block[flow_boundary])
                     if self.steps % 2:
                         wp.copy(pop[0], pop[1]); wp.copy(vel[0], vel[1])
                 else:
@@ -568,8 +767,12 @@ class Solver:
                         while step < end:
                             src, dst = step % 2, 1 - (step % 2)
                             s.velocity, s.gas = vel[dst], gas[src]
-                            wp.launch(flow, n, [self.d, g, db, s, self.gusts[slot], step, pop[src], pop[dst], vel[src]],
-                                      device="cuda:0", block_dim=block[flow])
+                            if self.n_interior > 0:
+                                wp.launch(flow_interior, self.n_interior, [self.d, s, self.interior_ids, pop[src], pop[dst]],
+                                          device="cuda:0", block_dim=256)
+                            if self.n_boundary > 0:
+                                wp.launch(flow_boundary, self.n_boundary, [self.d, g, db, s, self.boundary_ids, self.gusts[slot], step, pop[src], pop[dst], vel[src]],
+                                          device="cuda:0", block_dim=block[flow_boundary])
                             if self.combustion_active:
                                 wp.launch(devolatilize, n, [self.d, g, db, s], device="cuda:0", block_dim=block[devolatilize])
                             wp.launch(exchange, n, [self.d, g, db, s, gas[dst]], device="cuda:0", block_dim=block[exchange])
@@ -659,7 +862,7 @@ class Solver:
         n, g, db, s = self.grid.count, self.geo.device, self.tables.device, self.s
         pop, vel, gas = (self.f, self.next_f), (s.velocity, self.old_u), (s.gas, self.next_gas)
         block = {kernel: wp.get_suggested_block_size(kernel, device="cuda:0")[0]
-                 for kernel in (temperatures, radiate, flow, devolatilize, exchange)}
+                 for kernel in (temperatures, radiate, flow_interior, flow_boundary, devolatilize, exchange)}
         # 1. Measure 3 graphed frames for exact steady-state graphed frame time
         wp.synchronize()
         tg0 = time.perf_counter()
@@ -678,8 +881,12 @@ class Solver:
                 src, dst = step % 2, 1 - (step % 2)
                 s.velocity = vel[dst]
                 t0 = time.perf_counter()
-                wp.launch(flow, n, [self.d, g, db, s, self.gusts[0], step, pop[src], pop[dst], vel[src]],
-                          device="cuda:0", block_dim=block[flow])
+                if self.n_interior > 0:
+                    wp.launch(flow_interior, self.n_interior, [self.d, s, self.interior_ids, pop[src], pop[dst]],
+                              device="cuda:0", block_dim=256)
+                if self.n_boundary > 0:
+                    wp.launch(flow_boundary, self.n_boundary, [self.d, g, db, s, self.boundary_ids, self.gusts[0], step, pop[src], pop[dst], vel[src]],
+                              device="cuda:0", block_dim=block[flow_boundary])
                 wp.synchronize()
                 totals["flow"] += time.perf_counter() - t0
                 counts["flow"] += 1
@@ -702,8 +909,12 @@ class Solver:
                     src, dst = step % 2, 1 - (step % 2)
                     s.velocity, s.gas = vel[dst], gas[src]
                     t0 = time.perf_counter()
-                    wp.launch(flow, n, [self.d, g, db, s, self.gusts[0], step, pop[src], pop[dst], vel[src]],
-                              device="cuda:0", block_dim=block[flow])
+                    if self.n_interior > 0:
+                        wp.launch(flow_interior, self.n_interior, [self.d, s, self.interior_ids, pop[src], pop[dst]],
+                                  device="cuda:0", block_dim=256)
+                    if self.n_boundary > 0:
+                        wp.launch(flow_boundary, self.n_boundary, [self.d, g, db, s, self.boundary_ids, self.gusts[0], step, pop[src], pop[dst], vel[src]],
+                                  device="cuda:0", block_dim=block[flow_boundary])
                     wp.synchronize()
                     totals["flow"] += time.perf_counter() - t0
                     counts["flow"] += 1
@@ -733,9 +944,17 @@ class Solver:
                 "us_per_launch": round((ms * 1000.0) / max(counts[k], 1), 1),
                 "pct_of_ungraphed_frame": round(100.0 * ms / max(ungraphed_tot_ms, 1e-9), 2),
             }
+        flow_us = kernels["flow"]["us_per_launch"]
+        # FP16 deviation SoA: 19*2B read + 19*2B write + velocity/porosity/density/temp (~28B) = 104 B/active cell
+        flow_gb_s = round((self.n_active * 104.0) / max(flow_us * 1e-6, 1e-9) / 1e9, 2) if flow_us > 0 else 0.0
         return {
             "graphed_frame_ms": round(graphed_frame_ms, 3),
             "ungraphed_frame_ms": round(ungraphed_tot_ms, 3),
+            "n_active_cells": int(self.n_active),
+            "n_interior_cells": int(self.n_interior),
+            "n_boundary_cells": int(self.n_boundary),
+            "flow_dtype": "float16_deviation_soa_split",
+            "flow_effective_gb_s": flow_gb_s,
             "kernels": kernels,
         }
 
@@ -951,3 +1170,149 @@ def into_solids_gpu(field: np.ndarray, air: np.ndarray, reach: int) -> np.ndarra
         v0, v1 = v1, v0
         k0, k1 = k1, k0
     return v0.numpy().reshape(field.shape)
+
+
+@wp.func
+def _sample_vel_trilinear(vel: wp.array(dtype=wp.vec3), mat: wp.array(dtype=int),
+                          vel_scale: float, px: float, py: float, pz: float,
+                          nx: int, ny: int, nz: int) -> wp.vec3:
+    x = wp.clamp(px, 0.0, float(nx - 1) - 1.0e-4)
+    y = wp.clamp(py, 0.0, float(ny - 1) - 1.0e-4)
+    z = wp.clamp(pz, 0.0, float(nz - 1) - 1.0e-4)
+    x0, y0, z0 = int(wp.floor(x)), int(wp.floor(y)), int(wp.floor(z))
+    x1, y1, z1 = wp.min(x0 + 1, nx - 1), wp.min(y0 + 1, ny - 1), wp.min(z0 + 1, nz - 1)
+    fx, fy, fz = x - float(x0), y - float(y0), z - float(z0)
+    i000 = (z0 * ny + y0) * nx + x0; v000 = vel[i000] if mat[i000] == 0 else wp.vec3(0.0)
+    i100 = (z0 * ny + y0) * nx + x1; v100 = vel[i100] if mat[i100] == 0 else wp.vec3(0.0)
+    i010 = (z0 * ny + y1) * nx + x0; v010 = vel[i010] if mat[i010] == 0 else wp.vec3(0.0)
+    i110 = (z0 * ny + y1) * nx + x1; v110 = vel[i110] if mat[i110] == 0 else wp.vec3(0.0)
+    i001 = (z1 * ny + y0) * nx + x0; v001 = vel[i001] if mat[i001] == 0 else wp.vec3(0.0)
+    i101 = (z1 * ny + y0) * nx + x1; v101 = vel[i101] if mat[i101] == 0 else wp.vec3(0.0)
+    i011 = (z1 * ny + y1) * nx + x0; v011 = vel[i011] if mat[i011] == 0 else wp.vec3(0.0)
+    i111 = (z1 * ny + y1) * nx + x1; v111 = vel[i111] if mat[i111] == 0 else wp.vec3(0.0)
+    c00 = v000 * (1.0 - fx) + v100 * fx
+    c10 = v010 * (1.0 - fx) + v110 * fx
+    c01 = v001 * (1.0 - fx) + v101 * fx
+    c11 = v011 * (1.0 - fx) + v111 * fx
+    return ((c00 * (1.0 - fy) + c10 * fy) * (1.0 - fz) + (c01 * (1.0 - fy) + c11 * fy) * fz) * vel_scale
+
+@wp.kernel(enable_backward=False)
+def _streamline_integrate_kernel(
+    seeds: wp.array(dtype=wp.vec3),
+    vel: wp.array(dtype=wp.vec3),
+    mat: wp.array(dtype=int),
+    vel_scale: float,
+    lo_g: wp.vec3, hi_g: wp.vec3, step_m: float,
+    sign: float, min_speed: float,
+    nx: int, ny: int, nz: int, max_steps: int,
+    out_pts: wp.array(dtype=wp.vec3),
+    out_spd: wp.array(dtype=float),
+    counts: wp.array(dtype=int),
+):
+    sid = wp.tid()
+    p = seeds[sid]
+    inv_step = 1.0 / step_m
+    ix = wp.clamp(int(wp.floor((p[0] - lo_g[0]) * inv_step)), 0, nx - 1)
+    iy = wp.clamp(int(wp.floor((p[1] - lo_g[1]) * inv_step)), 0, ny - 1)
+    iz = wp.clamp(int(wp.floor((p[2] - lo_g[2]) * inv_step)), 0, nz - 1)
+    if mat[(iz * ny + iy) * nx + ix] != 0:
+        counts[sid] = 0
+        return
+    ds = 0.45 * step_m
+    lo_box = lo_g + wp.vec3(0.5 * step_m)
+    hi_box = hi_g - wp.vec3(0.5 * step_m)
+    base = sid * max_steps
+    cnt = int(0)
+    for step_i in range(max_steps):
+        v1 = _sample_vel_trilinear(vel, mat, vel_scale,
+                                   (p[0] - lo_g[0]) * inv_step - 0.5,
+                                   (p[1] - lo_g[1]) * inv_step - 0.5,
+                                   (p[2] - lo_g[2]) * inv_step - 0.5,
+                                   nx, ny, nz)
+        s1 = wp.length(v1)
+        if s1 < min_speed:
+            break
+        out_pts[base + step_i] = p
+        out_spd[base + step_i] = s1
+        cnt = step_i + 1
+        pm = p + (0.5 * ds * sign / s1) * v1
+        v2 = _sample_vel_trilinear(vel, mat, vel_scale,
+                                   (pm[0] - lo_g[0]) * inv_step - 0.5,
+                                   (pm[1] - lo_g[1]) * inv_step - 0.5,
+                                   (pm[2] - lo_g[2]) * inv_step - 0.5,
+                                   nx, ny, nz)
+        s2 = wp.length(v2)
+        if s2 < min_speed:
+            break
+        pn = p + (ds * sign / s2) * v2
+        if (pn[0] < lo_box[0] or pn[0] > hi_box[0] or
+            pn[1] < lo_box[1] or pn[1] > hi_box[1] or
+            pn[2] < lo_box[2] or pn[2] > hi_box[2]):
+            break
+        nx_i = wp.clamp(int(wp.floor((pn[0] - lo_g[0]) * inv_step)), 0, nx - 1)
+        ny_i = wp.clamp(int(wp.floor((pn[1] - lo_g[1]) * inv_step)), 0, ny - 1)
+        nz_i = wp.clamp(int(wp.floor((pn[2] - lo_g[2]) * inv_step)), 0, nz - 1)
+        if mat[(nz_i * ny + ny_i) * nx + nx_i] != 0:
+            break
+        p = pn
+    counts[sid] = cnt
+
+class StreamlinesGPU:
+    def __init__(self):
+        self._cap_pts = 0
+        self._cap_seeds = 0
+        self._seeds = self._pts = self._spd = self._counts = None
+        self._fallback_n = 0
+        self._fb_vel = self._fb_mat = None
+
+    def _ensure(self, n_seeds: int, max_steps: int):
+        need_pts = n_seeds * max_steps
+        if n_seeds > self._cap_seeds:
+            self._cap_seeds = n_seeds
+            self._seeds = wp.empty(n_seeds, dtype=wp.vec3, device="cuda:0")
+            self._counts = wp.empty(n_seeds, dtype=int, device="cuda:0")
+        if need_pts > self._cap_pts:
+            self._cap_pts = need_pts
+            self._pts = wp.empty(need_pts, dtype=wp.vec3, device="cuda:0")
+            self._spd = wp.empty(need_pts, dtype=float, device="cuda:0")
+
+    def integrate(self, seeds: np.ndarray, shape: tuple[int, int, int],
+                  lo_g: np.ndarray, hi_g: np.ndarray, step_m: float,
+                  sign: float, min_speed: float, max_steps: int,
+                  gpu_vel=None, gpu_mat=None, vel_scale: float = 1.0,
+                  vel_cpu: np.ndarray | None = None, mat_cpu: np.ndarray | None = None):
+        n_seeds = int(len(seeds))
+        if n_seeds == 0:
+            return [], []
+        nz, ny, nx = shape
+        if gpu_vel is None or gpu_mat is None:
+            n = nx * ny * nz
+            if self._fallback_n != n:
+                self._fallback_n = n
+                self._fb_vel = wp.empty(n, dtype=wp.vec3, device="cuda:0")
+                self._fb_mat = wp.empty(n, dtype=int, device="cuda:0")
+            self._fb_vel.assign(np.ascontiguousarray(vel_cpu, dtype=np.float32).reshape(n, 3))
+            self._fb_mat.assign(np.ascontiguousarray(mat_cpu, dtype=np.int32).ravel())
+            gpu_vel, gpu_mat, vel_scale = self._fb_vel, self._fb_mat, 1.0
+        self._ensure(n_seeds, max_steps)
+        s_arr = np.ascontiguousarray(seeds, dtype=np.float32)
+        if n_seeds == self._cap_seeds:
+            self._seeds.assign(s_arr)
+            seeds_arg = self._seeds
+        else:
+            seeds_arg = wp.array(s_arr, dtype=wp.vec3, device="cuda:0")
+        wp.launch(
+            _streamline_integrate_kernel, n_seeds,
+            [seeds_arg, gpu_vel, gpu_mat, float(vel_scale),
+             wp.vec3(*lo_g.tolist()), wp.vec3(*hi_g.tolist()), float(step_m),
+             float(sign), float(min_speed), int(nx), int(ny), int(nz), int(max_steps),
+             self._pts, self._spd, self._counts],
+            device="cuda:0",
+        )
+        total = n_seeds * max_steps
+        pts_np = self._pts.numpy()[:total].reshape(n_seeds, max_steps, 3)
+        spd_np = self._spd.numpy()[:total].reshape(n_seeds, max_steps)
+        cnt_np = self._counts.numpy()[:n_seeds]
+        traces = [pts_np[j, :int(c)].copy() for j, c in enumerate(cnt_np)]
+        speeds = [spd_np[j, :int(c)].copy() for j, c in enumerate(cnt_np)]
+        return traces, speeds

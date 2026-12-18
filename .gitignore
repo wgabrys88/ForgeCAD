@@ -1,5 +1,6 @@
 *
 !/.gitignore
+!/README.md
 !/domain.py
 !/engine.py
 !/forgecad.py
@@ -10,3 +11,4 @@
 !/world.json
 !/docs/
 !/docs/*.png
+!/docs/showcase.gif

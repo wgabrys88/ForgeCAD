@@ -41,7 +41,7 @@
     "heat_colors": [[0.50, 0.08, 0.01], [0.85, 0.20, 0.02], [1.00, 0.38, 0.05], [1.00, 0.58, 0.18], [1.00, 0.80, 0.50]],
     "stream_stops": [0.03, 0.28, 0.78, 1.18],
     "stream_rgb": [[0.18, 0.04, 0.76], [0.00, 0.24, 0.90], [0.00, 0.58, 0.56], [0.96, 0.26, 0.02]],
-    "air_voxel_mm": 50.0, "air_pad": 2, "air_reach": 2, "air_floor": 0.001, "air_files": 2, "air_cache_mb": 256,
-    "tracer_density": 5.4, "tracer_floor": 0.02
+    "air_voxel_mm": 25.0, "air_pad": 2, "air_reach": 2, "air_floor": 0.001, "air_files": 2, "air_cache_mb": 256,
+    "wind_smoke_color": [0.45, 0.75, 0.96], "wind_smoke_opacity": 0.35, "tracer_floor": 0.015
   }
 }

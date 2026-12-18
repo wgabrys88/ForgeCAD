@@ -37,6 +37,7 @@ def main():
     prefs.filepaths.save_version = 0
     prefs.is_dirty = False
     app = engine.APP = engine.Application(engine.arguments())
+    engine.register_props()
     for cls in (engine.Playback, engine.ToggleWindViz, engine.SetWindDirection, engine.ToggleOrbit, engine.Sidebar):
         bpy.utils.register_class(cls)
     if not bpy.app.background:

@@ -1353,259 +1353,38 @@ def _sample_scalar_trilinear(field: wp.array(dtype=float), px: float, py: float,
     c11 = field[(z1 * ny + y1) * nx + x0] * (1.0 - fx) + field[(z1 * ny + y1) * nx + x1] * fx
     return (c00 * (1.0 - fy) + c10 * fy) * (1.0 - fz) + (c01 * (1.0 - fy) + c11 * fy) * fz
 
-@wp.kernel
-def _tracer_inject(src: wp.array(dtype=float), emitter: wp.array(dtype=float),
-                   dst: wp.array(dtype=float)):
-    i = wp.tid()
-    dst[i] = wp.max(src[i], emitter[i])
-
-@wp.kernel
-def _tracer_semi_lagrangian(src: wp.array(dtype=float), vel: wp.array(dtype=wp.vec3),
-                            scale: float, nx: int, ny: int, nz: int,
-                            phi_hat: wp.array(dtype=float)):
-    i = wp.tid()
-    v = vel[i]
-    phi_hat[i] = _sample_scalar_trilinear(
-        src, float(i % nx) - v[0] * scale, float((i // nx) % ny) - v[1] * scale,
-        float(i // (nx * ny)) - v[2] * scale, nx, ny, nz)
-
-@wp.kernel
-def _tracer_maccormack(src: wp.array(dtype=float), phi_hat: wp.array(dtype=float),
-                       vel: wp.array(dtype=wp.vec3), air: wp.array(dtype=int),
-                       scale: float, nx: int, ny: int, nz: int,
-                       dst: wp.array(dtype=float)):
-    i = wp.tid()
-    if air[i] == 0:
-        dst[i] = 0.0
-        return
-    x, y, z, v = float(i % nx), float((i // nx) % ny), float(i // (nx * ny)), vel[i]
-    bx, by, bz = x - v[0] * scale, y - v[1] * scale, z - v[2] * scale
-    if bx < 0.0 or bx > float(nx - 1) or by < 0.0 or by > float(ny - 1) or bz < 0.0 or bz > float(nz - 1):
-        dst[i] = 0.0
-        return
-    phi_back = _sample_scalar_trilinear(phi_hat, x + v[0] * scale, y + v[1] * scale, z + v[2] * scale, nx, ny, nz)
-    dst[i] = wp.clamp(phi_hat[i] + 0.45 * (src[i] - phi_back), 0.0, 1.0) * 0.997
-
-@wp.kernel
-def _tracer_finish(src: wp.array(dtype=float), emitter: wp.array(dtype=float),
-                   air: wp.array(dtype=int), dst: wp.array(dtype=float)):
-    i = wp.tid()
-    dst[i] = wp.max(src[i], emitter[i]) if air[i] != 0 else 0.0
-
-class TracerGPU:
-    def __init__(self, shape: tuple[int, int, int]):
-        self.shape, (nz, ny, nx) = shape, shape; self.n = nx * ny * nz
-        self.f = wp.zeros(self.n, dtype=float, device="cuda:0")
-        self.f_inj, self.phi_hat, self.f_next, self.emitter = (wp.empty(self.n, dtype=float, device="cuda:0") for _ in range(4))
-        self.vel = wp.empty(self.n, dtype=wp.vec3, device="cuda:0")
-        self.air = wp.empty(self.n, dtype=int, device="cuda:0")
-        self._emitter_key = None
-
-    def reset(self):
-        self.f.zero_()
-        self._emitter_key = None
-
-    def step(self, vel_air: np.ndarray, air: np.ndarray, emitter: np.ndarray,
-             emitter_key, n_sub: int, scale: float) -> np.ndarray:
-        nz, ny, nx = self.shape
-        _p = _engine.ACTIVE_PROFILER
-        _t0 = time.perf_counter() if _p is not None else 0.0
-        self.vel.assign(np.ascontiguousarray(vel_air, dtype=np.float32).reshape(self.n, 3))
-        self.air.assign(np.ascontiguousarray(air, dtype=np.int32).ravel())
-        if emitter_key != self._emitter_key:
-            self.emitter.assign(np.ascontiguousarray(emitter, dtype=np.float32).ravel())
-            self._emitter_key = emitter_key
-        if _p is not None:
-            wp.synchronize()
-            _p.add_stage("tracer_h2d_upload", time.perf_counter() - _t0)
-            _t0 = time.perf_counter()
-        for _ in range(n_sub):
-            wp.launch(_tracer_inject, self.n, [self.f, self.emitter, self.f_inj], device="cuda:0")
-            wp.launch(_tracer_semi_lagrangian, self.n, [self.f_inj, self.vel, scale, nx, ny, nz, self.phi_hat], device="cuda:0")
-            wp.launch(_tracer_maccormack, self.n, [self.f_inj, self.phi_hat, self.vel, self.air, scale, nx, ny, nz, self.f_next], device="cuda:0")
-            self.f, self.f_next = self.f_next, self.f
-        wp.launch(_tracer_finish, self.n, [self.f, self.emitter, self.air, self.f_next], device="cuda:0")
-        self.f, self.f_next = self.f_next, self.f
-        if _p is not None:
-            wp.synchronize()
-            _p.add_stage("tracer_gpu_kernels", time.perf_counter() - _t0)
-            _t0 = time.perf_counter()
-        out = self.f.numpy().reshape(self.shape)
-        if _p is not None:
-            _p.add_stage("tracer_d2h_download", time.perf_counter() - _t0)
-        return out
-
-
-@wp.kernel(enable_backward=False)
-def _into_solids_init(src: wp.array(dtype=float), air: wp.array(dtype=wp.int8),
-                      val: wp.array(dtype=float), known: wp.array(dtype=float)):
-    i = wp.tid()
-    if air[i] != wp.int8(0):
-        val[i] = src[i]
-        known[i] = 1.0
-    else:
-        val[i] = 0.0
-        known[i] = 0.0
-
-@wp.kernel(enable_backward=False)
-def _into_solids_step(val: wp.array(dtype=float), known: wp.array(dtype=float),
-                      dst_val: wp.array(dtype=float), dst_known: wp.array(dtype=float),
-                      nx: int, ny: int, nz: int):
-    i = wp.tid()
-    if known[i] > 0.0:
-        dst_val[i] = val[i]
-        dst_known[i] = 1.0
-        return
-    x = i % nx
-    y = (i // nx) % ny
-    z = i // (nx * ny)
-    tot = float(0.0)
-    wt = float(0.0)
-    xy = nx * ny
-    if x > 0:
-        j = i - 1
-        k = known[j]
-        tot += val[j] * k; wt += k
-    if x + 1 < nx:
-        j = i + 1
-        k = known[j]
-        tot += val[j] * k; wt += k
-    if y > 0:
-        j = i - nx
-        k = known[j]
-        tot += val[j] * k; wt += k
-    if y + 1 < ny:
-        j = i + nx
-        k = known[j]
-        tot += val[j] * k; wt += k
-    if z > 0:
-        j = i - xy
-        k = known[j]
-        tot += val[j] * k; wt += k
-    if z + 1 < nz:
-        j = i + xy
-        k = known[j]
-        tot += val[j] * k; wt += k
-    if wt > 0.0:
-        dst_val[i] = tot / wt
-        dst_known[i] = 1.0
-    else:
-        dst_val[i] = val[i]
-        dst_known[i] = 0.0
-
-_INTO_SOLIDS_CACHE: dict[str, object] = {}
-
-def into_solids_gpu(field: np.ndarray, air: np.ndarray, reach: int) -> np.ndarray:
-    nz, ny, nx = field.shape
-    n = nx * ny * nz
-    if _INTO_SOLIDS_CACHE.get("n") != n:
-        wp.init()
-        _INTO_SOLIDS_CACHE.update(
-            n=n,
-            src=wp.empty(n, dtype=float, device="cuda:0"),
-            air=wp.empty(n, dtype=wp.int8, device="cuda:0"),
-            v0=wp.empty(n, dtype=float, device="cuda:0"),
-            k0=wp.empty(n, dtype=float, device="cuda:0"),
-            v1=wp.empty(n, dtype=float, device="cuda:0"),
-            k1=wp.empty(n, dtype=float, device="cuda:0"),
-        )
-    c = _INTO_SOLIDS_CACHE
-    c["src"].assign(np.ascontiguousarray(field, dtype=np.float32).ravel())
-    c["air"].assign(np.ascontiguousarray(air, dtype=np.int8).ravel())
-    v0, k0, v1, k1 = c["v0"], c["k0"], c["v1"], c["k1"]
-    wp.launch(_into_solids_init, n, [c["src"], c["air"], v0, k0], device="cuda:0")
-    for _ in range(reach):
-        wp.launch(_into_solids_step, n, [v0, k0, v1, k1, nx, ny, nz], device="cuda:0")
-        v0, v1 = v1, v0
-        k0, k1 = k1, k0
-    return v0.numpy().reshape(field.shape)
-
+@wp.func
+def _smoothstep(edge0: float, edge1: float, x: float) -> float:
+    t = wp.clamp((x - edge0) / wp.max(edge1 - edge0, 1.0e-5), 0.0, 1.0)
+    return t * t * (3.0 - 2.0 * t)
 
 @wp.func
 def _sample_vel_trilinear(vel: wp.array(dtype=wp.vec3), mat: wp.array(dtype=int),
-                          vel_scale: float, px: float, py: float, pz: float,
+                          vel_scale: float, gx: float, gy: float, gz: float,
                           nx: int, ny: int, nz: int) -> wp.vec3:
-    x = wp.clamp(px, 0.0, float(nx - 1) - 1.0e-4)
-    y = wp.clamp(py, 0.0, float(ny - 1) - 1.0e-4)
-    z = wp.clamp(pz, 0.0, float(nz - 1) - 1.0e-4)
+    x = wp.clamp(gx, 0.0, float(nx - 1) - 1.0e-4)
+    y = wp.clamp(gy, 0.0, float(ny - 1) - 1.0e-4)
+    z = wp.clamp(gz, 0.0, float(nz - 1) - 1.0e-4)
     x0, y0, z0 = int(wp.floor(x)), int(wp.floor(y)), int(wp.floor(z))
     x1, y1, z1 = wp.min(x0 + 1, nx - 1), wp.min(y0 + 1, ny - 1), wp.min(z0 + 1, nz - 1)
     fx, fy, fz = x - float(x0), y - float(y0), z - float(z0)
-    i000 = (z0 * ny + y0) * nx + x0; v000 = vel[i000] if mat[i000] == 0 else wp.vec3(0.0)
-    i100 = (z0 * ny + y0) * nx + x1; v100 = vel[i100] if mat[i100] == 0 else wp.vec3(0.0)
-    i010 = (z0 * ny + y1) * nx + x0; v010 = vel[i010] if mat[i010] == 0 else wp.vec3(0.0)
-    i110 = (z0 * ny + y1) * nx + x1; v110 = vel[i110] if mat[i110] == 0 else wp.vec3(0.0)
-    i001 = (z1 * ny + y0) * nx + x0; v001 = vel[i001] if mat[i001] == 0 else wp.vec3(0.0)
-    i101 = (z1 * ny + y0) * nx + x1; v101 = vel[i101] if mat[i101] == 0 else wp.vec3(0.0)
-    i011 = (z1 * ny + y1) * nx + x0; v011 = vel[i011] if mat[i011] == 0 else wp.vec3(0.0)
-    i111 = (z1 * ny + y1) * nx + x1; v111 = vel[i111] if mat[i111] == 0 else wp.vec3(0.0)
+    i000 = (z0 * ny + y0) * nx + x0; i100 = (z0 * ny + y0) * nx + x1
+    i010 = (z0 * ny + y1) * nx + x0; i110 = (z0 * ny + y1) * nx + x1
+    i001 = (z1 * ny + y0) * nx + x0; i101 = (z1 * ny + y0) * nx + x1
+    i011 = (z1 * ny + y1) * nx + x0; i111 = (z1 * ny + y1) * nx + x1
+    v000 = vel[i000] if mat[i000] == 0 else wp.vec3(0.0)
+    v100 = vel[i100] if mat[i100] == 0 else wp.vec3(0.0)
+    v010 = vel[i010] if mat[i010] == 0 else wp.vec3(0.0)
+    v110 = vel[i110] if mat[i110] == 0 else wp.vec3(0.0)
+    v001 = vel[i001] if mat[i001] == 0 else wp.vec3(0.0)
+    v101 = vel[i101] if mat[i101] == 0 else wp.vec3(0.0)
+    v011 = vel[i011] if mat[i011] == 0 else wp.vec3(0.0)
+    v111 = vel[i111] if mat[i111] == 0 else wp.vec3(0.0)
     c00 = v000 * (1.0 - fx) + v100 * fx
     c10 = v010 * (1.0 - fx) + v110 * fx
     c01 = v001 * (1.0 - fx) + v101 * fx
     c11 = v011 * (1.0 - fx) + v111 * fx
     return ((c00 * (1.0 - fy) + c10 * fy) * (1.0 - fz) + (c01 * (1.0 - fy) + c11 * fy) * fz) * vel_scale
-
-@wp.kernel(enable_backward=False)
-def _streamline_integrate_kernel(
-    seeds: wp.array(dtype=wp.vec3),
-    vel: wp.array(dtype=wp.vec3),
-    mat: wp.array(dtype=int),
-    vel_scale: float,
-    lo_g: wp.vec3, hi_g: wp.vec3, step_m: float,
-    sign: float, min_speed: float,
-    nx: int, ny: int, nz: int, max_steps: int,
-    out_pts: wp.array(dtype=wp.vec3),
-    out_spd: wp.array(dtype=float),
-    counts: wp.array(dtype=int),
-):
-    sid = wp.tid()
-    p = seeds[sid]
-    inv_step = 1.0 / step_m
-    ix = wp.clamp(int(wp.floor((p[0] - lo_g[0]) * inv_step)), 0, nx - 1)
-    iy = wp.clamp(int(wp.floor((p[1] - lo_g[1]) * inv_step)), 0, ny - 1)
-    iz = wp.clamp(int(wp.floor((p[2] - lo_g[2]) * inv_step)), 0, nz - 1)
-    if mat[(iz * ny + iy) * nx + ix] != 0:
-        counts[sid] = 0
-        return
-    ds = 0.45 * step_m
-    lo_box = lo_g + wp.vec3(0.5 * step_m)
-    hi_box = hi_g - wp.vec3(0.5 * step_m)
-    base = sid * max_steps
-    cnt = int(0)
-    for step_i in range(max_steps):
-        v1 = _sample_vel_trilinear(vel, mat, vel_scale,
-                                   (p[0] - lo_g[0]) * inv_step - 0.5,
-                                   (p[1] - lo_g[1]) * inv_step - 0.5,
-                                   (p[2] - lo_g[2]) * inv_step - 0.5,
-                                   nx, ny, nz)
-        s1 = wp.length(v1)
-        if s1 < min_speed:
-            break
-        out_pts[base + step_i] = p
-        out_spd[base + step_i] = s1
-        cnt = step_i + 1
-        pm = p + (0.5 * ds * sign / s1) * v1
-        v2 = _sample_vel_trilinear(vel, mat, vel_scale,
-                                   (pm[0] - lo_g[0]) * inv_step - 0.5,
-                                   (pm[1] - lo_g[1]) * inv_step - 0.5,
-                                   (pm[2] - lo_g[2]) * inv_step - 0.5,
-                                   nx, ny, nz)
-        s2 = wp.length(v2)
-        if s2 < min_speed:
-            break
-        pn = p + (ds * sign / s2) * v2
-        if (pn[0] < lo_box[0] or pn[0] > hi_box[0] or
-            pn[1] < lo_box[1] or pn[1] > hi_box[1] or
-            pn[2] < lo_box[2] or pn[2] > hi_box[2]):
-            break
-        nx_i = wp.clamp(int(wp.floor((pn[0] - lo_g[0]) * inv_step)), 0, nx - 1)
-        ny_i = wp.clamp(int(wp.floor((pn[1] - lo_g[1]) * inv_step)), 0, ny - 1)
-        nz_i = wp.clamp(int(wp.floor((pn[2] - lo_g[2]) * inv_step)), 0, nz - 1)
-        if mat[(nz_i * ny + ny_i) * nx + nx_i] != 0:
-            break
-        p = pn
-    counts[sid] = cnt
-
 
 @wp.func
 def _is_solid_nested(
@@ -1651,6 +1430,407 @@ def _sample_vel_nested(
         (p[2] - lo_g[2]) * inv_step - 0.5,
         nx, ny, nz,
     )
+
+@wp.kernel(enable_backward=False)
+def _into_solids_init(src: wp.array(dtype=float), air: wp.array(dtype=wp.int8),
+                      val: wp.array(dtype=float), known: wp.array(dtype=float)):
+    i = wp.tid()
+    if air[i] != wp.int8(0):
+        val[i] = src[i]
+        known[i] = 1.0
+    else:
+        val[i] = 0.0
+        known[i] = 0.0
+
+@wp.kernel(enable_backward=False)
+def _into_solids_step(val: wp.array(dtype=float), known: wp.array(dtype=float),
+                      dst_val: wp.array(dtype=float), dst_known: wp.array(dtype=float),
+                      nx: int, ny: int, nz: int):
+    i = wp.tid()
+    if known[i] > 0.0:
+        dst_val[i] = val[i]
+        dst_known[i] = 1.0
+        return
+    x = i % nx
+    y = (i // nx) % ny
+    z = i // (nx * ny)
+    tot = float(0.0)
+    wt = float(0.0)
+    xy = nx * ny
+    if x > 0:
+        j = i - 1; k = known[j]; tot += val[j] * k; wt += k
+    if x + 1 < nx:
+        j = i + 1; k = known[j]; tot += val[j] * k; wt += k
+    if y > 0:
+        j = i - nx; k = known[j]; tot += val[j] * k; wt += k
+    if y + 1 < ny:
+        j = i + nx; k = known[j]; tot += val[j] * k; wt += k
+    if z > 0:
+        j = i - xy; k = known[j]; tot += val[j] * k; wt += k
+    if z + 1 < nz:
+        j = i + xy; k = known[j]; tot += val[j] * k; wt += k
+    if wt > 0.0:
+        dst_val[i] = tot / wt
+        dst_known[i] = 1.0
+    else:
+        dst_val[i] = val[i]
+        dst_known[i] = 0.0
+
+_INTO_SOLIDS_CACHE: dict[str, object] = {}
+
+def into_solids_gpu(field: np.ndarray, air: np.ndarray, reach: int) -> np.ndarray:
+    nz, ny, nx = field.shape
+    n = nx * ny * nz
+    if _INTO_SOLIDS_CACHE.get("n") != n:
+        wp.init()
+        _INTO_SOLIDS_CACHE.update(
+            n=n,
+            src=wp.empty(n, dtype=float, device="cuda:0"),
+            air=wp.empty(n, dtype=wp.int8, device="cuda:0"),
+            v0=wp.empty(n, dtype=float, device="cuda:0"),
+            k0=wp.empty(n, dtype=float, device="cuda:0"),
+            v1=wp.empty(n, dtype=float, device="cuda:0"),
+            k1=wp.empty(n, dtype=float, device="cuda:0"),
+        )
+    c = _INTO_SOLIDS_CACHE
+    c["src"].assign(np.ascontiguousarray(field, dtype=np.float32).ravel())
+    c["air"].assign(np.ascontiguousarray(air, dtype=np.int8).ravel())
+    v0, k0, v1, k1 = c["v0"], c["k0"], c["v1"], c["k1"]
+    wp.launch(_into_solids_init, n, [c["src"], c["air"], v0, k0], device="cuda:0")
+    for _ in range(reach):
+        wp.launch(_into_solids_step, n, [v0, k0, v1, k1, nx, ny, nz], device="cuda:0")
+        v0, v1 = v1, v0
+        k0, k1 = k1, k0
+    return v0.numpy().reshape(field.shape)
+
+@wp.kernel(enable_backward=False)
+def _upsample_trilinear_kernel(src: wp.array(dtype=float), snx: int, sny: int, snz: int,
+                               dst: wp.array(dtype=float), dnx: int, dny: int, dnz: int,
+                               inv_factor: float):
+    i = wp.tid()
+    dx = i % dnx
+    dy = (i // dnx) % dny
+    dz = i // (dnx * dny)
+    sx = (float(dx) + 0.5) * inv_factor - 0.5
+    sy = (float(dy) + 0.5) * inv_factor - 0.5
+    sz = (float(dz) + 0.5) * inv_factor - 0.5
+    dst[i] = _sample_scalar_trilinear(src, sx, sy, sz, snx, sny, snz)
+
+_UPSAMPLE_CACHE: dict[str, object] = {}
+
+def upsample_trilinear_gpu(field: np.ndarray, factor: int) -> np.ndarray:
+    if factor <= 1:
+        return np.ascontiguousarray(field, dtype=np.float32)
+    snz, sny, snx = field.shape
+    dnz, dny, dnx = snz * factor, sny * factor, snx * factor
+    sn, dn = snx * sny * snz, dnx * dny * dnz
+    if _UPSAMPLE_CACHE.get("sn") != sn or _UPSAMPLE_CACHE.get("dn") != dn:
+        wp.init()
+        _UPSAMPLE_CACHE.update(
+            sn=sn, dn=dn,
+            src=wp.empty(sn, dtype=float, device="cuda:0"),
+            dst=wp.empty(dn, dtype=float, device="cuda:0"),
+        )
+    c = _UPSAMPLE_CACHE
+    c["src"].assign(np.ascontiguousarray(field, dtype=np.float32).ravel())
+    wp.launch(_upsample_trilinear_kernel, dn, [c["src"], snx, sny, snz, c["dst"], dnx, dny, dnz, 1.0 / float(factor)], device="cuda:0")
+    return c["dst"].numpy().reshape((dnz, dny, dnx))
+
+@wp.kernel(enable_backward=False)
+def _tracer_sample_domain_uniform(
+    vel: wp.array(dtype=wp.vec3), mat: wp.array(dtype=int), vel_scale: float,
+    lo_g: wp.vec3, c_inv_step: float, cnx: int, cny: int, cnz: int,
+    t_step_m: float, tnx: int, tny: int, tnz: int,
+    out_vel: wp.array(dtype=wp.vec3), out_air: wp.array(dtype=wp.int8),
+):
+    i = wp.tid()
+    tx = i % tnx
+    ty = (i // tnx) % tny
+    tz = i // (tnx * tny)
+    p = lo_g + wp.vec3((float(tx) + 0.5) * t_step_m, (float(ty) + 0.5) * t_step_m, (float(tz) + 0.5) * t_step_m)
+    ix = wp.clamp(int(wp.floor((p[0] - lo_g[0]) * c_inv_step)), 0, cnx - 1)
+    iy = wp.clamp(int(wp.floor((p[1] - lo_g[1]) * c_inv_step)), 0, cny - 1)
+    iz = wp.clamp(int(wp.floor((p[2] - lo_g[2]) * c_inv_step)), 0, cnz - 1)
+    if mat[(iz * cny + iy) * cnx + ix] != 0:
+        out_air[i] = wp.int8(0)
+        out_vel[i] = wp.vec3(0.0)
+        return
+    out_air[i] = wp.int8(1)
+    out_vel[i] = _sample_vel_trilinear(
+        vel, mat, vel_scale,
+        (p[0] - lo_g[0]) * c_inv_step - 0.5,
+        (p[1] - lo_g[1]) * c_inv_step - 0.5,
+        (p[2] - lo_g[2]) * c_inv_step - 0.5,
+        cnx, cny, cnz,
+    )
+
+@wp.kernel(enable_backward=False)
+def _tracer_sample_domain_nested(
+    vel: wp.array(dtype=wp.vec3), mat: wp.array(dtype=int), vel_scale: float,
+    lo_g: wp.vec3, c_inv_step: float, cnx: int, cny: int, cnz: int,
+    f_vel: wp.array(dtype=wp.vec3), f_mat: wp.array(dtype=int),
+    f_lo: wp.vec3, f_hi: wp.vec3, f_step_m: float, f_inv_step: float, fnx: int, fny: int, fnz: int,
+    t_step_m: float, tnx: int, tny: int, tnz: int,
+    out_vel: wp.array(dtype=wp.vec3), out_air: wp.array(dtype=wp.int8),
+):
+    i = wp.tid()
+    tx = i % tnx
+    ty = (i // tnx) % tny
+    tz = i // (tnx * tny)
+    p = lo_g + wp.vec3((float(tx) + 0.5) * t_step_m, (float(ty) + 0.5) * t_step_m, (float(tz) + 0.5) * t_step_m)
+    if _is_solid_nested(p, mat, lo_g, c_inv_step, cnx, cny, cnz, f_mat, f_lo, f_hi, f_inv_step, fnx, fny, fnz) != 0:
+        out_air[i] = wp.int8(0)
+        out_vel[i] = wp.vec3(0.0)
+        return
+    out_air[i] = wp.int8(1)
+    out_vel[i] = _sample_vel_nested(
+        p, vel, mat, vel_scale, lo_g, c_inv_step, cnx, cny, cnz,
+        f_vel, f_mat, f_lo, f_hi, f_step_m, f_inv_step, fnx, fny, fnz,
+    )
+
+@wp.kernel(enable_backward=False)
+def _tracer_build_emitter(
+    air: wp.array(dtype=wp.int8),
+    lo_g: wp.vec3, t_step_m: float, nx: int, ny: int, nz: int,
+    w_dir: wp.vec3, w_perp: wp.vec3,
+    u_emit: float, sigma_u: float,
+    v0: float, v1: float, feather_v: float,
+    z0: float, z1: float, feather_z: float,
+    emitter: wp.array(dtype=float),
+):
+    i = wp.tid()
+    if air[i] == wp.int8(0):
+        emitter[i] = 0.0
+        return
+    tx = i % nx
+    ty = (i // nx) % ny
+    tz = i // (nx * ny)
+    p = lo_g + wp.vec3((float(tx) + 0.5) * t_step_m, (float(ty) + 0.5) * t_step_m, (float(tz) + 0.5) * t_step_m)
+    u = wp.dot(p, w_dir)
+    v = wp.dot(p, w_perp)
+    z = p[2]
+    du = (u - u_emit) / sigma_u
+    wu = wp.exp(-0.5 * du * du)
+    wv = _smoothstep(v0, v0 + feather_v, v) * (1.0 - _smoothstep(v1 - feather_v, v1, v))
+    wz = _smoothstep(z0, z0 + feather_z, z) * (1.0 - _smoothstep(z1 - feather_z, z1, z))
+    val = wu * wv * wz
+    emitter[i] = val if val > 0.005 else 0.0
+
+@wp.kernel(enable_backward=False)
+def _tracer_inject(src: wp.array(dtype=float), emitter: wp.array(dtype=float),
+                   dst: wp.array(dtype=float)):
+    i = wp.tid()
+    dst[i] = wp.max(src[i], emitter[i])
+
+@wp.kernel(enable_backward=False)
+def _tracer_semi_lagrangian(src: wp.array(dtype=float), vel: wp.array(dtype=wp.vec3),
+                            scale: float, nx: int, ny: int, nz: int,
+                            phi_hat: wp.array(dtype=float)):
+    i = wp.tid()
+    v = vel[i]
+    phi_hat[i] = _sample_scalar_trilinear(
+        src, float(i % nx) - v[0] * scale, float((i // nx) % ny) - v[1] * scale,
+        float(i // (nx * ny)) - v[2] * scale, nx, ny, nz)
+
+@wp.kernel(enable_backward=False)
+def _tracer_maccormack(src: wp.array(dtype=float), phi_hat: wp.array(dtype=float),
+                       vel: wp.array(dtype=wp.vec3), air: wp.array(dtype=wp.int8),
+                       scale: float, nx: int, ny: int, nz: int,
+                       dst: wp.array(dtype=float)):
+    i = wp.tid()
+    if air[i] == wp.int8(0):
+        dst[i] = 0.0
+        return
+    x, y, z, v = float(i % nx), float((i // nx) % ny), float(i // (nx * ny)), vel[i]
+    bx, by, bz = x - v[0] * scale, y - v[1] * scale, z - v[2] * scale
+    if bx < 0.0 or bx > float(nx - 1) or by < 0.0 or by > float(ny - 1) or bz < 0.0 or bz > float(nz - 1):
+        dst[i] = 0.0
+        return
+    phi_back = _sample_scalar_trilinear(phi_hat, x + v[0] * scale, y + v[1] * scale, z + v[2] * scale, nx, ny, nz)
+    dst[i] = wp.clamp(phi_hat[i] + 0.45 * (src[i] - phi_back), 0.0, 1.0) * 0.997
+
+@wp.kernel(enable_backward=False)
+def _tracer_finish(src: wp.array(dtype=float), emitter: wp.array(dtype=float),
+                   air: wp.array(dtype=wp.int8), dst: wp.array(dtype=float)):
+    i = wp.tid()
+    dst[i] = wp.max(src[i], emitter[i]) if air[i] != wp.int8(0) else 0.0
+
+@wp.kernel(enable_backward=False)
+def _tracer_smooth_3d(src: wp.array(dtype=float), air: wp.array(dtype=wp.int8),
+                      nx: int, ny: int, nz: int, dst: wp.array(dtype=float)):
+    i = wp.tid()
+    if air[i] == wp.int8(0):
+        dst[i] = 0.0
+        return
+    x = i % nx
+    y = (i // nx) % ny
+    z = i // (nx * ny)
+    xy = nx * ny
+    tot = src[i] * 2.0
+    wt = 2.0
+    if x > 0 and air[i - 1] != wp.int8(0):
+        tot += src[i - 1]; wt += 1.0
+    if x + 1 < nx and air[i + 1] != wp.int8(0):
+        tot += src[i + 1]; wt += 1.0
+    if y > 0 and air[i - nx] != wp.int8(0):
+        tot += src[i - nx]; wt += 1.0
+    if y + 1 < ny and air[i + nx] != wp.int8(0):
+        tot += src[i + nx]; wt += 1.0
+    if z > 0 and air[i - xy] != wp.int8(0):
+        tot += src[i - xy]; wt += 1.0
+    if z + 1 < nz and air[i + xy] != wp.int8(0):
+        tot += src[i + xy]; wt += 1.0
+    dst[i] = tot / wt
+
+class TracerGPU:
+    def __init__(self, shape: tuple[int, int, int]):
+        self.shape, (nz, ny, nx) = shape, shape
+        self.n = nx * ny * nz
+        self.f = wp.zeros(self.n, dtype=float, device="cuda:0")
+        self.f_inj, self.phi_hat, self.f_next, self.emitter = (wp.empty(self.n, dtype=float, device="cuda:0") for _ in range(4))
+        self.k0, self.k1 = wp.empty(self.n, dtype=float, device="cuda:0"), wp.empty(self.n, dtype=float, device="cuda:0")
+        self.vel = wp.empty(self.n, dtype=wp.vec3, device="cuda:0")
+        self.air = wp.empty(self.n, dtype=wp.int8, device="cuda:0")
+        self._emitter_key = None
+
+    def reset(self):
+        self.f.zero_()
+        self._emitter_key = None
+
+    def step(self, solver, lo_g: np.ndarray, t_step_m: float,
+             emitter_params: tuple, emitter_key, n_sub: int, scale: float, reach: int) -> np.ndarray:
+        tnz, tny, tnx = self.shape
+        _p = _engine.ACTIVE_PROFILER
+        _t0 = time.perf_counter() if _p is not None else 0.0
+        cgrid = solver.grid
+        cnx, cny, cnz = (int(v) for v in cgrid.shape)
+        c_inv_step = 1.0 / (float(cgrid.step) * MM)
+        lo_v = wp.vec3(*lo_g.tolist())
+        if solver.fine_grid is not None:
+            fg = solver.fine_grid
+            fnx, fny, fnz = (int(v) for v in fg.shape)
+            f_step_m = float(fg.step) * MM
+            wp.launch(
+                _tracer_sample_domain_nested, self.n,
+                [solver.s.velocity, solver.geo.device.material, float(solver.scale),
+                 lo_v, float(c_inv_step), cnx, cny, cnz,
+                 solver.fine_s.velocity, solver.fine_geo.device.material,
+                 wp.vec3(*(fg.low * MM).tolist()), wp.vec3(*(fg.high * MM).tolist()),
+                 f_step_m, 1.0 / f_step_m, fnx, fny, fnz,
+                 float(t_step_m), tnx, tny, tnz, self.vel, self.air],
+                device="cuda:0",
+            )
+        else:
+            wp.launch(
+                _tracer_sample_domain_uniform, self.n,
+                [solver.s.velocity, solver.geo.device.material, float(solver.scale),
+                 lo_v, float(c_inv_step), cnx, cny, cnz,
+                 float(t_step_m), tnx, tny, tnz, self.vel, self.air],
+                device="cuda:0",
+            )
+        if emitter_key != self._emitter_key:
+            w_dir, w_perp, u_emit, sigma_u, v0, v1, feather_v, z0, z1, feather_z = emitter_params
+            wp.launch(
+                _tracer_build_emitter, self.n,
+                [self.air, lo_v, float(t_step_m), tnx, tny, tnz,
+                 wp.vec3(*w_dir.tolist()), wp.vec3(*w_perp.tolist()),
+                 float(u_emit), float(sigma_u), float(v0), float(v1), float(feather_v),
+                 float(z0), float(z1), float(feather_z), self.emitter],
+                device="cuda:0",
+            )
+            self._emitter_key = emitter_key
+        for _ in range(n_sub):
+            wp.launch(_tracer_inject, self.n, [self.f, self.emitter, self.f_inj], device="cuda:0")
+            wp.launch(_tracer_semi_lagrangian, self.n, [self.f_inj, self.vel, float(scale), tnx, tny, tnz, self.phi_hat], device="cuda:0")
+            wp.launch(_tracer_maccormack, self.n, [self.f_inj, self.phi_hat, self.vel, self.air, float(scale), tnx, tny, tnz, self.f_next], device="cuda:0")
+            self.f, self.f_next = self.f_next, self.f
+        wp.launch(_tracer_finish, self.n, [self.f, self.emitter, self.air, self.f_next], device="cuda:0")
+        self.f, self.f_next = self.f_next, self.f
+        # Smooth + bleed into solid boundaries directly on GPU (no extra H2D/D2H round-trip)
+        wp.launch(_tracer_smooth_3d, self.n, [self.f, self.air, tnx, tny, tnz, self.f_inj], device="cuda:0")
+        v0, k0, v1, k1 = self.phi_hat, self.k0, self.f_next, self.k1
+        wp.launch(_into_solids_init, self.n, [self.f_inj, self.air, v0, k0], device="cuda:0")
+        for _ in range(reach):
+            wp.launch(_into_solids_step, self.n, [v0, k0, v1, k1, tnx, tny, tnz], device="cuda:0")
+            v0, v1 = v1, v0
+            k0, k1 = k1, k0
+        if _p is not None:
+            wp.synchronize()
+            _p.add_stage("tracer_gpu_kernels", time.perf_counter() - _t0)
+            _t0 = time.perf_counter()
+        out = v0.numpy().reshape(self.shape)
+        if _p is not None:
+            _p.add_stage("tracer_d2h_download", time.perf_counter() - _t0)
+        return out
+
+@wp.kernel(enable_backward=False)
+def _streamline_integrate_kernel(
+    seeds: wp.array(dtype=wp.vec3),
+    vel: wp.array(dtype=wp.vec3),
+    mat: wp.array(dtype=int),
+    vel_scale: float,
+    lo_g: wp.vec3,
+    hi_g: wp.vec3,
+    step_m: float,
+    sign: float,
+    min_speed: float,
+    nx: int, ny: int, nz: int,
+    max_steps: int,
+    out_pts: wp.array(dtype=wp.vec3),
+    out_spd: wp.array(dtype=float),
+    counts: wp.array(dtype=int),
+):
+    sid = wp.tid()
+    p = seeds[sid]
+    inv_step = 1.0 / step_m
+    ix = wp.clamp(int(wp.floor((p[0] - lo_g[0]) * inv_step)), 0, nx - 1)
+    iy = wp.clamp(int(wp.floor((p[1] - lo_g[1]) * inv_step)), 0, ny - 1)
+    iz = wp.clamp(int(wp.floor((p[2] - lo_g[2]) * inv_step)), 0, nz - 1)
+    if mat[(iz * ny + iy) * nx + ix] != 0:
+        counts[sid] = 0
+        return
+    ds = 0.45 * step_m
+    lo_box = lo_g + wp.vec3(0.5 * step_m)
+    hi_box = hi_g - wp.vec3(0.5 * step_m)
+    base = sid * max_steps
+    cnt = int(0)
+    for step_i in range(max_steps):
+        v1 = _sample_vel_trilinear(
+            vel, mat, vel_scale,
+            (p[0] - lo_g[0]) * inv_step - 0.5,
+            (p[1] - lo_g[1]) * inv_step - 0.5,
+            (p[2] - lo_g[2]) * inv_step - 0.5,
+            nx, ny, nz,
+        )
+        s1 = wp.length(v1)
+        if s1 < min_speed:
+            break
+        out_pts[base + step_i] = p
+        out_spd[base + step_i] = s1
+        cnt = step_i + 1
+        pm = p + (0.5 * ds * sign / s1) * v1
+        v2 = _sample_vel_trilinear(
+            vel, mat, vel_scale,
+            (pm[0] - lo_g[0]) * inv_step - 0.5,
+            (pm[1] - lo_g[1]) * inv_step - 0.5,
+            (pm[2] - lo_g[2]) * inv_step - 0.5,
+            nx, ny, nz,
+        )
+        s2 = wp.length(v2)
+        if s2 < min_speed:
+            break
+        pn = p + (ds * sign / s2) * v2
+        if (pn[0] < lo_box[0] or pn[0] > hi_box[0] or
+            pn[1] < lo_box[1] or pn[1] > hi_box[1] or
+            pn[2] < lo_box[2] or pn[2] > hi_box[2]):
+            break
+        ix2 = wp.clamp(int(wp.floor((pn[0] - lo_g[0]) * inv_step)), 0, nx - 1)
+        iy2 = wp.clamp(int(wp.floor((pn[1] - lo_g[1]) * inv_step)), 0, ny - 1)
+        iz2 = wp.clamp(int(wp.floor((pn[2] - lo_g[2]) * inv_step)), 0, nz - 1)
+        if mat[(iz2 * ny + iy2) * nx + ix2] != 0:
+            break
+        p = pn
+    counts[sid] = cnt
 
 @wp.kernel(enable_backward=False)
 def _streamline_integrate_nested_kernel(
@@ -1707,8 +1887,6 @@ class StreamlinesGPU:
         self._cap_pts = 0
         self._cap_seeds = 0
         self._seeds = self._pts = self._spd = self._counts = None
-        self._fallback_n = 0
-        self._fb_vel = self._fb_mat = None
 
     def _ensure(self, n_seeds: int, max_steps: int):
         need_pts = n_seeds * max_steps
@@ -1724,8 +1902,7 @@ class StreamlinesGPU:
     def integrate(self, seeds: np.ndarray, shape: tuple[int, int, int],
                   lo_g: np.ndarray, hi_g: np.ndarray, step_m: float,
                   sign: float, min_speed: float, max_steps: int,
-                  gpu_vel=None, gpu_mat=None, vel_scale: float = 1.0,
-                  vel_cpu: np.ndarray | None = None, mat_cpu: np.ndarray | None = None,
+                  gpu_vel, gpu_mat, vel_scale: float = 1.0,
                   fine_vel=None, fine_mat=None, fine_lo: np.ndarray | None = None,
                   fine_hi: np.ndarray | None = None, fine_step_m: float = 0.0,
                   fine_shape: tuple[int, int, int] | None = None):
@@ -1733,15 +1910,6 @@ class StreamlinesGPU:
         if n_seeds == 0:
             return [], []
         nz, ny, nx = shape
-        if gpu_vel is None or gpu_mat is None:
-            n = nx * ny * nz
-            if self._fallback_n != n:
-                self._fallback_n = n
-                self._fb_vel = wp.empty(n, dtype=wp.vec3, device="cuda:0")
-                self._fb_mat = wp.empty(n, dtype=int, device="cuda:0")
-            self._fb_vel.assign(np.ascontiguousarray(vel_cpu, dtype=np.float32).reshape(n, 3))
-            self._fb_mat.assign(np.ascontiguousarray(mat_cpu, dtype=np.int32).ravel())
-            gpu_vel, gpu_mat, vel_scale = self._fb_vel, self._fb_mat, 1.0
         self._ensure(n_seeds, max_steps)
         s_arr = np.ascontiguousarray(seeds, dtype=np.float32)
         if n_seeds == self._cap_seeds:

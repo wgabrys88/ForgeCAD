@@ -10,6 +10,7 @@ from enum import StrEnum
 from pathlib import Path
 
 import bpy
+from mathutils import Quaternion, Vector
 import numpy as np
 
 import domain as _domain
@@ -21,9 +22,9 @@ from domain import (
     subject_bounds, wind_at,
 )
 from viz import (
-    EnvironmentHeat, ORBIT_DEG_S, ORBIT_HZ, SHOT_SETTLE_S, VIEW_AZIMUTH,
-    VIEW_ELEVATION, View, WindSmokeTracer, WindStreamlines,
-    _rake_bounds, _wind_basis,
+    EnvironmentHeat, ORBIT_DEG_S, ORBIT_HZ, SENSOR_HEIGHT_MM, SHOT_HEIGHT,
+    SHOT_SETTLE_S, SHOT_WIDTH, VIEW_AZIMUTH, VIEW_ELEVATION, View,
+    WindSmokeTracer, WindStreamlines, _rake_bounds, _wind_basis,
 )
 
 WORK_AREA_SHARE = 4
@@ -99,6 +100,17 @@ class Application:
 
     def _apply_args(self, args: argparse.Namespace):
         self.args, self.phase, self.frame, self.last_data, self.shots = args, Phase.READY, 0, None, {}
+        rec_dir = getattr(args, "record_dir", None)
+        self._recording = bool(bpy.app.background and rec_dir is not None)
+        self._record_dir = project(rec_dir) if self._recording else None
+        self._record_every = max(1, int(getattr(args, "record_every", 1) or 1))
+        self._record_warmup = max(0, int(getattr(args, "record_warmup", 0) or 0))
+        self._record_width = int(args.record_width) if getattr(args, "record_width", None) else SHOT_WIDTH
+        self._record_height = int(args.record_height) if getattr(args, "record_height", None) else SHOT_HEIGHT
+        self._record_index = 0
+        self._record_warmed = False
+        if self._record_dir is not None:
+            self._record_dir.mkdir(parents=True, exist_ok=True)
         for number, path in args.shot_at:
             self.shots.setdefault(int(number), []).append(Path(path))
         world_cfg = load_world(args.mesh)
@@ -296,7 +308,9 @@ class Application:
             _p.add_startup("solver_init_total_s", time.perf_counter() - _t0)
             _t0 = time.perf_counter()
         self.view.frame_subject(self.items)
-        if abs(self.orbit_deg_s) > 1e-6:
+        if self._recording:
+            self.view.set_orbit(False, self.orbit_deg_s)
+        elif abs(self.orbit_deg_s) > 1e-6:
             self.view.set_orbit(True, self.orbit_deg_s)
             self.ensure_orbit_timer()
         self.view.environment_heat = EnvironmentHeat(self.view.environment, self.grid, self.view.materials[self.spec.environment.material], self.config.ambient_c + K0, self.spec.visuals)
@@ -311,7 +325,71 @@ class Application:
             self.frame = self.solver.burst(self._poses, self.frame, self.clock + self.args.wall)
             self.finish()
 
+    def _step_exact(self, count: int) -> None:
+        for _ in range(count):
+            start_f = self.frame + int(self._continued)
+            if start_f > self.last:
+                break
+            self.frame = self.solver.burst(self._poses, start_f, -1.0)
+            self._continued = True
+
+    def _render_record_frame(self, dest: Path) -> None:
+        if self.view.fields is not None:
+            self.view.fields.flush()
+        scene, reg = bpy.context.scene, self.view.space.region_3d
+        cam = bpy.data.objects.get("Shot camera") or link("Shot camera", bpy.data.cameras.new("Shot camera"))
+        cam.location = Vector(reg.view_location) + reg.view_rotation @ Vector((0., 0., reg.view_distance))
+        cam.rotation_mode, cam.rotation_quaternion = "QUATERNION", reg.view_rotation
+        cam.data.lens, cam.data.sensor_fit, cam.data.sensor_height = self.view.space.lens, "VERTICAL", SENSOR_HEIGHT_MM
+        cam.data.clip_start, cam.data.clip_end = self.view.space.clip_start, self.view.space.clip_end
+        scene.camera = cam
+        scene.render.resolution_x, scene.render.resolution_y = self._record_width, self._record_height
+        scene.render.image_settings.file_format, scene.render.filepath = "PNG", str(dest)
+        bpy.context.view_layer.update()
+        bpy.ops.render.render(write_still=True)
+
+    def _record_step(self) -> None:
+        wall_hit = lambda: self.args.wall is not None and time.perf_counter() >= self.clock + self.args.wall
+        if self.frame >= self.last:
+            self.finish(); return
+        if wall_hit():
+            self.solver.snapshot(self.frame); self.finish(); return
+        if self._poses is None:
+            self._poses = self.motion.advance(self.frame)
+        if not self._record_warmed:
+            self._record_warmed = True
+            rem = self._record_warmup
+            while rem > 0 and self.frame < self.last:
+                chunk = min(6, rem)
+                self._step_exact(chunk)
+                rem -= chunk
+                data = self.last_data = self.solver.snapshot(self.frame)
+                self.view.present(self.grid, data, self.frame, self.wind_streamlines, self.wind_smoke, self.solver.geo.revision, solver=self.solver)
+            if self.frame >= self.last or wall_hit():
+                self.finish(); return
+        self._step_exact(self._record_every)
+        data = self.last_data = self.solver.snapshot(self.frame)
+        if self._record_index > 0 and abs(self.orbit_deg_s) > 1e-6:
+            d_deg = self.orbit_deg_s * (self._record_every / float(self.config.fps))
+            reg = self.view.space.region_3d
+            reg.view_rotation = (Quaternion((0., 0., 1.), math.radians(d_deg)) @ reg.view_rotation).normalized()
+            self.view._orbit_angle_deg += d_deg
+        self.view.present(self.grid, data, self.frame, self.wind_streamlines, self.wind_smoke, self.solver.geo.revision, solver=self.solver)
+        bpy.context.scene.frame_current = min(self.frame, self.config.end_frame)
+        self._record_index += 1
+        dest = self._record_dir / f"frame_{self._record_index:06d}.png"
+        self._render_record_frame(dest)
+        if self._record_index == 1 or self._record_index % 10 == 0 or self.frame >= self.last:
+            print(f"Recorded {dest.name} (sim frame {self.frame}, orbit {self.view._orbit_angle_deg:+.1f} deg)", flush=True)
+        for n in [k for k in self.shots if k <= self.frame]:
+            for path in self.shots.pop(n): self.view.screenshot(path)
+        if self.frame >= self.last or wall_hit():
+            self.finish()
+
     def solve_slice(self):
+        if self._recording:
+            self._record_step()
+            return
         _p = _domain.ACTIVE_PROFILER
         _slice_t0 = time.perf_counter() if _p is not None else 0.0
         if _p is not None:
@@ -681,6 +759,11 @@ def arguments(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--wall", type=float, metavar="SECONDS")
     p.add_argument("--serve", nargs="?", const=47420, type=int, default=None, metavar="PORT")
     p.add_argument("--profile", type=Path, default=None, metavar="PATH")
+    p.add_argument("--record-dir", type=Path, default=None, metavar="DIR")
+    p.add_argument("--record-every", type=int, default=1, metavar="N")
+    p.add_argument("--record-warmup", type=int, default=0, metavar="N")
+    p.add_argument("--record-width", type=int, default=None, metavar="PX")
+    p.add_argument("--record-height", type=int, default=None, metavar="PX")
     raw = list(argv if argv is not None else sys.argv[sys.argv.index("--") + 1:])
     norm_raw = []
     i = 0
@@ -715,6 +798,14 @@ def arguments(argv: list[str] | None = None) -> argparse.Namespace:
         p.error("--view-distance-scale must be positive and finite")
     if args.orbit is not None and not math.isfinite(args.orbit):
         p.error("Orbit speed must be finite")
+    if args.record_every < 1:
+        p.error("--record-every must be >= 1")
+    if args.record_warmup < 0:
+        p.error("--record-warmup must be >= 0")
+    if args.record_width is not None and args.record_width < 16:
+        p.error("--record-width must be >= 16")
+    if args.record_height is not None and args.record_height < 16:
+        p.error("--record-height must be >= 16")
     if args.wind_smoke_color is not None:
         raw_c = args.wind_smoke_color.strip()
         try:

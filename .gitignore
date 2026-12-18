@@ -4,6 +4,7 @@
 !/engine.py
 !/forgecad.py
 !/nvidia.py
+!/showcase.py
 !/verify.py
 !/viz.py
 !/world.json

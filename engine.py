@@ -14,6 +14,87 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
 
+from contextlib import contextmanager
+
+ACTIVE_PROFILER = None
+
+class Profiler:
+    def __init__(self, out_path: Path):
+        self.out_path = Path(out_path)
+        self.t_app_start = time.perf_counter()
+        self.last_slice_end = None
+        self.startup: dict[str, float] = {}
+        self.stages: dict[str, list[float]] = {}
+        self.meta: dict[str, object] = {}
+        self.frames_per_slice: list[int] = []
+        self.vdb_bytes: list[int] = []
+
+    def add_startup(self, name: str, dt: float) -> None:
+        self.startup[name] = self.startup.get(name, 0.0) + dt
+
+    def add_stage(self, name: str, dt: float) -> None:
+        self.stages.setdefault(name, []).append(dt)
+
+    @contextmanager
+    def startup_span(self, name: str):
+        t0 = time.perf_counter()
+        try:
+            yield
+        finally:
+            self.add_startup(name, time.perf_counter() - t0)
+
+    @contextmanager
+    def stage_span(self, name: str):
+        t0 = time.perf_counter()
+        try:
+            yield
+        finally:
+            self.add_stage(name, time.perf_counter() - t0)
+
+    def summarize(self, wall_elapsed_s: float) -> dict:
+        stage_stats = {}
+        for name, vals in self.stages.items():
+            arr = np.asarray(vals, dtype=np.float64)
+            tot = float(arr.sum())
+            stage_stats[name] = {
+                "count": int(arr.size),
+                "total_s": round(tot, 4),
+                "mean_ms": round(float(arr.mean() * 1000.0), 3) if arr.size else 0.0,
+                "p50_ms": round(float(np.percentile(arr, 50) * 1000.0), 3) if arr.size else 0.0,
+                "p95_ms": round(float(np.percentile(arr, 95) * 1000.0), 3) if arr.size else 0.0,
+                "pct_wall": round(100.0 * tot / max(wall_elapsed_s, 1e-9), 2),
+            }
+        return {
+            "wall_elapsed_s": round(wall_elapsed_s, 4),
+            "startup_s": {k: round(v, 4) for k, v in self.startup.items()},
+            "stages": stage_stats,
+            "frames_per_slice": {
+                "count": len(self.frames_per_slice),
+                "total": int(sum(self.frames_per_slice)),
+                "mean": round(float(np.mean(self.frames_per_slice)), 2) if self.frames_per_slice else 0.0,
+                "min": int(min(self.frames_per_slice)) if self.frames_per_slice else 0,
+                "max": int(max(self.frames_per_slice)) if self.frames_per_slice else 0,
+            },
+            "vdb_io": {
+                "files_written": len(self.vdb_bytes),
+                "total_mb": round(sum(self.vdb_bytes) / (1024.0 * 1024.0), 2),
+                "mean_mb": round((sum(self.vdb_bytes) / len(self.vdb_bytes)) / (1024.0 * 1024.0), 3) if self.vdb_bytes else 0.0,
+            },
+            "meta": self.meta,
+        }
+
+    def save(self, wall_elapsed_s: float) -> None:
+        report = self.summarize(wall_elapsed_s)
+        self.out_path.parent.mkdir(parents=True, exist_ok=True)
+        self.out_path.write_text(json.dumps(report, indent=2), encoding="utf-8")
+        print(f"Profile written to {self.out_path}", flush=True)
+        print("=== PROFILE SUMMARY ===", flush=True)
+        for k, v in report["startup_s"].items():
+            print(f"  startup.{k}: {v:.3f} s", flush=True)
+        for k, st in sorted(report["stages"].items(), key=lambda kv: kv[1]["total_s"], reverse=True):
+            print(f"  stage.{k:28s}: {st['total_s']:7.3f} s ({st['pct_wall']:5.1f}%) | n={st['count']:3d} | mean={st['mean_ms']:7.2f} ms | p50={st['p50_ms']:7.2f} ms | p95={st['p95_ms']:7.2f} ms", flush=True)
+
+
 import bmesh
 import bpy
 import numpy as np
@@ -585,6 +666,7 @@ def _closed_volume(mesh: bpy.types.Mesh, label: str) -> float:
     return vol
 
 def import_named_meshes(path: Path, up_axis: str | None = None) -> dict[str, tuple[bpy.types.Mesh, float]]:
+    _pt0 = time.perf_counter() if ACTIVE_PROFILER is not None else 0.0
     before = set(bpy.data.objects)
     use_y = (up_axis == "Y") if up_axis is not None else (plain_kind(path) == "photo")
     if use_y:
@@ -606,6 +688,8 @@ def import_named_meshes(path: Path, up_axis: str | None = None) -> dict[str, tup
         if name in found: raise ValueError(f"Duplicate body {name} in {path.name}")
         found[name] = (obj.data, _closed_volume(obj.data, name))
         bpy.data.objects.remove(obj, do_unlink=True)
+    if ACTIVE_PROFILER is not None:
+        ACTIVE_PROFILER.add_startup("obj_import_s", time.perf_counter() - _pt0)
     return found
 
 def place(obj: bpy.types.Object, pose: np.ndarray):
@@ -975,7 +1059,12 @@ class AirVolume:
 
     def update(self, grid: Grid, data: Arrays, ambient_c: float, tracer: np.ndarray | None = None) -> None:
         clock = time.perf_counter()
+        _p = ACTIVE_PROFILER
+        _t0 = time.perf_counter() if _p is not None else 0.0
         density, color, glow, factor = air_look(grid, data, ambient_c, self.vis, tracer)
+        if _p is not None:
+            _p.add_stage("air_look_cpu", time.perf_counter() - _t0)
+            _t0 = time.perf_counter()
         voxel = float(grid.step) * MM / factor
         self.serial += 1
         self.folder.mkdir(parents=True, exist_ok=True)
@@ -985,6 +1074,11 @@ class AirVolume:
             self._grid(self.vdb.Vec3SGrid, "color", color, voxel),
             self._grid(self.vdb.Vec3SGrid, "glow", glow, voxel),
         ])
+        if _p is not None:
+            _p.add_stage("vdb_build_write_disk", time.perf_counter() - _t0)
+            try: _p.vdb_bytes.append(path.stat().st_size)
+            except OSError: pass
+            _t0 = time.perf_counter()
         if self.obj is None:
             vol = bpy.data.volumes.new("Air"); vol.filepath = str(path); vol.materials.append(_air_material())
             self.obj = link("Air", vol)
@@ -995,6 +1089,8 @@ class AirVolume:
         while len(self.files) > int(self.vis["air_files"]):
             try: self.files.pop(0).unlink(missing_ok=True)
             except OSError: pass
+        if _p is not None:
+            _p.add_stage("vdb_blender_reload", time.perf_counter() - _t0)
         print(f"Air volume {density.shape[0]}x{density.shape[1]}x{density.shape[2]} voxels of {voxel / MM:.0f} mm, {int(np.count_nonzero(density))} active, peak density {float(density.max()):.2f}, written in {time.perf_counter() - clock:.3f} s", flush=True)
 
 def _wind_basis(wind: np.ndarray) -> tuple[np.ndarray, np.ndarray, float]:
@@ -1133,12 +1229,18 @@ class WindStreamlines:
         rake_pts = _rake_seeds(lo_g, hi_g, w_dir, w_perp, step_m, u_min - max(0.20, 3. * step_m), v_min, v_max,
                                STREAM_ACROSS, max(float(lo_s[2]) + 0.03, float(lo_g[2]) + 1.1 * step_m, 0.03),
                                min(float(hi_s[2]) + 0.03, float(hi_g[2]) - 1.5 * step_m), STREAM_HEIGHT)
+        _p = ACTIVE_PROFILER
         ds, span = 0.45 * step_m, float(np.linalg.norm(hi_g - lo_g))
+        _t_int = time.perf_counter() if _p is not None else 0.0
         traces, speeds = self._integrate(rake_pts, vel_air, air, lo_g, hi_g, step_m, 1., max(48, min(320, int(math.ceil(1.55 * span / ds)))))
+        _dt_int = (time.perf_counter() - _t_int) if _p is not None else 0.0
         is_cavity = [False] * len(traces)
+        _t_cav = time.perf_counter() if _p is not None else 0.0
         cavity_pts = _sample_cavity_seeds(grid, _interior_cavity_mask(grid, air, subject_box), STREAM_CAVITY_TARGET)
+        if _p is not None: _p.add_stage("streamlines_cavity_mask", time.perf_counter() - _t_cav)
         n_cav = 0
         if len(cavity_pts):
+            _t_int2 = time.perf_counter() if _p is not None else 0.0
             c_steps = max(40, min(220, int(math.ceil(span / ds))))
             ft_l, fs_l = self._integrate(cavity_pts, vel_air, air, lo_g, hi_g, step_m, 1., c_steps)
             bt_l, bs_l = self._integrate(cavity_pts, vel_air, air, lo_g, hi_g, step_m, -1., c_steps)
@@ -1146,6 +1248,10 @@ class WindStreamlines:
                 ct, cs = (bt[:0:-1] + ft, bs[:0:-1] + fs) if len(bt) > 1 and ft else ((ft, fs) if len(ft) >= len(bt) else (bt[::-1], bs[::-1]))
                 if len(ct) >= 4:
                     n_cav += 1; traces.append(ct); speeds.append(cs); is_cavity.append(True)
+            if _p is not None: _dt_int += time.perf_counter() - _t_int2
+        if _p is not None:
+            _p.add_stage("streamlines_integrate_cpu", _dt_int)
+            _t_mesh = time.perf_counter()
         r_ext, r_cav = max(0.0024, 0.068 * step_m), max(0.0036, 0.105 * step_m)
         ang = np.linspace(0., math.tau, STREAM_SIDES, endpoint=False, dtype=np.float32)
         cos_a, sin_a = np.cos(ang)[:, None], np.sin(ang)[:, None]
@@ -1185,6 +1291,7 @@ class WindStreamlines:
             old, self.obj.data = self.obj.data, mesh
             if old.users == 0: bpy.data.meshes.remove(old)
         self.obj.hide_viewport = self.obj.hide_render = False
+        if _p is not None: _p.add_stage("streamlines_mesh_build", time.perf_counter() - _t_mesh)
         print(f"Wind streamlines: {kept} lines ({n_cav} cavity), {len(verts)} verts in {time.perf_counter() - clock:.3f} s", flush=True)
 
 class WindSmokeTracer:
@@ -1240,6 +1347,8 @@ class WindSmokeTracer:
         self.last_frame = frame
         max_v = max(float(np.linalg.norm(vel_air, axis=-1).max()), w_ref, 0.5)
         n_sub = max(1, min(24, int(math.ceil(max_v * dt_sim / (1.15 * step_m)))))
+        if ACTIVE_PROFILER is not None:
+            ACTIVE_PROFILER.add_stage("tracer_cpu_prep", time.perf_counter() - clock)
         from nvidia import TracerGPU
         if self._gpu is None or self._gpu.shape != shape: self._gpu = TracerGPU(shape)
         self.field = self._gpu.step(vel_air, air, self._emitter, key, n_sub, float(dt_sim / (n_sub * step_m)))
@@ -1358,7 +1467,12 @@ class View:
         bpy.context.view_layer.update()
 
     def present(self, grid: Grid, data: Arrays, frame: int = 1, wind_streamlines: bool = False, wind_smoke: bool = False):
+        _p = ACTIVE_PROFILER
+        _t0 = time.perf_counter() if _p is not None else 0.0
         self.environment_heat.update(data)
+        if _p is not None:
+            _p.add_stage("present_env_heat", time.perf_counter() - _t0)
+            _t0 = time.perf_counter()
         for index, (obj, coords, pose) in enumerate(zip(self.bodies, self.vertices, data["pose"])):
             place(obj, pose)
             world = coords @ basis(pose).T + pose[:3]
@@ -1372,6 +1486,8 @@ class View:
                     ids[k] = samples[np.argmin(np.sum((centres - world[k]) ** 2, axis=1))]
             obj.data.attributes["kelvin"].data.foreach_set("value", data["surface"][ids])
             obj.data.update()
+        if _p is not None:
+            _p.add_stage("present_bodies_kelvin", time.perf_counter() - _t0)
         tracer = None
         if wind_smoke:
             if self.smoke_tracer is None: self.smoke_tracer = WindSmokeTracer()
@@ -1424,6 +1540,8 @@ def log_hardware():
 
 class Application:
     def __init__(self, args: argparse.Namespace):
+        global ACTIVE_PROFILER
+        ACTIVE_PROFILER = Profiler(args.profile) if getattr(args, "profile", None) is not None else None
         log_hardware()
         self.server_sock = self._pending_client = self._reload_t0 = None
         self.view = None
@@ -1522,7 +1640,9 @@ class Application:
         self.spec, self.items = scene, scene.items
         self.view.assemble(self.items, scene.up_axis)
         self.items = self.seat_imported(self.items)
+        _t_e = time.perf_counter() if ACTIVE_PROFILER is not None else 0.0
         self.view.clear_earth(); self.view.build_earth(self.items, scene)
+        if ACTIVE_PROFILER is not None: ACTIVE_PROFILER.add_startup("ground_build_s", time.perf_counter() - _t_e)
 
     def seat_imported(self, items: tuple[Item, ...]) -> tuple[Item, ...]:
         boxes = [b for b in self.view.local_bounds if b is not None]
@@ -1554,33 +1674,69 @@ class Application:
         depth_mm = self.spec.ground_depth_m / MM if self.spec.ground_enabled else 0.
         self.grid = Grid.around(self.items, self.config, self.view.local_bounds, MESH_MARGIN_MM, depth_mm)
         print(f"Grid {'x'.join(str(int(v)) for v in self.grid.shape)} at {self.grid.step:g} mm", flush=True)
+        _p = ACTIVE_PROFILER
+        _t0 = time.perf_counter() if _p is not None else 0.0
         self.motion = Dynamics(self.view, self.items, self.config)
+        if _p is not None:
+            _p.add_startup("dynamics_init_s", time.perf_counter() - _t0)
+            _t0 = time.perf_counter()
         from nvidia import Solver
         self.solver = Solver(self.spec, self.items, self.grid, self.config, self.view.environment, self.calm, self.view.bodies)
+        if _p is not None:
+            _p.add_startup("solver_init_total_s", time.perf_counter() - _t0)
+            _t0 = time.perf_counter()
         self.solver.wall_end = time.perf_counter() + 1e9 if (self.args.wall is None or self.args.stop_at) else self.clock + self.args.wall
         self.view.frame_subject(self.items)
         self.view.environment_heat = EnvironmentHeat(self.view.environment, self.grid, self.view.materials[self.spec.environment.material], self.config.ambient_c + K0, self.spec.visuals)
+        if _p is not None:
+            _p.add_startup("env_heat_init_s", time.perf_counter() - _t0)
+            _p.add_startup("total_to_start_done_s", time.perf_counter() - _p.t_app_start)
         if bpy.app.background and self.args.wall is not None and not self.args.stop_at:
             self._poses = self.motion.advance(self.frame)
             self.frame = self.solver.burst(self._poses, self.frame, self.clock + self.args.wall)
             self.finish()
 
     def solve_slice(self):
+        _p = ACTIVE_PROFILER
+        _slice_t0 = time.perf_counter() if _p is not None else 0.0
+        if _p is not None:
+            if _p.last_slice_end is None:
+                _p.add_startup("total_to_first_slice_s", _slice_t0 - _p.t_app_start)
+            else:
+                _p.add_stage("between_slices_blender_render", _slice_t0 - _p.last_slice_end)
         wall_hit = lambda: self.args.wall is not None and time.perf_counter() >= self.clock + self.args.wall
         if self.frame >= self.last: self.finish(); return
         if wall_hit(): self.solver.snapshot(self.frame); self.finish(); return
         horizon = time.perf_counter() + SOLVE_SLICE_S
         if self.args.wall is not None: horizon = min(horizon, self.clock + self.args.wall)
-        if self._poses is None: self._poses = self.motion.advance(self.frame)
-        self.frame = self.solver.burst(self._poses, self.frame + int(self._continued), horizon)
+        if self._poses is None:
+            _t0 = time.perf_counter() if _p is not None else 0.0
+            self._poses = self.motion.advance(self.frame)
+            if _p is not None: _p.add_stage("dynamics_advance", time.perf_counter() - _t0)
+        _prev_frame = self.frame
+        _start_frame = self.frame + int(self._continued)
+        _t0 = time.perf_counter() if _p is not None else 0.0
+        self.frame = self.solver.burst(self._poses, _start_frame, horizon)
+        if _p is not None:
+            _p.add_stage("solver_burst_gpu", time.perf_counter() - _t0)
+            _p.frames_per_slice.append(self.frame - _start_frame + 1)
         self._continued = True
         data = self.last_data = self.solver.snapshot(self.frame)
         self.view.present(self.grid, data, self.frame, self.wind_streamlines, self.wind_smoke)
+        _t0 = time.perf_counter() if _p is not None else 0.0
         self.report_heat(data)
+        if _p is not None:
+            _p.add_stage("report_heat_cpu", time.perf_counter() - _t0)
+            _t0 = time.perf_counter()
         bpy.context.scene.frame_current = min(self.frame, self.config.end_frame)
         for n in [k for k in self.shots if k <= self.frame]:
             for path in self.shots.pop(n): self.view.screenshot(path)
         self.view.ui.tag_redraw()
+        if _p is not None:
+            _p.add_stage("scene_frame_ui_redraw", time.perf_counter() - _t0)
+            _end = time.perf_counter()
+            _p.add_stage("solve_slice_total", _end - _slice_t0)
+            _p.last_slice_end = _end
         if self.frame >= self.last or wall_hit(): self.finish()
 
     def finish(self):
@@ -1598,6 +1754,58 @@ class Application:
             solver.snapshot(self.frame)
         elapsed = time.perf_counter() - self.clock
         print(f"Frames {self.frame}\nState stayed finite\nElapsed {elapsed:.3f} s", flush=True)
+        if ACTIVE_PROFILER is not None and solver is not None:
+            _p = ACTIVE_PROFILER
+            nx, ny, nz = (int(v) for v in self.grid.shape)
+            por = solver.geo.p
+            own = solver.geo.owner
+            n_tot = int(self.grid.count)
+            n_solid = int(np.count_nonzero(por == 0.0))
+            n_porous = int(np.count_nonzero((por > 0.0) & (por < 1.0)))
+            n_air = int(np.count_nonzero(por == 1.0))
+            n_ground = int(np.count_nonzero((own < 0) & (por < 1.0)))
+            n_subj = int(np.count_nonzero(own >= 0))
+            # Far-field air outside subject AABB + 100 mm
+            far_air = 0
+            if self.view.subject_box is not None:
+                lo_s = np.asarray(self.view.subject_box[0], float) / MM - 100.0
+                hi_s = np.asarray(self.view.subject_box[1], float) / MM + 100.0
+                cx = self.grid.low[0] + (np.arange(nx) + 0.5) * self.grid.step
+                cy = self.grid.low[1] + (np.arange(ny) + 0.5) * self.grid.step
+                cz = self.grid.low[2] + (np.arange(nz) + 0.5) * self.grid.step
+                in_near = ((cz[:, None, None] >= lo_s[2]) & (cz[:, None, None] <= hi_s[2]) &
+                           (cy[None, :, None] >= lo_s[1]) & (cy[None, :, None] <= hi_s[1]) &
+                           (cx[None, None, :] >= lo_s[0]) & (cx[None, None, :] <= hi_s[0])).ravel()
+                far_air = int(np.count_nonzero((por == 1.0) & (~in_near)))
+            total_substeps = int(self.frame) * int(solver.steps)
+            burst_s = sum(_p.stages.get("solver_burst_gpu", []))
+            _p.meta.update({
+                "grid_shape": [nx, ny, nz],
+                "total_cells": n_tot,
+                "cell_mm": float(self.grid.step),
+                "dx_m": float(solver.d.dx),
+                "dt_s": float(solver.d.dt),
+                "steps_per_frame": int(solver.steps),
+                "fps": int(self.config.fps),
+                "total_frames": int(self.frame),
+                "total_substeps": total_substeps,
+                "sim_seconds": round(float(self.frame) / float(self.config.fps), 3),
+                "sim_s_per_wall_s": round((float(self.frame) / float(self.config.fps)) / max(elapsed, 1e-9), 4),
+                "mlups_wall": round((n_tot * total_substeps) / max(elapsed, 1e-9) / 1e6, 2),
+                "mlups_burst": round((n_tot * total_substeps) / max(burst_s, 1e-9) / 1e6, 2),
+                "mlups_active_fluid_burst": round(((n_air + n_porous) * total_substeps) / max(burst_s, 1e-9) / 1e6, 2),
+                "cell_breakdown": {
+                    "solid_cells": n_solid, "solid_pct": round(100.0 * n_solid / n_tot, 2),
+                    "porous_partial_cells": n_porous, "porous_pct": round(100.0 * n_porous / n_tot, 2),
+                    "air_cells": n_air, "air_pct": round(100.0 * n_air / n_tot, 2),
+                    "ground_cells": n_ground, "ground_pct": round(100.0 * n_ground / n_tot, 2),
+                    "subject_cells": n_subj, "subject_pct": round(100.0 * n_subj / n_tot, 2),
+                    "far_field_air_gt100mm_cells": far_air, "far_field_air_pct": round(100.0 * far_air / n_tot, 2),
+                },
+                "published_bytes_per_slice": int(solver.published.capacity * solver.published.dtype._type_.__basicsize__) if hasattr(solver.published.dtype, "_type_") else int(solver.published.numpy().nbytes),
+                "kernel_calibration": solver.profile_kernels(),
+            })
+            _p.save(elapsed)
         if solver is not None and len(solver.geo.poses):
             print(f"Body centre {solver.geo.poses[0, :3].tolist()} mm", flush=True)
         self.view.ui.tag_redraw()
@@ -1744,6 +1952,7 @@ def arguments(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--stop-at", type=int)
     p.add_argument("--wall", type=float, metavar="SECONDS")
     p.add_argument("--serve", nargs="?", const=47420, type=int, default=None, metavar="PORT")
+    p.add_argument("--profile", type=Path, default=None, metavar="PATH")
     raw = argv if argv is not None else sys.argv[sys.argv.index("--") + 1:]
     args = p.parse_args(raw)
     if args.target:

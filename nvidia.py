@@ -3,6 +3,7 @@ import bpy
 import numpy as np
 import warp as wp
 
+import engine as _engine
 from engine import (
     Arrays, Config, FACE_LINKS, GAS_OXYGEN, Grid, Item, K0,
     LATTICE_DIRECTIONS, LATTICE_WEIGHTS, MM, Occupancy, Q,
@@ -443,8 +444,18 @@ class Solver:
         self.d, self.steps = lattice(config, grid, self.wind, items)
         self.scale = self.d.dx / self.d.dt
         self.tables = Tables(scene.materials, config)
+        _p = _engine.ACTIVE_PROFILER
+        _t0 = time.perf_counter() if _p is not None else 0.0
         static = sample_environment(grid, scene.environment, objects, self.tables)
+        if _p is not None:
+            wp.synchronize()
+            _p.add_startup("voxel_env_s", time.perf_counter() - _t0)
+            _t0 = time.perf_counter()
         self.geo = Occupancy(grid, items, self.tables, static, self.scale, bodies)
+        if _p is not None:
+            wp.synchronize()
+            _p.add_startup("voxel_bodies_s", time.perf_counter() - _t0)
+            _t0 = time.perf_counter()
         self.buried = np.zeros((grid.count, 2), np.float64)
         self.buried[:, 1] = self.tables.capacity[static[0]]
         self.done = wp.Event()
@@ -477,7 +488,14 @@ class Solver:
         wp.launch(publish_state, n, [s.velocity, s.gas, s.gas_props, s.density, s.solid_props,
                   s.emission, s.power, s.fuel, s.burned, s.radiation, self.published])
         self._posed = None
+        if _p is not None:
+            wp.synchronize()
+            _p.add_startup("solver_alloc_init_s", time.perf_counter() - _t0)
+            _t0 = time.perf_counter()
         self._record()
+        if _p is not None:
+            wp.synchronize()
+            _p.add_startup("cuda_graph_record_s", time.perf_counter() - _t0)
 
     def carry_fields(self, shift: tuple[int, int, int]):
         def bind(array, stride: int, population: bool = False):
@@ -578,9 +596,95 @@ class Solver:
 
     def snapshot(self, frame: int) -> Arrays:
         s = self.s
+        _p = _engine.ACTIVE_PROFILER
+        if _p is None:
+            wp.launch(publish_state, self.grid.count, [s.velocity, s.gas, s.gas_props, s.density, s.solid_props,
+                      s.emission, s.power, s.fuel, s.burned, s.radiation, self.published])
+            return self._readout(self.published.numpy(), frame)
+        _t0 = time.perf_counter()
         wp.launch(publish_state, self.grid.count, [s.velocity, s.gas, s.gas_props, s.density, s.solid_props,
                   s.emission, s.power, s.fuel, s.burned, s.radiation, self.published])
-        return self._readout(self.published.numpy(), frame)
+        wp.synchronize()
+        _p.add_stage("snapshot_publish_gpu", time.perf_counter() - _t0)
+        _t0 = time.perf_counter()
+        raw = self.published.numpy()
+        _p.add_stage("snapshot_d2h_numpy", time.perf_counter() - _t0)
+        _t0 = time.perf_counter()
+        out = self._readout(raw, frame)
+        _p.add_stage("snapshot_require_physical", time.perf_counter() - _t0)
+        return out
+
+    def profile_kernels(self) -> dict:
+        n, g, db, s = self.grid.count, self.geo.device, self.tables.device, self.s
+        pop, vel, gas = (self.f, self.next_f), (s.velocity, self.old_u), (s.gas, self.next_gas)
+        block = {kernel: wp.get_suggested_block_size(kernel, device="cuda:0")[0]
+                 for kernel in (temperatures, radiate, flow, devolatilize, exchange)}
+        # 1. Measure 3 graphed frames for exact steady-state graphed frame time
+        wp.synchronize()
+        tg0 = time.perf_counter()
+        for _ in range(3):
+            wp.capture_launch(self.graphs[0])
+        wp.synchronize()
+        graphed_frame_ms = (time.perf_counter() - tg0) * 1000.0 / 3.0
+
+        # 2. Measure 1 full ungraphed frame with per-kernel wp.synchronize()
+        totals = {"temperatures": 0.0, "radiate": 0.0, "flow": 0.0, "devolatilize": 0.0, "exchange": 0.0}
+        counts = {"temperatures": 0, "radiate": 0, "flow": 0, "devolatilize": 0, "exchange": 0}
+        s.velocity, s.gas = vel[0], gas[0]
+        wp.synchronize()
+        t0 = time.perf_counter()
+        wp.launch(temperatures, n, [g, db, s], device="cuda:0", block_dim=block[temperatures])
+        wp.synchronize()
+        totals["temperatures"] += time.perf_counter() - t0
+        counts["temperatures"] += 1
+        step = 0
+        while step < self.steps:
+            s.velocity, s.gas = vel[step % 2], gas[step % 2]
+            t0 = time.perf_counter()
+            wp.launch(radiate, n, [self.d, g, db, s], device="cuda:0", block_dim=block[radiate])
+            wp.synchronize()
+            totals["radiate"] += time.perf_counter() - t0
+            counts["radiate"] += 1
+            end = min(self.steps, step + SUBSTEPS_PER_BATCH)
+            while step < end:
+                src, dst = step % 2, 1 - (step % 2)
+                s.velocity, s.gas = vel[dst], gas[src]
+                t0 = time.perf_counter()
+                wp.launch(flow, n, [self.d, g, db, s, self.gusts[0], step, pop[src], pop[dst], vel[src]],
+                          device="cuda:0", block_dim=block[flow])
+                wp.synchronize()
+                totals["flow"] += time.perf_counter() - t0
+                counts["flow"] += 1
+
+                t0 = time.perf_counter()
+                wp.launch(devolatilize, n, [self.d, g, db, s], device="cuda:0", block_dim=block[devolatilize])
+                wp.synchronize()
+                totals["devolatilize"] += time.perf_counter() - t0
+                counts["devolatilize"] += 1
+
+                t0 = time.perf_counter()
+                wp.launch(exchange, n, [self.d, g, db, s, gas[dst]], device="cuda:0", block_dim=block[exchange])
+                wp.synchronize()
+                totals["exchange"] += time.perf_counter() - t0
+                counts["exchange"] += 1
+                s.gas = gas[dst]
+                step += 1
+        s.velocity, s.gas = vel[0], gas[0]
+        ungraphed_tot_ms = sum(totals.values()) * 1000.0
+        kernels = {}
+        for k, sec in totals.items():
+            ms = sec * 1000.0
+            kernels[k] = {
+                "launches_per_frame": counts[k],
+                "ms_per_frame": round(ms, 3),
+                "us_per_launch": round((ms * 1000.0) / max(counts[k], 1), 1),
+                "pct_of_ungraphed_frame": round(100.0 * ms / max(ungraphed_tot_ms, 1e-9), 2),
+            }
+        return {
+            "graphed_frame_ms": round(graphed_frame_ms, 3),
+            "ungraphed_frame_ms": round(ungraphed_tot_ms, 3),
+            "kernels": kernels,
+        }
 
 def bind_tables(tables: Tables):
     db = Substance()
@@ -683,11 +787,17 @@ class TracerGPU:
     def step(self, vel_air: np.ndarray, air: np.ndarray, emitter: np.ndarray,
              emitter_key, n_sub: int, scale: float) -> np.ndarray:
         nz, ny, nx = self.shape
+        _p = _engine.ACTIVE_PROFILER
+        _t0 = time.perf_counter() if _p is not None else 0.0
         self.vel.assign(np.ascontiguousarray(vel_air, dtype=np.float32).reshape(self.n, 3))
         self.air.assign(np.ascontiguousarray(air, dtype=np.int32).ravel())
         if emitter_key != self._emitter_key:
             self.emitter.assign(np.ascontiguousarray(emitter, dtype=np.float32).ravel())
             self._emitter_key = emitter_key
+        if _p is not None:
+            wp.synchronize()
+            _p.add_stage("tracer_h2d_upload", time.perf_counter() - _t0)
+            _t0 = time.perf_counter()
         for _ in range(n_sub):
             wp.launch(_tracer_inject, self.n, [self.f, self.emitter, self.f_inj], device="cuda:0")
             wp.launch(_tracer_semi_lagrangian, self.n, [self.f_inj, self.vel, scale, nx, ny, nz, self.phi_hat], device="cuda:0")
@@ -695,4 +805,11 @@ class TracerGPU:
             self.f, self.f_next = self.f_next, self.f
         wp.launch(_tracer_finish, self.n, [self.f, self.emitter, self.air, self.f_next], device="cuda:0")
         self.f, self.f_next = self.f_next, self.f
-        return self.f.numpy().reshape(self.shape)
+        if _p is not None:
+            wp.synchronize()
+            _p.add_stage("tracer_gpu_kernels", time.perf_counter() - _t0)
+            _t0 = time.perf_counter()
+        out = self.f.numpy().reshape(self.shape)
+        if _p is not None:
+            _p.add_stage("tracer_d2h_download", time.perf_counter() - _t0)
+        return out

@@ -18,7 +18,8 @@ from domain import (
     Arrays, BodyMotion, CAD_BREP_EXTS, Config, Grid, HALF, HeatSource, Item, Jet, K0, MESH_MARGIN_MM, MM,
     PorousZone, PressureOutlet, Profiler, SEAT_CLEARANCE_MM, SUPPORTED_MESH_EXTS, Scene,
     SpeciesSource, XYZ, bodies_scene, domain_margins, import_named_meshes, link, load_world,
-    Probe, SliceSpec, body_fingerprint, evaluate_probes, export_vtk_snapshot, make_jet, make_wind_keys,
+    Probe, SliceSpec, body_fingerprint, evaluate_probes, export_vtk_snapshot, make_heat_source, make_jet,
+    make_outlet, make_porous, make_species, make_wind_keys,
     parse_heat_source_cli, parse_jet_cli, parse_move_body_cli, parse_outlet_cli,
     parse_porous_cli, parse_probe_cli, parse_slice_cli, parse_species_cli, place, plan_nested_grids,
     project, rest, scene_physics_flags, select, subject_bounds, wind_at,
@@ -477,6 +478,7 @@ class Application:
             _t0 = time.perf_counter() if _p is not None else 0.0
             self._poses = self.motion.advance(self.frame)
             if _p is not None: _p.add_stage("dynamics_advance", time.perf_counter() - _t0)
+        self._sync_viewport_gizmos()
         self._check_live_cad_dirty()
         _start_frame = self.frame + int(self._continued)
         presc = self._prescribed_poses(_start_frame)
@@ -538,6 +540,78 @@ class Application:
             if self.view.fields is not None: self.view.fields.cleanup()
             bpy.context.preferences.view.use_save_prompt = False
             bpy.ops.wm.quit_blender()
+
+    def _sync_viewport_gizmos(self) -> None:
+        if getattr(self, "solver", None) is None or self.view is None:
+            return
+        prim_changed = False
+        # Sync HeatSource gizmos
+        if self.heat_sources:
+            new_h = []
+            for k, h in enumerate(self.heat_sources):
+                ob = bpy.data.objects.get(f"HeatSource_{k}")
+                if ob is not None:
+                    pos = tuple(float(v) for v in ob.location)
+                    hs = tuple(max(1e-3, abs(float(h.half_size[c]) * float(ob.scale[c]))) for c in range(3))
+                    if any(abs(pos[c] - h.position[c]) > 1e-3 for c in range(3)) or any(abs(hs[c] - h.half_size[c]) > 1e-3 for c in range(3)):
+                        h = replace(h, position=pos, half_size=hs)
+                        prim_changed = True
+                new_h.append(h)
+            self.heat_sources = new_h
+        # Sync Outlet gizmos
+        if self.outlets:
+            new_o = []
+            for k, o in enumerate(self.outlets):
+                ob = bpy.data.objects.get(f"Outlet_{k}")
+                if ob is not None:
+                    pos = tuple(float(v) for v in ob.location)
+                    dvec = ob.matrix_world.to_3x3() @ Vector((0.0, 0.0, 1.0))
+                    if dvec.length > 1e-6:
+                        dvec.normalize()
+                    odir = (float(dvec.x), float(dvec.y), float(dvec.z))
+                    if any(abs(pos[c] - o.position[c]) > 1e-3 for c in range(3)) or any(abs(odir[c] - o.direction[c]) > 1e-3 for c in range(3)):
+                        o = replace(o, position=pos, direction=odir)
+                        prim_changed = True
+                new_o.append(o)
+            self.outlets = new_o
+        # Sync PorousZone gizmos
+        if self.porous_zones:
+            new_p = []
+            for k, pz in enumerate(self.porous_zones):
+                ob = bpy.data.objects.get(f"PorousZone_{k}")
+                if ob is not None:
+                    pos = tuple(float(v) for v in ob.location)
+                    hs = tuple(max(1e-3, abs(float(pz.half_size[c]) * float(ob.scale[c]))) for c in range(3))
+                    if any(abs(pos[c] - pz.position[c]) > 1e-3 for c in range(3)) or any(abs(hs[c] - pz.half_size[c]) > 1e-3 for c in range(3)):
+                        pz = replace(pz, position=pos, half_size=hs)
+                        prim_changed = True
+                new_p.append(pz)
+            self.porous_zones = new_p
+        # Sync SpeciesSource gizmos
+        if self.species_sources:
+            new_s = []
+            for k, sp in enumerate(self.species_sources):
+                ob = bpy.data.objects.get(f"SpeciesSource_{k}")
+                if ob is not None:
+                    pos = tuple(float(v) for v in ob.location)
+                    if any(abs(pos[c] - sp.position[c]) > 1e-3 for c in range(3)):
+                        sp = replace(sp, position=pos)
+                        prim_changed = True
+                new_s.append(sp)
+            self.species_sources = new_s
+        if prim_changed:
+            self.solver.set_primitives(self.heat_sources, self.outlets, self.porous_zones, self.species_sources)
+        # Sync Probe gizmos
+        if self.probes:
+            new_pr = []
+            for k, pr in enumerate(self.probes):
+                ob = bpy.data.objects.get(f"Probe_{k}_{pr.name}")
+                if ob is not None:
+                    pos = tuple(float(v) for v in ob.location)
+                    if any(abs(pos[c] - pr.position[c]) > 1e-3 for c in range(3)):
+                        pr = replace(pr, position=pos)
+                new_pr.append(pr)
+            self.probes = new_pr
 
     def _check_live_cad_dirty(self) -> float:
         if getattr(self, "solver", None) is None or self.view is None or not self.view.bodies:
@@ -784,6 +858,63 @@ class HotRevox(bpy.types.Operator):
         APP.force_hot_revox()
         return {"FINISHED"}
 
+class AddPrimitive(bpy.types.Operator):
+    bl_idname, bl_label = "forgecad.add_primitive", "Add Physics Primitive"
+    kind: bpy.props.StringProperty(default="probe")
+    def execute(self, context):
+        if APP.spec is None:
+            return {"CANCELLED"}
+        c = tuple(float(v) for v in context.scene.cursor.location)
+        if self.kind == "jet":
+            APP.jets.append(make_jet(c, (1.0, 0.0, 0.0), 0.06, 8.0, None, True))
+            APP.update_jets_live()
+        elif self.kind == "heat":
+            APP.heat_sources.append(make_heat_source(c, (0.15, 0.15, 0.15), 10000.0, None, True))
+            if getattr(APP, "solver", None) is not None:
+                APP.solver.set_primitives(heat_sources=APP.heat_sources)
+            APP.view.update_primitives(APP.heat_sources, APP.outlets, APP.porous_zones, APP.species_sources)
+        elif self.kind == "outlet":
+            APP.outlets.append(make_outlet(c, (1.0, 0.0, 0.0), 0.18, -60.0, True))
+            if getattr(APP, "solver", None) is not None:
+                APP.solver.set_primitives(outlets=APP.outlets)
+            APP.view.update_primitives(APP.heat_sources, APP.outlets, APP.porous_zones, APP.species_sources)
+        elif self.kind == "porous":
+            APP.porous_zones.append(make_porous(c, (0.15, 0.25, 0.25), 25.0, 5.0, True))
+            if getattr(APP, "solver", None) is not None:
+                APP.solver.set_primitives(porous_zones=APP.porous_zones)
+            APP.view.update_primitives(APP.heat_sources, APP.outlets, APP.porous_zones, APP.species_sources)
+        elif self.kind == "species":
+            APP.species_sources.append(make_species(c, 0.12, 4.0, 1e-4, True))
+            if getattr(APP, "solver", None) is not None:
+                APP.solver.set_primitives(species_sources=APP.species_sources)
+            APP.view.update_primitives(APP.heat_sources, APP.outlets, APP.porous_zones, APP.species_sources)
+        elif self.kind == "probe":
+            APP.probes.append(Probe(c, f"P{len(APP.probes) + 1}"))
+            APP.view.update_probes(APP.probes)
+        APP.view.ui.tag_redraw()
+        return {"FINISHED"}
+
+class ToggleSlice(bpy.types.Operator):
+    bl_idname, bl_label = "forgecad.toggle_slice", "Toggle 2D Cut-Plane"
+    def execute(self, context):
+        if APP.slice_spec is None:
+            APP.slice_spec = SliceSpec("z", 0.25, "speed", True)
+        else:
+            APP.slice_spec = replace(APP.slice_spec, enabled=not APP.slice_spec.enabled)
+        if APP.last_data is not None and getattr(APP, "grid", None) is not None:
+            APP.view.update_slice(APP.grid, APP.last_data, APP.slice_spec, scale_ms=APP.solver.scale)
+        APP.view.ui.tag_redraw()
+        return {"FINISHED"}
+
+class ExportVtkOp(bpy.types.Operator):
+    bl_idname, bl_label = "forgecad.export_vtk", "Export VTK Snapshot"
+    def execute(self, context):
+        if APP.last_data is None or getattr(APP, "grid", None) is None:
+            return {"CANCELLED"}
+        dest = project(f"_view/{APP.spec.name}_f{APP.frame}.vtk")
+        export_vtk_snapshot(dest, APP.grid, APP.last_data, APP.config, scale_ms=APP.solver.scale)
+        return {"FINISHED"}
+
 class GroundAlign(bpy.types.Operator):
     bl_idname, bl_label = "forgecad.ground_align", "Ground & Align to Wind"
     def execute(self, context):
@@ -846,6 +977,24 @@ class Sidebar(bpy.types.Panel):
         cad.operator(HotRevox.bl_idname, text="Re-Voxelize Now", icon="MOD_REMESH")
         if getattr(APP, "last_hot_revox_ms", 0.0) > 0.0:
             cad.label(text=f"Hot Re-Vox: {APP.last_hot_revox_ms:.1f} ms")
+        pbox = layout.box(); pbox.label(text="Physics Primitives & Probes")
+        r1 = pbox.row(align=True)
+        r1.operator(AddPrimitive.bl_idname, text="+Jet").kind = "jet"
+        r1.operator(AddPrimitive.bl_idname, text="+Heat").kind = "heat"
+        r1.operator(AddPrimitive.bl_idname, text="+Outlet").kind = "outlet"
+        r2 = pbox.row(align=True)
+        r2.operator(AddPrimitive.bl_idname, text="+Porous").kind = "porous"
+        r2.operator(AddPrimitive.bl_idname, text="+Species").kind = "species"
+        r2.operator(AddPrimitive.bl_idname, text="+Probe").kind = "probe"
+        s_on = APP.slice_spec is not None and APP.slice_spec.enabled
+        pbox.operator(ToggleSlice.bl_idname, text="2D Cut-Plane: On" if s_on else "2D Cut-Plane: Off", depress=s_on, icon="MOD_BOOLEAN")
+        pbox.operator(ExportVtkOp.bl_idname, text="Export VTK Snapshot", icon="EXPORT")
+        rep = getattr(APP, "last_probe_report", None)
+        if rep is not None:
+            pbox.label(text=f"Drag {rep['drag_n']:.2f} N | Lift {rep['lift_n']:.2f} N")
+            pbox.label(text=f"Mass Flow {rep['mass_flow_kgs']:.3f} kg/s")
+            for pr in rep["probes"][:4]:
+                pbox.label(text=f"{pr['name']}: {pr['speed_ms']:.2f} m/s, {pr['temp_c']:.1f} C, {pr['pressure_pa']:+.1f} Pa")
         cam = layout.box(); cam.label(text="Camera")
         cam.operator(ToggleOrbit.bl_idname, text="Orbit On" if APP.view.orbit_active else "Orbit Off",
                      depress=APP.view.orbit_active, icon="ORIENTATION_GIMBAL")

@@ -1,142 +1,89 @@
 # ForgeCAD
 
-Real-time GPU-accelerated 3D computational fluid dynamics (CFD) and coupled thermal/combustion engine running live inside **Blender 5.3** on **NVIDIA Warp**.
+Real-time GPU-accelerated multi-physics simulation and live photoreal 3D CAD overlay built on **NVIDIA Warp (CUDA)** and **Blender 5.3**.
 
-![ForgeCAD GPU CFD Showcase](docs/showcase.gif)
+![ForgeCAD Showcase](docs/showcase.gif)
 
-*Auto-playing 3-scene showcase reel: photogrammetry forge scan wind (24+ live FPS), brick forge combustion with a forced-air tuyere jet (2-level 1:2 nested thermal + combustion), and house courtyard airflow. Render the full 1280×720 24 fps H.264 MP4 locally with `python showcase.py --reel`.*
-
----
-
-## Verified Phase 2 Benchmarks
-
-Measured on **NVIDIA GeForce GTX 1060 6GB** (`sm_61`, Blender 5.3.1, NVIDIA Warp 1.20.1, CUDA 12.9) using `python verify.py` (full 5-scene regression suite with both `--wind-smoke` and `--wind-streamlines` enabled):
-
-| Scenario | Mesh | Grid (Coarse → Fine, 1:2 Nested) | Total Cells | GPU FPS | Sim FPS | Live FPS | Notes |
-| --- | --- | --- | ---: | ---: | ---: | ---: | --- |
-| `scan-normal` | `texturedMesh-cropped.obj` | 50 mm → 25 mm | 461,028 | **29.26** | **24.14** | **24.14** | `AirLookGPU` 11.8 ms, async VDB 0.06 ms |
-| `scan-wide` | `texturedMesh-cropped.obj` | 50 mm → 25 mm | 461,028 | **29.26** | **24.19** | **24.18** | Wide framing (`--view-distance-scale 2.8`) |
-| `forge` | `forge-cuda.obj` | 100 mm → 50 mm | 502,856 | **4.29** | **3.76** | **3.76** | Nested coupled thermal + combustion, 2.4× longer wake |
-| `house` | `house.obj` | 70 mm → 35 mm | 1,790,502 | **8.57** | **7.39** | **7.39** | Cell-budgeted fine box (5.8× faster than `093b367`) |
-| `cube` | `MESH-CUBE.obj` | 50 mm → 25 mm | 1,577,646 | **9.33** | **8.33** | **8.33** | Studio airflow benchmark |
-
-> **High-resolution stress test:** `forge-cuda.obj --cell 25` (nested 50 mm → 25 mm coupled thermal + combustion, 2,290,672 total cells, 172 fine substeps/frame) also runs finite and clean within 6 GB VRAM (0.48 live FPS).
+Simulate airflow, turbulence, buoyancy, conjugate heat transfer, combustion, forced-air jets, passive scalar plumes, and moving solid bodies around **any 3D mesh, CAD export, or photogrammetry scan** — live in an interactive Blender viewport where you can edit geometry, drag physics gizmos, inspect 2D heatmaps, and export engineering data without restarting the solver.
 
 ---
 
-## Key Capabilities
+## Core Architecture (100% Scenario-Agnostic)
 
-- **GPU D3Q19 MRT-LBM + Smagorinsky LES:** Multi-relaxation-time lattice Boltzmann fluid solver (`smagorinsky = 0.14`, `lattice_speed = 0.085`) in NVIDIA Warp using a `float16` deviation SoA layout and CUDA graph capture.
-- **2-Level `1:2` Nested Grid Refinement:** Automatic coarse/fine nesting (`plan_nested_grids`) for **both** isothermal airflow and coupled thermal + combustion, with coarse-to-fine ghost prolongation, 2× fine substeps, fine-to-coarse restriction, and scenario-agnostic fine-cell budgeting for large meshes.
-- **Coupled Thermal, Radiation & Combustion:** Solid/gas heat conduction, P1 radiative transfer, temperature-dependent material curves (`Soil`, `Firebrick`, `Charcoal`, `Steel`), solid fuel devolatilization, gas-phase oxidation, blackbody incandescence (`> 380 °C`), and light-absorbing charcoal soot.
-- **Scenario-Agnostic Forced-Air Jet / Inlet Primitive:** Inject directed airflow, thermal plumes, and oxygen into any mesh via CLI (`--jet x,y,z,dx,dy,dz,radius_m,speed_ms[,temp_c]`), `world.json`, or the live Blender N-panel. Injects C¹ radial momentum, enthalpy, and O₂ on both coarse and fine GPU grids (zero overhead when inactive), renders a metallic nozzle gizmo (`JetNozzles`), and seeds jet streamlines and smoke in both calm and windy scenes.
-- **GPU Visualization & Async OpenVDB Pipeline:**
-  - Fused `AirLookGPU` kernel composites coarse + fine thermal fire emission, charcoal soot, and wind smoke directly on GPU.
-  - Background writer thread in `AirVolume` streams `.vdb` frames asynchronously with deterministic flush on shutdown/capture.
-  - Batched `StreamlinesGPU` traces 5-stop Turbo velocity streamlines with C¹ horizon-to-horizon analytic far-field extensions and builds 5-sided tube meshes on GPU with in-place Blender mesh reuse.
+Nothing in the solver, domain, or visualization code hardcodes any specific scene, object, or filename. Every scenario is pure data: 3D geometry, materials, boundary conditions, and composable physics primitives.
 
----
-
-## Architecture
-
-| File | Lines | Responsibility |
-| --- | ---: | --- |
-| `nvidia.py` | 3,078 | GPU D3Q19 MRT-LBM solver, coupled thermal/combustion/P1 radiation, 2-level `1:2` nested grid coupling, forced-air jet injection, `TracerGPU`, `AirLookGPU`, `StreamlinesGPU` |
-| `viz.py` | 1,295 | Procedural PBR & blackbody incandescence shaders, `AirVolume` (async OpenVDB writer), `JetNozzles`, `WindStreamlines`, `WindSmokeTracer`, `EnvironmentHeat`, `View` & camera orbit |
-| `domain.py` | 951 | `Config`, `Material`, `Jet`, `Scene`, `world.json` loader, `Grid` & `plan_nested_grids`, `Occupancy` voxelization, `Tables`, `Profiler` |
-| `engine.py` | 830 | `Application` lifecycle, rigid-body `Dynamics`, CLI `arguments()`, TCP server (`--serve`), deterministic frame recording (`--record-dir`), Blender N-panel (`Sidebar` & operators) |
-| `showcase.py` | 311 | Standalone single-scene & 3-scene `--reel` cinematic MP4 recorder (FFmpeg H.264 with Blender VSE fallback) |
-| `verify.py` | 270 | One-command 5-scene regression & FPS floor benchmark runner |
-| `forgecad.py` | 56 | Blender entrypoint & `--send` TCP client |
-| `world.json` | 47 | Default environment, material property curves, and visualization presets |
+- **GPU D3Q19 LBM + 1:2 Nested Grid Refinement (`nvidia.py`):** Half-precision (`fp16`) populations, Smagorinsky LES turbulence, CUDA-graph-captured bursts, fused GPU `AirLookGPU` volume packing, GPU `TracerGPU` advection, and GPU `StreamlinesGPU` tube generation.
+- **Hardware Auto-Scaling:** Automatically detects CUDA VRAM and compute capability (`sm_XX`) to size nested fine-box cell budgets (preserving proven `1.6M` isothermal / `1.8M` thermal budgets on 6 GB GPUs, scaling up on 8–24 GB GPUs, and falling back gracefully to `--device cpu` when no CUDA GPU is present).
+- **Universal CAD & Mesh Import (`domain.py`):** Supports `.obj`, `.stl`, `.glb`/`.gltf`, `.fbx`, `.ply`, and `.3mf` natively (plus `.step`/`.stp`/`.iges`/`.igs` when `gmsh` or `cadquery` is installed), with `--units auto|m|mm|cm|in`, `--auto-ground`, `--align-wind`, and `--min-wall-cells 0..3` thin-wall voxelization so 2 mm sheet-metal parts never leak.
+- **Composable Physics Primitives:**
+  - **Forced-Air `Jet`** (`--jet x,y,z,dx,dy,dz,r,speed[,temp_c]`)
+  - **`HeatSource` / Sink / Constant-T Wall** (`--heat-source x,y,z,rx,ry,rz,watts[,target_c]`) — activates thermal + buoyancy on any scene with zero combustion required
+  - **`PressureOutlet` / Axial `FanZone`** (`--outlet x,y,z,dx,dy,dz,r,dp_pa`) — positive `dp_pa` boosts flow; negative `dp_pa` creates suction/exhaust hoods
+  - **`PorousZone`** (`--porous x,y,z,rx,ry,rz,darcy,forchheimer`) — unconditionally stable semi-implicit Darcy-Forchheimer drag for filters, screens, and baffles
+  - **`SpeciesSource`** (`--species x,y,z,r,rate[,diffusivity]`) — GPU-advected passive scalar plume with live OpenVDB volumetric rendering
+- **Multi-Material Conjugate Heat & Moving Bodies:** Built-in 10-material engineering library (`Soil`, `Firebrick`, `Charcoal`, `Steel`, `Aluminum`, `Copper`, `Concrete`, `Wood`, `Insulation`, `Glass`) with stability-clamped harmonic-mean solid-to-solid conduction, Stefan-Boltzmann surface radiation, `--body-material name:Mat`, and `--move-body name:vx,vy,vz[,wx,wy,wz]` moving-wall bounce-back with neighbor-averaged fresh-fluid refill.
+- **Live CAD Hot Re-Voxelization:** Move, rotate, scale, or boolean-edit any solid mesh inside Blender while the solver runs — dirty-AABB GPU re-voxelization updates the fluid/solid mask in **~35 ms** while preserving warm flow and thermal fields.
+- **Quantitative Engineering Probes, 2D Cut-Planes & Export:**
+  - 3D Probes (`--probe x,y,z[,name]`) reporting live Temperature (C), Velocity (m/s), Gauge Pressure (Pa), Species concentration, solid Drag & Lift (N), cut-plane Mass Flow (kg/s), and Heat Flux (W)
+  - Live draggable 2D Turbo heatmap slice (`--slice axis=pos[,field]` for `speed|temp|pressure|species`)
+  - CSV time-series logging (`--probe-csv`), ParaView ASCII VTK structured-grid export (`--export-vtk`), and side-by-side Design A vs Design B comparison (`showcase.compare_designs`)
+- **Zero-Friction 3D Gizmos & N-Panel:** One-click `+Jet`, `+Heat`, `+Outlet`, `+Porous`, `+Species`, `+Probe`, `2D Cut-Plane`, `Ground & Align`, `Re-Voxelize Now`, and `Export VTK` controls in the Blender N-panel, with live viewport gizmo transform syncing.
 
 ---
 
 ## Quick Start
 
-### 1. Run any `.obj` mesh interactively in Blender
 ```powershell
-& "C:Program FilesBlender FoundationBlender 5.3lender.exe" --python forgecad.py -- path	omesh.obj --start --wind-smoke --wind-streamlines --panel
-```
+# Interactive session with N-panel gizmos & live CAD hot re-voxelization
+& "C:\Program Files\Blender Foundation\Blender 5.3\blender.exe" --python forgecad.py -- MESH-CUBE.obj --cell 25 --wind-streamlines --wind-smoke --panel
 
-### 2. Add a forced-air jet / tuyere inlet
-```powershell
-& "C:Program FilesBlender FoundationBlender 5.3lender.exe" --python forgecad.py -- forge-cuda.obj --cell 50 --start --wind-smoke --wind-streamlines --jet -1.65,0.0,0.95,1,0,0.05,0.09,8.0 --panel
-```
-`--jet` format: `X,Y,Z,DX,DY,DZ,RADIUS_M,SPEED_MS[,TEMP_C]` (repeatable for multiple jets; omit `TEMP_C` to inject ambient air).
+# Thin-wall CAD STL in mm + 2D velocity cut-plane + 3D probes + CSV & VTK export
+& "C:\Program Files\Blender Foundation\Blender 5.3\blender.exe" --background --python forgecad.py -- part.stl --units mm --auto-ground --min-wall-cells 1 --cell 25 --wind-streamlines --slice z=0.20,speed --probe -0.35,0,0.20,Upstream --probe 0.25,0,0.20,Wake --probe-csv probes.csv --export-vtk snapshot.vtk --start --stop-at 40 --shot out.png
 
-### 3. Run the 5-scene regression & benchmark suite
-```powershell
+# Full automated GPU regression suite (all 5 Phase 2 baselines + 3 Phase 3 checks)
 python verify.py
-# Faster smoke pass or single scenario:
-python verify.py --quick
-python verify.py --only scan-normal,forge
-```
-
-### 4. Record a 1280×720 24 fps H.264 showcase MP4
-```powershell
-# Full 3-scene showcase reel (texturedMesh-cropped.obj, forge-cuda.obj + tuyere jet, house.obj):
-python showcase.py --reel --out _view/forgecad_showcase.mp4
-
-# Single-scene recording (extra flags after -- pass through to forgecad.py):
-python showcase.py house.obj --frames 120 --orbit 12 --out _view/house.mp4 -- --cell 25
 ```
 
 ---
 
-## CLI Reference (`forgecad.py -- ...`)
+## Verified Benchmarks (GTX 1060 6GB `sm_61`, Blender 5.3.1, Warp 1.20.1+cu12)
 
-| Flag | Description |
-| --- | --- |
-| `target` | Path to input `.obj` mesh (multi-body meshes can encode material & initial temperature in object names) |
-| `--cell MM` | Fine cell size in mm (default `20.0`, must be `(0, 400)`) |
-| `--material NAME` / `--temperature C` | Override default material or initial temperature for plain meshes |
-| `--start` / `--panel` | Start simulation immediately / open the ForgeCAD N-panel sidebar |
-| `--calm` | Zero ambient wind |
-| `--wind-speed MS` / `--wind-angle DEG` | Override wind speed (m/s) and direction (degrees) |
-| `--wind-streamlines` / `--wind-smoke` | Enable GPU velocity streamlines and volumetric wind smoke |
-| `--wind-smoke-color R,G,B|#RRGGBB` / `--wind-smoke-opacity 0..1` | Style volumetric wind smoke |
-| `--jet X,Y,Z,DX,DY,DZ,R,SPEED[,TEMP_C]` | Add a forced-air jet / inlet (repeatable) |
-| `--no-refine` | Disable 2-level `1:2` nested grid refinement (force single uniform grid) |
-| `--view-azimuth DEG` / `--view-elevation DEG` / `--view-distance-scale K` | Override initial camera framing |
-| `--orbit DEG_PER_SEC` | Continuous camera orbit speed (degrees/second) |
-| `--shot PATH` / `--shot-at FRAME PATH` | Save a rendered PNG at finish or at specific simulation frames |
-| `--record-dir DIR` / `--record-every N` / `--record-warmup N` | Deterministic PNG sequence recording (`--record-width`, `--record-height`) |
-| `--stop-at FRAME` / `--wall SECONDS` / `--profile PATH` | Stop conditions and JSON stage-timing profile export |
-| `--serve [PORT]` / `--send [--port PORT] ...` | Keep Blender resident on TCP port (default `47420`) and dispatch scenes via `python forgecad.py --send ...` |
-
-### Live Blender N-Panel (`View3D → Sidebar → ForgeCAD`)
-- **Playback:** Start / Pause / Resume.
-- **Wind Visualization:** Toggle Streamlines, toggle Smoke, live smoke color & opacity sliders, and wind direction rotation buttons.
-- **Camera:** Toggle live orbit.
-- **Forced-Air Jet:** Enable/disable jet live, adjust XYZ position, direction vector, nozzle radius (m), speed (m/s), and ambient vs. custom temperature (°C).
-
-### `world.json`
-Defines default `world` settings (`ambient_c`, `default_material`, `ground`, `sun`, `sky_light`, `wind`, `orbit_deg_s`, optional `jets`), `materials` with temperature-dependent `cp` / `conductivity` curves and combustion parameters, and `visuals` (brick/tile/ground/grain shaders, Planck blackbody glow stops, 5-stop Turbo streamline palette, and OpenVDB volume settings). A per-mesh `world.json` beside an `.obj` deep-merges over the repository default.
+| Scenario | GPU FPS | Sim FPS | Live FPS | Verification | Status |
+| :--- | ---: | ---: | ---: | :--- | :---: |
+| `scan-normal` (`25 mm` nested) | **29.67** | **29.57** | **24.12** | Wake decay 56.3%, finite | **PASS** |
+| `scan-wide` (`25 mm` nested, 2.8x) | **29.66** | **29.57** | **24.14** | Wake decay 56.3%, finite | **PASS** |
+| `forge` (`100/50 mm` nested thermal) | **4.41** | **4.42** | **3.80** | Combustion + radiation, finite | **PASS** |
+| `house` (`70/35 mm` budget-nested) | **9.07** | **9.06** | **7.71** | Wake decay 25.2%, finite | **PASS** |
+| `cube` (`25 mm` nested) | **9.39** | **9.33** | **8.30** | Wake decay 21.9%, finite | **PASS** |
+| `phase3-cad-primitives` | — | — | `10.08 s` wall | 2 mm thin-wall STL + Heat/Outlet/Porous/Species | **PASS** |
+| `phase3-hot-revox` | — | — | `3.70 s` wall | **35.6 ms** live re-vox, wake RMS diff `0.51 m/s` | **PASS** |
+| `phase3-probes-slice` | — | — | `7.20 s` wall | Live 2D slice + CSV + 2.31 MB ParaView VTK | **PASS** |
 
 ---
 
-## Cornerstone Renders
+## Phase 3 & Cornerstone Renders
+
+| Live 2D Cut-Plane Heatmap + 3D Probes (2 mm Thin-Wall STL) | Live CAD Edit: Design A vs Design B (37.5 ms Hot Re-Vox) |
+| :---: | :---: |
+| ![Phase 3 Cut-Plane and Probes](docs/phase3-cutplane-probes.png) | ![Phase 3 Design Comparison](docs/phase3-design-compare.png) |
 
 | Forced-Air Tuyere Jet + Combustion | Forge Combustion in Wind |
 | :---: | :---: |
 | ![Forge Tuyere Jet](docs/forge-tuyere-jet.png) | ![Forge Combustion Wind](docs/forge-combustion-wind.png) |
 
-| Photogrammetry Scan — Normal Wind | Photogrammetry Scan — Wide Far-Field |
+| Photogrammetry Scan — Normal Wind | House Courtyard Airflow |
 | :---: | :---: |
-| ![Scan Normal Wind](docs/scan-normal-wind.png) | ![Scan Wide Wind](docs/scan-wide-wind.png) |
-
-| House Courtyard Airflow | Studio Cube Airflow |
-| :---: | :---: |
-| ![House Airflow](docs/house-airflow.png) | ![Cube Studio Airflow](docs/cube-studio-airflow.png) |
+| ![Scan Normal Wind](docs/scan-normal-wind.png) | ![House Airflow](docs/house-airflow.png) |
 
 ---
 
-## Requirements & Hardware Tested
+## Tracked Files
 
-- **OS:** Windows 10/11 (64-bit)
-- **Blender:** Blender 5.3.1 (bundled Python 3.13)
-- **GPU & CUDA:** NVIDIA GeForce GTX 1060 6GB (`sm_61`), CUDA Toolkit 12.9, Driver 13.0
-- **Compute Backend:** `warp-lang` (`NVIDIA Warp 1.20.1`) installed into Blender's Python environment
-- **Host Python:** Python 3.11+ for `verify.py` and `showcase.py`
-- **Video Encoding:** `ffmpeg` on `PATH` for fast H.264 MP4 encoding in `showcase.py` (falls back to Blender's built-in VSE encoder automatically if `ffmpeg` is absent)
+- `nvidia.py` — Warp GPU D3Q19 LBM, nested 1:2 refinement, conjugate heat/radiation/combustion, 5 composable primitives, GPU `AirLookGPU`, `TracerGPU`, `StreamlinesGPU`, hardware auto-scaling & CPU fallback
+- `domain.py` — Universal CAD/mesh import, auto-units, thin-wall voxelization, dirty-AABB occupancy, material tables, 3D probe evaluation, ParaView VTK export
+- `viz.py` — Blender 5.3 scene, procedural/textured shaders, async OpenVDB `AirVolume`, `WindStreamlines`, `SlicePlane`, `ProbePins`, `JetNozzles`, `PrimitiveIndicators`
+- `engine.py` — CLI entry, simulation loop, live CAD dirty tracking, viewport gizmo sync, N-panel UI & operators, deterministic recording hook
+- `verify.py` — 8-scenario automated GPU regression & FPS benchmark suite
+- `showcase.py` — Single-scenario & multi-segment `--reel` MP4 maker + `compare_designs` side-by-side compositor
+- `forgecad.py` — Thin Blender launcher & TCP `--send` shim
+- `world.json` — Scenario-agnostic default world, 10-material engineering library, and shader/volume config

@@ -622,6 +622,243 @@ def properties(m: int, h: float, db: Substance):
     k = wp.clamp(int(x), 0, db.table.shape[1] - 2)
     return wp.lerp(db.table[m, k], db.table[m, k + 1], x - float(k))
 
+@wp.kernel(enable_backward=False)
+def coarse_to_fine_thermal(
+    d_c: Domain, d_f: Domain,
+    geom_c: Geometry, db: Substance,
+    c_vel0: wp.array(dtype=wp.vec3), c_vel1: wp.array(dtype=wp.vec3),
+    c_rho0: wp.array(dtype=float), c_rho1: wp.array(dtype=float),
+    c_f0: wp.array(dtype=wp.float16), c_f1: wp.array(dtype=wp.float16),
+    c_gas0: wp.array(dtype=wp.vec4), c_gas1: wp.array(dtype=wp.vec4),
+    alpha: float,
+    off_x: int, off_y: int, off_z: int,
+    ghost_ids: wp.array(dtype=int),
+    f_f: wp.array(dtype=wp.float16),
+    f_vel: wp.array(dtype=wp.vec3),
+    f_rho: wp.array(dtype=float),
+    f_gas: wp.array(dtype=wp.vec4),
+    f_gas_props: wp.array(dtype=wp.vec3),
+):
+    i_f = ghost_ids[wp.tid()]
+    fnx = d_f.n[0]; fny = d_f.n[1]
+    cnx = d_c.n[0]; cny = d_c.n[1]; cnz = d_c.n[2]
+    f_count = f_rho.shape[0]
+    c_count = c_rho0.shape[0]
+
+    xf = i_f % fnx
+    yf = (i_f // fnx) % fny
+    zf = i_f // (fnx * fny)
+
+    xc = float(off_x) + 0.5 * float(xf) - 0.25
+    yc = float(off_y) + 0.5 * float(yf) - 0.25
+    zc = float(off_z) + 0.5 * float(zf) - 0.25
+
+    xc_cl = wp.clamp(xc, 0.0, float(cnx - 1) - 1.0e-4)
+    yc_cl = wp.clamp(yc, 0.0, float(cny - 1) - 1.0e-4)
+    zc_cl = wp.clamp(zc, 0.0, float(cnz - 1) - 1.0e-4)
+
+    x0 = int(wp.floor(xc_cl)); y0 = int(wp.floor(yc_cl)); z0 = int(wp.floor(zc_cl))
+    x1 = wp.min(x0 + 1, cnx - 1); y1 = wp.min(y0 + 1, cny - 1); z1 = wp.min(z0 + 1, cnz - 1)
+    fx = xc_cl - float(x0); fy = yc_cl - float(y0); fz = zc_cl - float(z0)
+
+    w_sum = float(0.0)
+    rho_acc = float(0.0)
+    u_acc = wp.vec3(0.0)
+    g_acc = wp.vec4(0.0)
+    best_w = float(-1.0)
+    near_idx = int(-1)
+    a0 = 1.0 - alpha
+
+    for dz in range(2):
+        cz = z0 if dz == 0 else z1
+        wz = (1.0 - fz) if dz == 0 else fz
+        for dy in range(2):
+            cy = y0 if dy == 0 else y1
+            wy = (1.0 - fy) if dy == 0 else fy
+            for dx in range(2):
+                cx = x0 if dx == 0 else x1
+                wx = (1.0 - fx) if dx == 0 else fx
+                ci = (cz * cny + cy) * cnx + cx
+                if geom_c.porosity[ci] > 0.0:
+                    w = wx * wy * wz
+                    rc = a0 * c_rho0[ci] + alpha * c_rho1[ci]
+                    uc = a0 * c_vel0[ci] + alpha * c_vel1[ci]
+                    gc = a0 * c_gas0[ci] + alpha * c_gas1[ci]
+                    rho_acc += w * rc
+                    u_acc += w * uc
+                    g_acc += w * gc
+                    w_sum += w
+                    if w > best_w:
+                        best_w = w
+                        near_idx = ci
+
+    if w_sum > 1.0e-6:
+        inv_w = 1.0 / w_sum
+        rho = wp.clamp(rho_acc * inv_w, 0.85, 1.15)
+        u = u_acc * inv_w
+        gf = g_acc * inv_w
+        gf = wp.vec4(gf[0], wp.max(gf[1], 0.0), wp.max(gf[2], 0.0), wp.max(gf[3], 0.0))
+    else:
+        rho = 1.0
+        u = wp.vec3(0.0)
+        gf = wp.vec4(0.0, d_c.air[2], 0.0, 0.0)
+
+    drho = rho - 1.0
+    f_vel[i_f] = u
+    f_rho[i_f] = rho
+    f_gas[i_f] = gf
+    gp = properties(0, gf[0], db)
+    f_gas_props[i_f] = gp
+
+    nu = viscosity(gp[0], d_c.air)
+    tau_c = 0.5 + 3.0 * nu * d_c.dt / (d_c.dx * d_c.dx)
+    tau_f = 0.5 + 3.0 * nu * d_f.dt / (d_f.dx * d_f.dx)
+    scale_c2f = wp.clamp(tau_f / (2.0 * tau_c), 0.0, 1.0)
+
+    r_n = float(1.0)
+    u_n = wp.vec3(0.0)
+    if near_idx >= 0:
+        r_n = wp.clamp(a0 * c_rho0[near_idx] + alpha * c_rho1[near_idx], 0.85, 1.15)
+        u_n = a0 * c_vel0[near_idx] + alpha * c_vel1[near_idx]
+
+    for q in range(19):
+        w_q = d_f.weights[q]
+        e_q = wp.vec3(d_f.directions[q])
+        g_eq_f = _eq_dev_rho(e_q, rho, drho, u, w_q)
+        g_out = g_eq_f
+        if near_idx >= 0:
+            g_c_q = a0 * float(c_f0[q * c_count + near_idx]) + alpha * float(c_f1[q * c_count + near_idx])
+            g_neq = g_c_q - _eq_dev_rho(e_q, r_n, r_n - 1.0, u_n, w_q)
+            g_out = g_eq_f + scale_c2f * g_neq
+        f_f[q * f_count + i_f] = wp.float16(wp.clamp(g_out, -0.999 * w_q, 2.0 * w_q))
+
+
+@wp.kernel(enable_backward=False)
+def fine_to_coarse_thermal(
+    d_c: Domain, d_f: Domain,
+    geom_c: Geometry, geom_f: Geometry, db: Substance,
+    off_x: int, off_y: int, off_z: int,
+    restrict_ids: wp.array(dtype=int),
+    f_f: wp.array(dtype=wp.float16),
+    f_vel: wp.array(dtype=wp.vec3),
+    f_rho: wp.array(dtype=float),
+    f_gas: wp.array(dtype=wp.vec4),
+    f_emission: wp.array(dtype=float),
+    f_power: wp.array(dtype=float),
+    f_solid: wp.array(dtype=wp.float64),
+    c_f: wp.array(dtype=wp.float16),
+    c_vel: wp.array(dtype=wp.vec3),
+    c_rho: wp.array(dtype=float),
+    c_gas: wp.array(dtype=wp.vec4),
+    c_gas_props: wp.array(dtype=wp.vec3),
+    c_emission: wp.array(dtype=float),
+    c_power: wp.array(dtype=float),
+    c_solid: wp.array(dtype=wp.float64),
+    c_solid_props: wp.array(dtype=wp.vec3),
+):
+    i_c = restrict_ids[wp.tid()]
+    cnx = d_c.n[0]; cny = d_c.n[1]
+    fnx = d_f.n[0]; fny = d_f.n[1]
+    f_count = f_rho.shape[0]
+    c_count = c_rho.shape[0]
+
+    xc = i_c % cnx
+    yc = (i_c // cnx) % cny
+    zc = i_c // (cnx * cny)
+
+    bx = 2 * (xc - off_x)
+    by = 2 * (yc - off_y)
+    bz = 2 * (zc - off_z)
+
+    cp = geom_c.porosity[i_c]
+    cm = geom_c.material[i_c]
+
+    if cp > 0.0:
+        n_fl = int(0)
+        rho_sum = float(0.0)
+        u_sum = wp.vec3(0.0)
+        g_sum = wp.vec4(0.0)
+        em_sum = float(0.0)
+        pw_sum = float(0.0)
+        for dz in range(2):
+            for dy in range(2):
+                for dx in range(2):
+                    jf = ((bz + dz) * fny + (by + dy)) * fnx + (bx + dx)
+                    if geom_f.porosity[jf] > 0.0:
+                        n_fl += 1
+                        rho_sum += f_rho[jf]
+                        u_sum += f_vel[jf]
+                        g_sum += f_gas[jf]
+                        em_sum += f_emission[jf]
+                        pw_sum += f_power[jf]
+        if n_fl > 0:
+            inv_n = 1.0 / float(n_fl)
+            rho_avg = wp.clamp(rho_sum * inv_n, 0.85, 1.15)
+            drho_avg = rho_avg - 1.0
+            u_avg = u_sum * inv_n
+            gas_avg = g_sum * inv_n
+            gas_avg = wp.vec4(gas_avg[0], wp.max(gas_avg[1], 0.0), wp.max(gas_avg[2], 0.0), wp.max(gas_avg[3], 0.0))
+            c_vel[i_c] = u_avg
+            c_rho[i_c] = rho_avg
+            c_gas[i_c] = gas_avg
+            gp = properties(0, gas_avg[0], db)
+            c_gas_props[i_c] = gp
+            c_emission[i_c] = em_sum * inv_n
+            c_power[i_c] = pw_sum * inv_n
+
+            nu = viscosity(gp[0], d_c.air)
+            tau_c = 0.5 + 3.0 * nu * d_c.dt / (d_c.dx * d_c.dx)
+            tau_f = 0.5 + 3.0 * nu * d_f.dt / (d_f.dx * d_f.dx)
+            scale_f2c = wp.clamp((2.0 * tau_c) / tau_f, 0.0, 1.5)
+
+            for q in range(19):
+                fq_sum = float(0.0)
+                q_off = q * f_count
+                for dz in range(2):
+                    for dy in range(2):
+                        for dx in range(2):
+                            jf = ((bz + dz) * fny + (by + dy)) * fnx + (bx + dx)
+                            if geom_f.porosity[jf] > 0.0:
+                                fq_sum += float(f_f[q_off + jf])
+                g_avg = fq_sum * inv_n
+                w_q = d_c.weights[q]
+                e_q = wp.vec3(d_c.directions[q])
+                g_eq_c = _eq_dev_rho(e_q, rho_avg, drho_avg, u_avg, w_q)
+                g_out = g_eq_c + scale_f2c * (g_avg - g_eq_c)
+                c_f[q * c_count + i_c] = wp.float16(wp.clamp(g_out, -0.999 * w_q, 2.0 * w_q))
+
+    if cp < 1.0:
+        w_sol = float(0.0)
+        h_sol = wp.float64(0.0)
+        for dz in range(2):
+            for dy in range(2):
+                for dx in range(2):
+                    jf = ((bz + dz) * fny + (by + dy)) * fnx + (bx + dx)
+                    fp = geom_f.porosity[jf]
+                    if fp < 1.0 and geom_f.material[jf] == cm:
+                        ws = 1.0 - fp
+                        w_sol += ws
+                        h_sol = h_sol + wp.float64(ws) * f_solid[jf]
+        if w_sol > 1.0e-6:
+            h_avg = h_sol / wp.float64(w_sol)
+            c_solid[i_c] = h_avg
+            c_solid_props[i_c] = properties(cm, float(h_avg), db)
+
+
+@wp.kernel(enable_backward=False)
+def check_fine_thermal_finite(
+    vel: wp.array(dtype=wp.vec3), rho: wp.array(dtype=float),
+    gas: wp.array(dtype=wp.vec4), gas_props: wp.array(dtype=wp.vec3),
+    bad: wp.array(dtype=int),
+):
+    i = wp.tid()
+    v = vel[i]; r = rho[i]; g = gas[i]; gp = gas_props[i]
+    if not (wp.isfinite(v[0]) and wp.isfinite(v[1]) and wp.isfinite(v[2])
+            and wp.isfinite(r) and r > 0.0
+            and wp.isfinite(g[0]) and wp.isfinite(g[1]) and wp.isfinite(g[2]) and wp.isfinite(g[3])
+            and wp.isfinite(gp[0]) and gp[0] > 0.0):
+        bad[0] = 1
+
 @wp.kernel
 def temperatures(geom: Geometry, db: Substance, s: Fields):
     i = wp.tid()
@@ -696,12 +933,12 @@ def exchange(d: Domain, geom: Geometry, db: Substance, s: Fields, updated: wp.ar
     pos = coord(i, d.n)
     g = s.gas[i]
     fluid = s.gas_props[i]
-    body = s.solid_props[i]
+    body = s.solid_props[i] if p < 1.0 else wp.vec3(0.0)
     m = geom.material[i]
     ambient = wp.vec4(0.0, d.air[2], 0.0, 0.0)
     diff = d.dt / (d.dx * d.dx)
     gas_heat = float(0.0)
-    solid_heat = s.radiation[i] * d.dt
+    solid_heat = (s.radiation[i] * d.dt) if p < 1.0 else float(0.0)
     incoming = wp.vec4(0.0)
     weight = float(0.0)
     for q in range(1, 7):
@@ -771,18 +1008,21 @@ def exchange(d: Domain, geom: Geometry, db: Substance, s: Fields, updated: wp.ar
         g[2] -= flame
         g[0] += flame * d.energy
         g[3] = (g[3] + d.aerosol[0] * flame) * wp.exp(-activation * g[1] * d.aerosol[1] * d.dt)
-        s.burned[i] = s.burned[i] + wp.float64((flame + released) * p)
-        s.power[i] = (flame + released) * p * d.energy / d.dt
+        burn_tot = (flame + released) * p
+        if burn_tot > 0.0:
+            s.burned[i] = s.burned[i] + wp.float64(burn_tot)
+        s.power[i] = burn_tot * d.energy / d.dt
         s.emission[i] = flame * p * d.energy / d.dt
+        s.gas_props[i] = properties(0, g[0], db)
     else:
         g = ambient
         s.power[i] = 0.0
         s.emission[i] = 0.0
     if p < 1.0:
-        s.solid[i] = s.solid[i] + wp.float64(solid_heat / (1.0 - p))
+        new_solid = s.solid[i] + wp.float64(solid_heat / (1.0 - p))
+        s.solid[i] = new_solid
+        s.solid_props[i] = properties(m, float(new_solid), db)
     updated[i] = g
-    s.gas_props[i] = properties(0, g[0], db)
-    s.solid_props[i] = properties(geom.material[i], float(s.solid[i]), db)
 
 def lattice(config: Config, grid: Grid, keys: tuple[XYZ, ...], items: tuple[Item, ...],
             thermal_active: bool = True, ground_enabled: bool = True) -> tuple[Domain, int]:
@@ -862,11 +1102,11 @@ class Solver:
         self.ready = (wp.Event(), wp.Event())
         wp.launch(publish_state, n, [s.velocity, s.gas, s.gas_props, s.density, s.solid_props,
                   s.emission, s.power, s.fuel, s.burned, s.radiation, self.published, self._bad])
-        self.fine_grid = fine_grid if (fine_grid is not None and not self.thermal_active) else None
+        self.fine_grid = fine_grid if (fine_grid is not None) else None
         self.fine_offset = fine_offset if self.fine_grid is not None else None
         self.old_rho = wp.ones(n, dtype=float) if self.fine_grid is not None else None
         self.fine_steps = 2 * self.steps if self.fine_grid is not None else 0
-        self.fine_geo = self.fine_d = self.fine_s = self.fine_f = self.fine_next_f = self.fine_old_u = None
+        self.fine_geo = self.fine_d = self.fine_s = self.fine_f = self.fine_next_f = self.fine_old_u = self.fine_next_gas = None
         self.fine_gusts = self._fine_wind_buf = None
         self._fine_active_np = None
         self.n_fine_interior = self.n_fine_boundary = self.n_fine_ghost = self.n_restrict_coarse = 0
@@ -894,8 +1134,23 @@ class Solver:
             fs.velocity = wp.zeros(nf, dtype=wp.vec3)
             self.fine_old_u = wp.empty_like(fs.velocity)
             fs.density = wp.ones(nf, dtype=float)
-            amb_k = float(config.ambient_c + K0)
-            fs.gas_props = wp.array(np.tile(np.array([amb_k, 0.025, 1006.0], np.float32), (nf, 1)), dtype=wp.vec3)
+            if self.thermal_active:
+                fgas = np.zeros((nf, 4), np.float32)
+                fgas[:, GAS_OXYGEN] = self.d.air[2]
+                fsolid = np.zeros(nf, np.float32)
+                prime_state(fgas, fsolid, self.fine_geo, scene)
+                fs.solid = wp.array(fsolid, dtype=wp.float64)
+                fs.fuel = wp.array(self.tables.capacity[self.fine_geo.mid], dtype=wp.float64)
+                fs.gas = wp.array(fgas, dtype=wp.vec4)
+                self.fine_next_gas = wp.empty_like(fs.gas)
+                fs.gas_props = wp.empty(nf, dtype=wp.vec3)
+                fs.solid_props = wp.empty_like(fs.gas_props)
+                fs.radiation, fs.vapor, fs.power, fs.emission = (wp.zeros(nf, dtype=float) for _ in range(4))
+                fs.burned = wp.zeros(nf, dtype=wp.float64)
+                wp.launch(temperatures, nf, [self.fine_geo.device, self.tables.device, fs])
+            else:
+                amb_k = float(config.ambient_c + K0)
+                fs.gas_props = wp.array(np.tile(np.array([amb_k, 0.025, 1006.0], np.float32), (nf, 1)), dtype=wp.vec3)
             wp.launch(initialize_flow, nf, [self.fine_d, self.fine_geo.device, wind, self.fine_f, fs.velocity])
             wp.copy(self.fine_old_u, fs.velocity)
             wp.copy(self.old_u, s.velocity)
@@ -991,7 +1246,7 @@ class Solver:
         rz0 = k0 + (1 if k0 > 0 else 0)
         rz1 = k1 - (1 if k1 < cnz else 0)
         if rx0 < rx1 and ry0 < ry1 and rz0 < rz1:
-            r_mask[rz0:rz1, ry0:ry1, rx0:rx1] = (c_p3[rz0:rz1, ry0:ry1, rx0:rx1] > 0.0)
+            r_mask[rz0:rz1, ry0:ry1, rx0:rx1] = True if self.thermal_active else (c_p3[rz0:rz1, ry0:ry1, rx0:rx1] > 0.0)
         res_np = np.flatnonzero(r_mask.ravel()).astype(np.int32)
 
         changed = (
@@ -1107,6 +1362,72 @@ class Solver:
                                       device="cuda:0", block_dim=block[flow_boundary])
                     if self.steps % 2:
                         wp.copy(pop[0], pop[1]); wp.copy(vel[0], vel[1])
+                elif self.fine_grid is not None:
+                    rhos = (s.density, self.old_rho)
+                    fg_dev, fs, nf = self.fine_geo.device, self.fine_s, self.fine_grid.count
+                    f_pop, f_vel, f_gas = (self.fine_f, self.fine_next_f), (fs.velocity, self.fine_old_u), (fs.gas, self.fine_next_gas)
+                    ox, oy, oz = self.fine_offset
+                    wp.launch(temperatures, n, [g, db, s], device="cuda:0", block_dim=block[temperatures])
+                    wp.launch(temperatures, nf, [fg_dev, db, fs], device="cuda:0", block_dim=block[temperatures])
+                    step = 0
+                    while step < self.steps:
+                        s.velocity, s.gas = vel[step % 2], gas[step % 2]
+                        fs.velocity, fs.gas = f_vel[0], f_gas[0]
+                        wp.launch(radiate, n, [self.d, g, db, s], device="cuda:0", block_dim=block[radiate])
+                        wp.launch(radiate, nf, [self.fine_d, fg_dev, db, fs], device="cuda:0", block_dim=block[radiate])
+                        end = min(self.steps, step + SUBSTEPS_PER_BATCH)
+                        while step < end:
+                            src, dst = step % 2, 1 - (step % 2)
+                            # 1. Advance coarse t -> t + dt_c
+                            s.velocity, s.density, s.gas = vel[dst], rhos[dst], gas[src]
+                            if self.n_interior > 0:
+                                wp.launch(flow_interior, self.n_interior, [self.d, s, self.interior_ids, pop[src], pop[dst]],
+                                          device="cuda:0", block_dim=256)
+                            if self.n_boundary > 0:
+                                wp.launch(flow_boundary, self.n_boundary, [self.d, g, db, s, self.boundary_ids, self.gusts[slot], step, pop[src], pop[dst], vel[src]],
+                                          device="cuda:0", block_dim=block[flow_boundary])
+                            if self.combustion_active:
+                                wp.launch(devolatilize, n, [self.d, g, db, s], device="cuda:0", block_dim=block[devolatilize])
+                            wp.launch(exchange, n, [self.d, g, db, s, gas[dst]], device="cuda:0", block_dim=block[exchange])
+                            s.gas = gas[dst]
+                            # 2. Advance fine 2 substeps
+                            for fsub, alpha in ((0, 0.0), (1, 0.5)):
+                                fsrc, fdst = fsub, 1 - fsub
+                                if self.n_fine_ghost > 0:
+                                    wp.launch(coarse_to_fine_thermal, self.n_fine_ghost,
+                                              [self.d, self.fine_d, g, db, vel[src], vel[dst], rhos[src], rhos[dst],
+                                               pop[src], pop[dst], gas[src], gas[dst], alpha, ox, oy, oz, self.fine_ghost_ids,
+                                               f_pop[fsrc], f_vel[fsrc], fs.density, f_gas[fsrc], fs.gas_props],
+                                              device="cuda:0", block_dim=256)
+                                fs.velocity, fs.gas = f_vel[fdst], f_gas[fsrc]
+                                if self.n_fine_interior > 0:
+                                    wp.launch(flow_interior, self.n_fine_interior, [self.fine_d, fs, self.fine_interior_ids, f_pop[fsrc], f_pop[fdst]],
+                                              device="cuda:0", block_dim=256)
+                                if self.n_fine_boundary > 0:
+                                    wp.launch(flow_boundary, self.n_fine_boundary, [self.fine_d, fg_dev, db, fs, self.fine_boundary_ids, self.fine_gusts[slot], 2 * step + fsub, f_pop[fsrc], f_pop[fdst], f_vel[fsrc]],
+                                              device="cuda:0", block_dim=block[flow_boundary])
+                                if self.combustion_active:
+                                    wp.launch(devolatilize, nf, [self.fine_d, fg_dev, db, fs], device="cuda:0", block_dim=block[devolatilize])
+                                wp.launch(exchange, nf, [self.fine_d, fg_dev, db, fs, f_gas[fdst]], device="cuda:0", block_dim=block[exchange])
+                                fs.gas = f_gas[fdst]
+                            # 3. Restrict fine -> interior coarse at t + dt_c
+                            if self.n_restrict_coarse > 0:
+                                wp.launch(fine_to_coarse_thermal, self.n_restrict_coarse,
+                                          [self.d, self.fine_d, g, fg_dev, db, ox, oy, oz, self.restrict_coarse_ids,
+                                           f_pop[0], f_vel[0], fs.density, f_gas[0], fs.emission, fs.power, fs.solid,
+                                           pop[dst], vel[dst], rhos[dst], gas[dst], s.gas_props, s.emission, s.power, s.solid, s.solid_props],
+                                          device="cuda:0", block_dim=256)
+                            step += 1
+                    if self.steps % 2:
+                        wp.copy(pop[0], pop[1]); wp.copy(vel[0], vel[1]); wp.copy(rhos[0], rhos[1]); wp.copy(gas[0], gas[1])
+                    if self.n_fine_ghost > 0:
+                        wp.launch(coarse_to_fine_thermal, self.n_fine_ghost,
+                                  [self.d, self.fine_d, g, db, vel[0], vel[0], rhos[0], rhos[0],
+                                   pop[0], pop[0], gas[0], gas[0], 1.0, ox, oy, oz, self.fine_ghost_ids,
+                                   f_pop[0], f_vel[0], fs.density, f_gas[0], fs.gas_props],
+                                  device="cuda:0", block_dim=256)
+                    s.density = rhos[0]
+                    fs.velocity, fs.gas = f_vel[0], f_gas[0]
                 else:
                     wp.launch(temperatures, n, [g, db, s], device="cuda:0", block_dim=block[temperatures])
                     step = 0
@@ -1200,7 +1521,11 @@ class Solver:
         wp.launch(publish_state, self.grid.count, [s.velocity, s.gas, s.gas_props, s.density, s.solid_props,
                   s.emission, s.power, s.fuel, s.burned, s.radiation, self.published, self._bad])
         if self.fine_grid is not None:
-            wp.launch(check_fine_finite, self.fine_grid.count, [self.fine_s.velocity, self.fine_s.density, self._bad])
+            if self.thermal_active:
+                wp.launch(check_fine_thermal_finite, self.fine_grid.count,
+                          [self.fine_s.velocity, self.fine_s.density, self.fine_s.gas, self.fine_s.gas_props, self._bad])
+            else:
+                wp.launch(check_fine_finite, self.fine_grid.count, [self.fine_s.velocity, self.fine_s.density, self._bad])
         if _p is not None:
             wp.synchronize(); _p.add_stage("snapshot_publish_gpu", time.perf_counter() - _t0)
             _t0 = time.perf_counter()
@@ -1265,6 +1590,48 @@ class Solver:
                 if self.n_interior > 0: wp.launch(flow_interior, self.n_interior, [self.d, s, self.interior_ids, pop[src], pop[dst]], device="cuda:0", block_dim=256)
                 if self.n_boundary > 0: wp.launch(flow_boundary, self.n_boundary, [self.d, g, db, s, self.boundary_ids, self.gusts[0], step, pop[src], pop[dst], vel[src]], device="cuda:0", block_dim=block[flow_boundary])
                 wp.synchronize(); totals["flow"] += time.perf_counter() - t0; counts["flow"] += 1
+        elif self.fine_grid is not None:
+            rhos, fg_dev, fs, nf = (s.density, self.old_rho), self.fine_geo.device, self.fine_s, self.fine_grid.count
+            f_pop, f_vel, f_gas = (self.fine_f, self.fine_next_f), (fs.velocity, self.fine_old_u), (fs.gas, self.fine_next_gas)
+            ox, oy, oz = self.fine_offset
+            _timed("temperatures", temperatures, n, [g, db, s], block[temperatures])
+            _timed("temperatures_fine", temperatures, nf, [fg_dev, db, fs], block[temperatures])
+            step = 0
+            while step < self.steps:
+                s.velocity, s.gas = vel[step % 2], gas[step % 2]
+                fs.velocity, fs.gas = f_vel[0], f_gas[0]
+                _timed("radiate", radiate, n, [self.d, g, db, s], block[radiate])
+                _timed("radiate_fine", radiate, nf, [self.fine_d, fg_dev, db, fs], block[radiate])
+                end = min(self.steps, step + SUBSTEPS_PER_BATCH)
+                while step < end:
+                    src, dst = step % 2, 1 - (step % 2)
+                    s.velocity, s.density, s.gas = vel[dst], rhos[dst], gas[src]
+                    dt_i = _timed("flow_interior", flow_interior, self.n_interior, [self.d, s, self.interior_ids, pop[src], pop[dst]])
+                    dt_b = _timed("flow_boundary", flow_boundary, self.n_boundary, [self.d, g, db, s, self.boundary_ids, self.gusts[0], step, pop[src], pop[dst], vel[src]], block[flow_boundary])
+                    totals["flow"] += dt_i + dt_b; counts["flow"] += 1
+                    if self.combustion_active:
+                        _timed("devolatilize", devolatilize, n, [self.d, g, db, s], block[devolatilize])
+                    _timed("exchange", exchange, n, [self.d, g, db, s, gas[dst]], block[exchange])
+                    s.gas = gas[dst]
+                    for fsub, alpha in ((0, 0.0), (1, 0.5)):
+                        fsrc, fdst = fsub, 1 - fsub
+                        _timed("coarse_to_fine", coarse_to_fine_thermal, self.n_fine_ghost,
+                               [self.d, self.fine_d, g, db, vel[src], vel[dst], rhos[src], rhos[dst],
+                                pop[src], pop[dst], gas[src], gas[dst], alpha, ox, oy, oz, self.fine_ghost_ids,
+                                f_pop[fsrc], f_vel[fsrc], fs.density, f_gas[fsrc], fs.gas_props])
+                        fs.velocity, fs.gas = f_vel[fdst], f_gas[fsrc]
+                        _timed("flow_fine_interior", flow_interior, self.n_fine_interior, [self.fine_d, fs, self.fine_interior_ids, f_pop[fsrc], f_pop[fdst]])
+                        _timed("flow_fine_boundary", flow_boundary, self.n_fine_boundary, [self.fine_d, fg_dev, db, fs, self.fine_boundary_ids, self.fine_gusts[0], 2 * step + fsub, f_pop[fsrc], f_pop[fdst], f_vel[fsrc]], block[flow_boundary])
+                        if self.combustion_active:
+                            _timed("devolatilize_fine", devolatilize, nf, [self.fine_d, fg_dev, db, fs], block[devolatilize])
+                        _timed("exchange_fine", exchange, nf, [self.fine_d, fg_dev, db, fs, f_gas[fdst]], block[exchange])
+                        fs.gas = f_gas[fdst]
+                    _timed("fine_to_coarse", fine_to_coarse_thermal, self.n_restrict_coarse,
+                           [self.d, self.fine_d, g, fg_dev, db, ox, oy, oz, self.restrict_coarse_ids,
+                            f_pop[0], f_vel[0], fs.density, f_gas[0], fs.emission, fs.power, fs.solid,
+                            pop[dst], vel[dst], rhos[dst], gas[dst], s.gas_props, s.emission, s.power, s.solid, s.solid_props])
+                    step += 1
+            s.density, fs.velocity, fs.gas = rhos[0], f_vel[0], f_gas[0]
         else:
             _timed("temperatures", temperatures, n, [g, db, s], block[temperatures])
             step = 0
@@ -1748,16 +2115,60 @@ def _interp_color_ramp(val: float, stops: wp.array(dtype=float), colors: wp.arra
     return colors[n_stops - 1]
 
 @wp.kernel(enable_backward=False)
+def _extract_fine_signals(
+    f_mat: wp.array(dtype=int),
+    f_gas: wp.array(dtype=wp.vec4),
+    f_gas_props: wp.array(dtype=wp.vec3),
+    f_emission: wp.array(dtype=float),
+    t_amb: float, inv_ox_med: float, vap_med: float,
+    out_air: wp.array(dtype=wp.int8),
+    out_heat: wp.array(dtype=float),
+    out_spent: wp.array(dtype=float),
+    out_vapor: wp.array(dtype=float),
+    out_fuel: wp.array(dtype=float),
+    out_flame: wp.array(dtype=float),
+):
+    i = wp.tid()
+    out_air[i] = wp.int8(1) if f_mat[i] == 0 else wp.int8(0)
+    g = f_gas[i]
+    out_heat[i] = wp.max(f_gas_props[i][0] - t_amb, 0.0)
+    out_spent[i] = wp.clamp(1.0 - g[1] * inv_ox_med, 0.0, 1.0)
+    out_fuel[i] = wp.max(g[2], 0.0)
+    out_vapor[i] = wp.max(g[3] - vap_med, 0.0)
+    out_flame[i] = wp.max(f_emission[i], 0.0)
+
+
+@wp.func
+def _sample_nested_scalar(
+    c_arr: wp.array(dtype=float), cx: float, cy: float, cz: float, cnx: int, cny: int, cnz: int,
+    f_arr: wp.array(dtype=float), fx_i: float, fy_i: float, fz_i: float, fnx: int, fny: int, fnz: int,
+    w_fine: float,
+) -> float:
+    if w_fine <= 0.001:
+        return _sample_scalar_trilinear(c_arr, cx, cy, cz, cnx, cny, cnz)
+    if w_fine >= 0.999:
+        return _sample_scalar_trilinear(f_arr, fx_i, fy_i, fz_i, fnx, fny, fnz)
+    cv = _sample_scalar_trilinear(c_arr, cx, cy, cz, cnx, cny, cnz)
+    fv = _sample_scalar_trilinear(f_arr, fx_i, fy_i, fz_i, fnx, fny, fnz)
+    return (1.0 - w_fine) * cv + w_fine * fv
+
+
+@wp.kernel(enable_backward=False)
 def _air_look_kernel(
     ox: int, oy: int, oz: int, pad: int, factor: int,
     cnx: int, cny: int, cnz: int, tnx: int, tny: int, tnz: int,
     ground_enabled: int, air_floor: float,
     has_heat: int, has_spent: int, has_vapor: int, has_fuel: int, has_flame: int,
     has_comb: int, has_tracer: int, write_glow: int,
+    has_fine_comb: int, fnx: int, fny: int, fnz: int, off_x: int, off_y: int, off_z: int,
     opacity: float, tf: float, smoke_rgb: wp.vec3,
     heat_arr: wp.array(dtype=float), spent_arr: wp.array(dtype=float),
     vapor_arr: wp.array(dtype=float), fuel_arr: wp.array(dtype=float),
-    flame_arr: wp.array(dtype=float), tracer_arr: wp.array(dtype=float),
+    flame_arr: wp.array(dtype=float),
+    f_heat_arr: wp.array(dtype=float), f_spent_arr: wp.array(dtype=float),
+    f_vapor_arr: wp.array(dtype=float), f_fuel_arr: wp.array(dtype=float),
+    f_flame_arr: wp.array(dtype=float),
+    tracer_arr: wp.array(dtype=float),
     heat_stops: wp.array(dtype=float), heat_colors: wp.array(dtype=wp.vec3), n_hstops: int,
     out_density: wp.array(dtype=float),
     out_color: wp.array(dtype=wp.vec3),
@@ -1794,6 +2205,25 @@ def _air_look_kernel(
     cy = (float(uy) + 0.5) * inv_f - 0.5
     cz = (float(uz) + 0.5) * inv_f - 0.5
 
+    w_fine = float(0.0)
+    fx_i = float(0.0)
+    fy_i = float(0.0)
+    fz_i = float(0.0)
+    if has_fine_comb != 0:
+        fx_i = 2.0 * (cx + 0.5 - float(off_x)) - 0.5
+        fy_i = 2.0 * (cy + 0.5 - float(off_y)) - 0.5
+        fz_i = 2.0 * (cz + 0.5 - float(off_z)) - 0.5
+        if (fx_i >= 0.0 and fx_i <= float(fnx - 1) and
+            fy_i >= 0.0 and fy_i <= float(fny - 1) and
+            fz_i >= 0.0 and fz_i <= float(fnz - 1)):
+            wx_lo = _smoothstep(0.5, 2.5, fx_i) if off_x > 0 else 1.0
+            wx_hi = (1.0 - _smoothstep(float(fnx) - 3.5, float(fnx) - 1.5, fx_i)) if (off_x + fnx // 2 < cnx) else 1.0
+            wy_lo = _smoothstep(0.5, 2.5, fy_i) if off_y > 0 else 1.0
+            wy_hi = (1.0 - _smoothstep(float(fny) - 3.5, float(fny) - 1.5, fy_i)) if (off_y + fny // 2 < cny) else 1.0
+            wz_lo = _smoothstep(0.5, 2.5, fz_i) if off_z > 0 else 1.0
+            wz_hi = (1.0 - _smoothstep(float(fnz) - 3.5, float(fnz) - 1.5, fz_i)) if (off_z + fnz // 2 < cnz) else 1.0
+            w_fine = wx_lo * wx_hi * wy_lo * wy_hi * wz_lo * wz_hi
+
     heat_v = float(0.0)
     incand = float(0.0)
     fire_v = float(0.0)
@@ -1802,23 +2232,23 @@ def _air_look_kernel(
 
     if has_comb != 0:
         if has_heat != 0:
-            heat_v = _sample_scalar_trilinear(heat_arr, cx, cy, cz, cnx, cny, cnz)
+            heat_v = _sample_nested_scalar(heat_arr, cx, cy, cz, cnx, cny, cnz, f_heat_arr, fx_i, fy_i, fz_i, fnx, fny, fnz, w_fine)
             incand = wp.clamp((heat_v - 380.0) / 720.0, 0.0, 1.0)
         if has_flame != 0:
-            fl_v = _sample_scalar_trilinear(flame_arr, cx, cy, cz, cnx, cny, cnz)
+            fl_v = _sample_nested_scalar(flame_arr, cx, cy, cz, cnx, cny, cnz, f_flame_arr, fx_i, fy_i, fz_i, fnx, fny, fnz, w_fine)
             fire_v = 1.0 - wp.exp(-fl_v / 1.8e4)
         if has_spent != 0:
-            sp_v = wp.clamp(_sample_scalar_trilinear(spent_arr, cx, cy, cz, cnx, cny, cnz), 0.0, 1.0)
+            sp_v = wp.clamp(_sample_nested_scalar(spent_arr, cx, cy, cz, cnx, cny, cnz, f_spent_arr, fx_i, fy_i, fz_i, fnx, fny, fnz, w_fine), 0.0, 1.0)
             p_soot = 6.5 * (1.0 - wp.exp(-sp_v / 0.12))
             comb_d = comb_d + p_soot
             col_acc = col_acc + wp.vec3(0.09, 0.09, 0.10) * p_soot
         if has_vapor != 0:
-            vp_v = _sample_scalar_trilinear(vapor_arr, cx, cy, cz, cnx, cny, cnz)
+            vp_v = _sample_nested_scalar(vapor_arr, cx, cy, cz, cnx, cny, cnz, f_vapor_arr, fx_i, fy_i, fz_i, fnx, fny, fnz, w_fine)
             p_vap = 2.6 * (1.0 - wp.exp(-vp_v / 0.004))
             comb_d = comb_d + p_vap
             col_acc = col_acc + wp.vec3(0.92, 0.94, 0.96) * p_vap
         if has_fuel != 0:
-            fu_v = _sample_scalar_trilinear(fuel_arr, cx, cy, cz, cnx, cny, cnz)
+            fu_v = _sample_nested_scalar(fuel_arr, cx, cy, cz, cnx, cny, cnz, f_fuel_arr, fx_i, fy_i, fz_i, fnx, fny, fnz, w_fine)
             p_fuel = 1.6 * (1.0 - wp.exp(-fu_v / 0.004))
             comb_d = comb_d + p_fuel
             col_acc = col_acc + wp.vec3(0.26, 0.20, 0.14) * p_fuel
@@ -1864,11 +2294,15 @@ class AirLookGPU:
     def __init__(self):
         self._out_n = 0
         self._coarse_n = 0
+        self._fine_n = 0
         self._dummy = wp.zeros(1, dtype=float, device="cuda:0")
         self._active = wp.zeros(1, dtype=int, device="cuda:0")
         self._density = self._color = self._glow = None
         self._air = self._c_buf0 = self._c_buf1 = self._c_k0 = self._c_k1 = None
         self._sig_bufs: dict[str, wp.array] = {}
+        self._f_air = self._f_buf0 = self._f_buf1 = self._f_k0 = self._f_k1 = None
+        self._f_raw_bufs: dict[str, wp.array] = {}
+        self._f_sig_bufs: dict[str, wp.array] = {}
         self._hstops_key = None
         self._hstops = self._hcolors = None
 
@@ -1891,6 +2325,17 @@ class AirLookGPU:
             self._c_k1 = wp.empty(n, dtype=float, device="cuda:0")
             self._sig_bufs = {k: wp.empty(n, dtype=float, device="cuda:0") for k in ("heat", "spent", "vapor", "fuel", "flame")}
 
+    def _ensure_fine(self, n: int):
+        if n != self._fine_n:
+            self._fine_n = n
+            self._f_air = wp.empty(n, dtype=wp.int8, device="cuda:0")
+            self._f_buf0 = wp.empty(n, dtype=float, device="cuda:0")
+            self._f_buf1 = wp.empty(n, dtype=float, device="cuda:0")
+            self._f_k0 = wp.empty(n, dtype=float, device="cuda:0")
+            self._f_k1 = wp.empty(n, dtype=float, device="cuda:0")
+            self._f_raw_bufs = {k: wp.empty(n, dtype=float, device="cuda:0") for k in ("heat", "spent", "vapor", "fuel", "flame")}
+            self._f_sig_bufs = {k: wp.empty(n, dtype=float, device="cuda:0") for k in ("heat", "spent", "vapor", "fuel", "flame")}
+
     def _into_solids_device(self, key: str, arr_np: np.ndarray, nx: int, ny: int, nz: int, reach: int) -> wp.array:
         n = nx * ny * nz
         src = wp.array(np.ascontiguousarray(arr_np, dtype=np.float32).ravel(), dtype=float, device="cuda:0")
@@ -1901,6 +2346,19 @@ class AirLookGPU:
             v0, v1 = v1, v0
             k0, k1 = k1, k0
         dst = self._sig_bufs[key]
+        wp.copy(dst, v0)
+        return dst
+
+    def _into_solids_fine_gpu(self, key: str, fnx: int, fny: int, fnz: int, reach: int) -> wp.array:
+        n = fnx * fny * fnz
+        src = self._f_raw_bufs[key]
+        v0, k0, v1, k1 = self._f_buf0, self._f_k0, self._f_buf1, self._f_k1
+        wp.launch(_into_solids_init, n, [src, self._f_air, v0, k0], device="cuda:0")
+        for _ in range(reach):
+            wp.launch(_into_solids_step, n, [v0, k0, v1, k1, fnx, fny, fnz], device="cuda:0")
+            v0, v1 = v1, v0
+            k0, k1 = k1, k0
+        dst = self._f_sig_bufs[key]
         wp.copy(dst, v0)
         return dst
 
@@ -1917,6 +2375,9 @@ class AirLookGPU:
         thermal_on = (solver is None) or bool(getattr(solver, "thermal_active", True))
         has_heat = has_spent = has_vapor = has_fuel = has_flame = 0
         heat_arr = spent_arr = vapor_arr = fuel_arr = flame_arr = self._dummy
+        has_fine_comb = 0
+        fnx = fny = fnz = off_x = off_y = off_z = 0
+        f_heat_arr = f_spent_arr = f_vapor_arr = f_fuel_arr = f_flame_arr = self._dummy
 
         if thermal_on:
             cshape = (cnz, cny, cnx)
@@ -1925,6 +2386,8 @@ class AirLookGPU:
             gas = np.asarray(data["gas"], np.float32)
             t_arr = np.asarray(data["temperature"], np.float32)
             t_amb = np.float32(ambient_c + K0)
+            ox_med = 1.0
+            vap_med = 0.0
             raw_sigs: dict[str, np.ndarray] = {}
             if float(t_arr.max()) > float(t_amb):
                 h = np.maximum(t_arr.reshape(cshape) - t_amb, 0.0)
@@ -1932,12 +2395,14 @@ class AirLookGPU:
             ox_g = gas[:, _domain.GAS_OXYGEN]
             if float(ox_g.max()) - float(ox_g.min()) > 1e-6:
                 ox3 = ox_g.reshape(cshape)
-                sp = np.clip(1.0 - ox3 / max(float(np.median(ox3[air_np])), 1e-4), 0.0, 1.0)
+                ox_med = max(float(np.median(ox3[air_np])), 1e-4)
+                sp = np.clip(1.0 - ox3 / ox_med, 0.0, 1.0)
                 if sp.any(): raw_sigs["spent"] = sp
             vap_g = gas[:, _domain.GAS_VAPOR]
             if float(vap_g.max()) > 0.0:
                 vap3 = vap_g.reshape(cshape)
-                vp = np.maximum(vap3 - float(np.median(vap3[air_np])), 0.0)
+                vap_med = float(np.median(vap3[air_np]))
+                vp = np.maximum(vap3 - vap_med, 0.0)
                 if vp.any(): raw_sigs["vapor"] = vp
             fuel_g = gas[:, _domain.GAS_FUEL]
             if float(fuel_g.max()) > 0.0:
@@ -1960,6 +2425,29 @@ class AirLookGPU:
                     fuel_arr = self._into_solids_device("fuel", raw_sigs["fuel"], cnx, cny, cnz, reach); has_fuel = 1
                 if "flame" in raw_sigs:
                     flame_arr = self._into_solids_device("flame", raw_sigs["flame"], cnx, cny, cnz, reach); has_flame = 1
+                fg = getattr(solver, "fine_grid", None) if solver is not None else None
+                if fg is not None and getattr(solver, "fine_s", None) is not None:
+                    fnx, fny, fnz = (int(v) for v in fg.shape)
+                    off_x, off_y, off_z = (int(v) for v in solver.fine_offset)
+                    fn = fnx * fny * fnz
+                    self._ensure_fine(fn)
+                    fs = solver.fine_s
+                    wp.launch(
+                        _extract_fine_signals, fn,
+                        [solver.fine_geo.device.material, fs.gas, fs.gas_props, fs.emission,
+                         float(t_amb), float(1.0 / ox_med), float(vap_med),
+                         self._f_air,
+                         self._f_raw_bufs["heat"], self._f_raw_bufs["spent"],
+                         self._f_raw_bufs["vapor"], self._f_raw_bufs["fuel"], self._f_raw_bufs["flame"]],
+                        device="cuda:0",
+                    )
+                    f_reach = max(1, reach)
+                    if has_heat: f_heat_arr = self._into_solids_fine_gpu("heat", fnx, fny, fnz, f_reach)
+                    if has_spent: f_spent_arr = self._into_solids_fine_gpu("spent", fnx, fny, fnz, f_reach)
+                    if has_vapor: f_vapor_arr = self._into_solids_fine_gpu("vapor", fnx, fny, fnz, f_reach)
+                    if has_fuel: f_fuel_arr = self._into_solids_fine_gpu("fuel", fnx, fny, fnz, f_reach)
+                    if has_flame: f_flame_arr = self._into_solids_fine_gpu("flame", fnx, fny, fnz, f_reach)
+                    has_fine_comb = 1
 
         has_comb = 1 if (has_heat or has_spent or has_vapor or has_fuel or has_flame) else 0
         write_glow = 1 if (has_heat or has_flame) else 0
@@ -1994,8 +2482,11 @@ class AirLookGPU:
              1 if ground_enabled else 0, float(vis["air_floor"]),
              has_heat, has_spent, has_vapor, has_fuel, has_flame,
              has_comb, has_tracer, write_glow,
+             has_fine_comb, fnx, fny, fnz, off_x, off_y, off_z,
              opacity, float(vis.get("tracer_floor", 0.015)), wp.vec3(*smoke_rgb),
-             heat_arr, spent_arr, vapor_arr, fuel_arr, flame_arr, tracer_arr,
+             heat_arr, spent_arr, vapor_arr, fuel_arr, flame_arr,
+             f_heat_arr, f_spent_arr, f_vapor_arr, f_fuel_arr, f_flame_arr,
+             tracer_arr,
              self._hstops, self._hcolors, len(vis["heat_stops"]),
              self._density, self._color, glow_arg, self._active],
             device="cuda:0",

@@ -426,6 +426,7 @@ class Grid:
 def domain_margins(
     b_lo: np.ndarray, b_hi: np.ndarray, wind_vec: np.ndarray,
     dx_outer: float, sink_mm: float, thermal_active: bool,
+    nested: bool = False,
 ) -> tuple[float, float, float, float, float, float]:
     span = b_hi - b_lo
     l_wake = float(np.clip(max(float(span[2]), 0.45 * float(min(span[0], span[1]))), 400.0, 2200.0))
@@ -453,8 +454,11 @@ def domain_margins(
         return int(np.maximum(hi - lo, 1).prod())
 
     n_subj = int(np.maximum(np.ceil(span / dx_outer), 1).prod())
-    budget = (max(620_000, min(950_000, int(3.2 * n_subj))) if thermal_active
-              else max(550_000, min(1_150_000, int(2.6 * n_subj))))
+    if thermal_active:
+        budget = (max(180_000, min(580_000, int(3.0 * n_subj))) if nested
+                  else max(620_000, min(950_000, int(3.2 * n_subj))))
+    else:
+        budget = max(550_000, min(1_150_000, int(2.6 * n_subj)))
     if _count(m_des) <= budget:
         m_use = m_des
     elif _count(m_min) >= budget:
@@ -478,49 +482,88 @@ def plan_nested_grids(
     wind_keys: tuple[XYZ, ...] = (),
 ) -> tuple[Grid, Grid | None, tuple[int, int, int] | None]:
     dx_f = float(config.cell_mm)
-    dx_c = 2.0 * dx_f
-    use_nested = bool(items) and allow_refine and not thermal_active
+    use_nested = bool(items) and allow_refine
     b_lo, b_hi = subject_bounds(items, local_bounds)
     w0 = wind_at(wind_keys, 0.)
     depth_u = (min(full_depth_mm, max(300., 4. * dx_f)) if thermal_active else min(full_depth_mm, 2. * dx_f)) if ground_enabled else 0.
-    depth_c = min(full_depth_mm, 2.0 * dx_c) if ground_enabled else 0.0
-    ext_margin = domain_margins(b_lo, b_hi, w0, dx_c if use_nested else dx_f,
-                                depth_c if use_nested else depth_u, thermal_active) if items else margin
-    uniform = Grid.around(items, config, local_bounds, ext_margin, depth_u)
+    ext_u = domain_margins(b_lo, b_hi, w0, dx_f, depth_u, thermal_active, nested=False) if items else margin
+    uniform = Grid.around(items, config, local_bounds, ext_u, depth_u)
     if not use_nested:
         return uniform, None, None
-    coarse_cfg = replace(config, cell_mm=dx_c)
-    coarse = Grid.around(items, coarse_cfg, local_bounds, ext_margin, depth_c)
-    cnx, cny, cnz = (int(v) for v in coarse.shape)
+
     span = b_hi - b_lo
-    pad_xy = max(2.0 * dx_c, 0.08 * float(min(span[0], span[1])))
-    pad_top = max(2.0 * dx_c, 0.15 * float(span[2]))
-    pad_bot = dx_c
     w_xy = np.array((float(w0[0]), float(w0[1])), float)
     w_spd = float(np.linalg.norm(w_xy))
     l_wake = float(np.clip(max(float(span[2]), 0.45 * float(min(span[0], span[1]))), 400.0, 2200.0))
-    pad_dn = min(0.35 * l_wake, 400.0) if w_spd > 0.05 else 0.0
     wx, wy = (float(w_xy[0] / w_spd), float(w_xy[1] / w_spd)) if w_spd > 0.05 else (0.0, 0.0)
+    fine_budget = 1_800_000 if thermal_active else 1_600_000
 
-    i0 = max(1, int(math.floor((float(b_lo[0]) - pad_xy - pad_dn * max(0.0, -wx) - float(coarse.low[0])) / dx_c)))
-    i1 = min(cnx - 1, int(math.ceil((float(b_hi[0]) + pad_xy + pad_dn * max(0.0, wx) - float(coarse.low[0])) / dx_c)))
-    j0 = max(1, int(math.floor((float(b_lo[1]) - pad_xy - pad_dn * max(0.0, -wy) - float(coarse.low[1])) / dx_c)))
-    j1 = min(cny - 1, int(math.ceil((float(b_hi[1]) + pad_xy + pad_dn * max(0.0, wy) - float(coarse.low[1])) / dx_c)))
-    k0_raw = int(math.floor((float(b_lo[2]) - pad_bot - float(coarse.low[2])) / dx_c))
-    k0 = 0 if k0_raw <= 0 else max(1, k0_raw)
-    k1 = min(cnz - 1, int(math.ceil((float(b_hi[2]) + pad_top - float(coarse.low[2])) / dx_c)))
+    def _build_pair(dx_f_cur: float, pad_scale: float):
+        dx_c_cur = 2.0 * dx_f_cur
+        depth_c = (
+            (min(full_depth_mm, max(300.0, 3.0 * dx_c_cur)) if thermal_active else min(full_depth_mm, 2.0 * dx_c_cur))
+            if ground_enabled else 0.0
+        )
+        ext_c = domain_margins(b_lo, b_hi, w0, dx_c_cur, depth_c, thermal_active, nested=True)
+        coarse_cfg = replace(config, cell_mm=dx_c_cur)
+        coarse = Grid.around(items, coarse_cfg, local_bounds, ext_c, depth_c)
+        cnx, cny, cnz = (int(v) for v in coarse.shape)
+        pad_xy_full = max(2.0 * dx_c_cur, 0.08 * float(min(span[0], span[1])))
+        pad_top_full = max(2.0 * dx_c_cur, 0.15 * float(span[2]))
+        pad_dn_full = min(0.35 * l_wake, 400.0) if w_spd > 0.05 else 0.0
+        pad_xy = dx_c_cur + pad_scale * (pad_xy_full - dx_c_cur)
+        pad_top = dx_c_cur + pad_scale * (pad_top_full - dx_c_cur)
+        pad_dn = (pad_scale * pad_dn_full) if w_spd > 0.05 else 0.0
+        pad_bot = dx_c_cur
 
-    if (i1 - i0) < 4 or (j1 - j0) < 4 or (k1 - k0) < 3:
+        i0 = max(1, int(math.floor((float(b_lo[0]) - pad_xy - pad_dn * max(0.0, -wx) - float(coarse.low[0])) / dx_c_cur)))
+        i1 = min(cnx - 1, int(math.ceil((float(b_hi[0]) + pad_xy + pad_dn * max(0.0, wx) - float(coarse.low[0])) / dx_c_cur)))
+        j0 = max(1, int(math.floor((float(b_lo[1]) - pad_xy - pad_dn * max(0.0, -wy) - float(coarse.low[1])) / dx_c_cur)))
+        j1 = min(cny - 1, int(math.ceil((float(b_hi[1]) + pad_xy + pad_dn * max(0.0, wy) - float(coarse.low[1])) / dx_c_cur)))
+        k0_raw = int(math.floor((float(b_lo[2]) - pad_bot - float(coarse.low[2])) / dx_c_cur))
+        k0 = 0 if k0_raw <= 0 else max(1, k0_raw)
+        k1 = min(cnz - 1, int(math.ceil((float(b_hi[2]) + pad_top - float(coarse.low[2])) / dx_c_cur)))
+        if (i1 - i0) < 4 or (j1 - j0) < 4 or (k1 - k0) < 3:
+            return coarse, None, None
+        fine_low = coarse.low + np.array([i0, j0, k0], float) * dx_c_cur
+        fine_shape = np.array([(i1 - i0) * 2, (j1 - j0) * 2, (k1 - k0) * 2], dtype=int)
+        return coarse, Grid(fine_low, fine_shape, dx_f_cur), (i0, j0, k0)
+
+    coarse, fine, offset = _build_pair(dx_f, 1.0)
+    if fine is None:
         return uniform, None, None
-    fine_low = coarse.low + np.array([i0, j0, k0], float) * dx_c
-    fine_shape = np.array([(i1 - i0) * 2, (j1 - j0) * 2, (k1 - k0) * 2], dtype=int)
-    fine = Grid(fine_low, fine_shape, dx_f)
+
+    stepped_up = False
+    if fine.count > fine_budget:
+        c_tight, f_tight, off_tight = _build_pair(dx_f, 0.0)
+        if f_tight is not None and f_tight.count <= fine_budget:
+            lo, hi = 0.0, 1.0
+            coarse, fine, offset = c_tight, f_tight, off_tight
+            for _ in range(10):
+                mid = 0.5 * (lo + hi)
+                c_m, f_m, off_m = _build_pair(dx_f, mid)
+                if f_m is not None and f_m.count <= fine_budget:
+                    lo = mid
+                    coarse, fine, offset = c_m, f_m, off_m
+                else:
+                    hi = mid
+        elif f_tight is not None:
+            est = dx_f * ((f_tight.count / float(fine_budget)) ** (1.0 / 3.0))
+            cand = max(dx_f + 5.0, float(math.ceil(est / 5.0) * 5.0))
+            while cand <= 200.0:
+                c_s, f_s, off_s = _build_pair(cand, 0.0)
+                if f_s is not None and f_s.count <= fine_budget:
+                    coarse, fine, offset = c_s, f_s, off_s
+                    stepped_up = True
+                    break
+                cand += 5.0
 
     n_u, n_c, n_f = uniform.count, coarse.count, fine.count
-    fine_vol_frac = n_f / max(n_u, 1)
-    work_ratio = (n_c + 2 * n_f) / max(2 * n_u, 1)
-    if (fine_vol_frac < 0.60 and work_ratio < 0.68) or (n_u > 1_800_000 and fine_vol_frac < 0.75):
-        return coarse, fine, (i0, j0, k0)
+    n_u_equiv = max(n_u, 8 * n_c)
+    fine_vol_frac = n_f / max(n_u_equiv, 1)
+    work_ratio = (n_c + 2 * n_f) / max(2 * n_u_equiv, 1)
+    if stepped_up or (fine_vol_frac < 0.60 and work_ratio < 0.68) or (n_u_equiv > 1_800_000 and fine_vol_frac < 0.75):
+        return coarse, fine, offset
     return uniform, None, None
 
 def wind_at(keys: tuple[XYZ, ...], seconds: float) -> np.ndarray:

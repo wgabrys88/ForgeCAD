@@ -1,26 +1,18 @@
-"""Entry point. Blender runs this file. An OBJ is the body."""
-import shutil
 import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
-if str(ROOT) not in sys.path:
-    sys.path.insert(0, str(ROOT))
+for p in (str(ROOT / ".warp"), str(ROOT)):
+    if p not in sys.path:
+        sys.path.insert(0, p)
 
-import engine
-
-engine.NVIDIA = shutil.which("nvidia-smi") is not None
-if engine.NVIDIA:
-    sys.path.insert(0, str(ROOT / ".warp"))
-
-import bpy
+import bpy, engine
 
 def main():
     bpy.context.preferences.view.show_splash = False
-    app = engine.Application(engine.arguments())
-    engine.APP = app
-    for ui_class in (engine.ChooseScene, engine.Playback, engine.ToggleWindViz, engine.SetWindDirection, engine.Sidebar):
-        bpy.utils.register_class(ui_class)
+    app = engine.APP = engine.Application(engine.arguments())
+    for cls in (engine.Playback, engine.ToggleWindViz, engine.SetWindDirection, engine.Sidebar):
+        bpy.utils.register_class(cls)
     if not bpy.app.background:
         bpy.app.timers.register(engine.open_panel, first_interval=.5)
     if app.args.start:
@@ -29,10 +21,7 @@ def main():
         if bpy.app.background:
             while app.phase != engine.Phase.FINISHED:
                 app.tick()
-            return
-        # A blocking loop never returns to the window, so the 3D view stays the
-        # startup gray. The timer lets Blender draw between steps.
-        bpy.app.timers.register(app.timer, first_interval=0.)
-
+        else:
+            bpy.app.timers.register(app.timer, first_interval=0.)
 
 main()

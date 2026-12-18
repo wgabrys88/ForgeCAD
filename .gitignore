@@ -2,5 +2,4 @@
 !/.gitignore
 !/engine.py
 !/forgecad.py
-!/iris.py
 !/nvidia.py

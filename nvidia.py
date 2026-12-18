@@ -1828,6 +1828,43 @@ class Solver:
         if changed:
             self._record()
 
+    def hot_revoxelize(self, dirty_indices: list[int] | None = None) -> float:
+        t0 = time.perf_counter()
+        wp.synchronize()
+        freed, newly_solid = self.geo.update_dirty(dirty_indices)
+        if freed.size:
+            wp.launch(expose, len(freed), [self.d, self.geo.device, wp.array(freed.astype(np.int32), dtype=int),
+                                           self.f, self.s.velocity], device=self.device)
+        if newly_solid.size:
+            # Cleanly initialize newly solid cells with ambient solid enthalpy and zero velocity
+            wp.launch(set_solid_velocity, self.grid.count, [self.geo.device, self.s.velocity, self.old_u], device=self.device)
+            if self.thermal_active:
+                solid_np = self.s.solid.numpy()
+                solid_np[newly_solid] = 0.0
+                self.s.solid.assign(solid_np)
+                wp.launch(temperatures, self.grid.count, [self.geo.device, self.tables.device, self.s], device=self.device)
+        changed = self._update_active_cells()
+        if self.fine_grid is not None:
+            freed_f, newly_solid_f = self.fine_geo.update_dirty(dirty_indices)
+            if freed_f.size:
+                wp.launch(expose, len(freed_f), [self.fine_d, self.fine_geo.device, wp.array(freed_f.astype(np.int32), dtype=int),
+                                                 self.fine_f, self.fine_s.velocity], device=self.device)
+            if newly_solid_f.size:
+                wp.launch(set_solid_velocity, self.fine_grid.count, [self.fine_geo.device, self.fine_s.velocity, self.fine_old_u], device=self.device)
+                if self.thermal_active:
+                    fsolid_np = self.fine_s.solid.numpy()
+                    fsolid_np[newly_solid_f] = 0.0
+                    self.fine_s.solid.assign(fsolid_np)
+                    wp.launch(temperatures, self.fine_grid.count, [self.fine_geo.device, self.tables.device, self.fine_s], device=self.device)
+            changed = self._update_fine_active_cells() or changed
+        if changed:
+            self._record()
+        wp.synchronize()
+        self._posed = np.array(self.geo.poses, copy=True)
+        ms = (time.perf_counter() - t0) * 1000.0
+        print(f"Hot re-voxelization: {ms:.1f} ms (freed={freed.size}, newly_solid={newly_solid.size})", flush=True)
+        return ms
+
     def _record(self):
         if not self.is_cuda:
             self.graphs = [None, None]

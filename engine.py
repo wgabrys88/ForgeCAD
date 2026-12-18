@@ -18,7 +18,7 @@ from domain import (
     Arrays, BodyMotion, CAD_BREP_EXTS, Config, Grid, HALF, HeatSource, Item, Jet, K0, MESH_MARGIN_MM, MM,
     PorousZone, PressureOutlet, Profiler, SEAT_CLEARANCE_MM, SUPPORTED_MESH_EXTS, Scene,
     SpeciesSource, XYZ, bodies_scene, domain_margins, import_named_meshes, link, load_world,
-    make_jet, make_wind_keys, parse_heat_source_cli, parse_jet_cli, parse_move_body_cli, parse_outlet_cli,
+    body_fingerprint, make_jet, make_wind_keys, parse_heat_source_cli, parse_jet_cli, parse_move_body_cli, parse_outlet_cli,
     parse_porous_cli, parse_species_cli, place, plan_nested_grids, project, rest,
     scene_physics_flags, select, subject_bounds, wind_at,
 )
@@ -349,6 +349,8 @@ class Application:
         self._poses = self.motion.advance(self.frame)
         self.solver.move(self._poses)
         self.solver._posed = np.array(self._poses, copy=True)
+        self._cad_fingerprints = [body_fingerprint(ob) for ob in self.view.bodies]
+        self.last_hot_revox_ms = 0.0
         if _p is not None:
             _p.add_startup("env_heat_init_s", time.perf_counter() - _t0)
             _p.add_startup("total_to_start_done_s", time.perf_counter() - _p.t_app_start)
@@ -464,6 +466,7 @@ class Application:
             _t0 = time.perf_counter() if _p is not None else 0.0
             self._poses = self.motion.advance(self.frame)
             if _p is not None: _p.add_stage("dynamics_advance", time.perf_counter() - _t0)
+        self._check_live_cad_dirty()
         _start_frame = self.frame + int(self._continued)
         presc = self._prescribed_poses(_start_frame)
         if presc is not None:
@@ -521,6 +524,36 @@ class Application:
             if self.view.fields is not None: self.view.fields.cleanup()
             bpy.context.preferences.view.use_save_prompt = False
             bpy.ops.wm.quit_blender()
+
+    def _check_live_cad_dirty(self) -> float:
+        if getattr(self, "solver", None) is None or self.view is None or not self.view.bodies:
+            return 0.0
+        if getattr(self, "_motion_map", None):
+            return 0.0
+        cur = [body_fingerprint(ob) for ob in self.view.bodies]
+        prev = getattr(self, "_cad_fingerprints", None)
+        if prev is None or len(prev) != len(cur):
+            self._cad_fingerprints = cur
+            return 0.0
+        dirty = [i for i, (a, b) in enumerate(zip(prev, cur)) if a != b]
+        if not dirty:
+            return 0.0
+        self._cad_fingerprints = cur
+        ms = self.solver.hot_revoxelize(dirty)
+        self.last_hot_revox_ms = ms
+        self._poses = np.array(self.solver.geo.poses, copy=True)
+        return ms
+
+    def force_hot_revox(self) -> float:
+        if getattr(self, "solver", None) is None or self.view is None:
+            return 0.0
+        self._cad_fingerprints = [body_fingerprint(ob) for ob in self.view.bodies]
+        ms = self.solver.hot_revoxelize(None)
+        self.last_hot_revox_ms = ms
+        self._poses = np.array(self.solver.geo.poses, copy=True)
+        if self.last_data is not None:
+            self.refresh_wind_viz(reuse_tracer=False)
+        return ms
 
     def tick(self):
         if self.phase == Phase.RUNNING: self.solve_slice()
@@ -710,6 +743,12 @@ class ToggleOrbit(bpy.types.Operator):
         APP.ensure_orbit_timer()
         return {"FINISHED"}
 
+class HotRevox(bpy.types.Operator):
+    bl_idname, bl_label = "forgecad.hot_revox", "Re-Voxelize Now"
+    def execute(self, context):
+        APP.force_hot_revox()
+        return {"FINISHED"}
+
 class GroundAlign(bpy.types.Operator):
     bl_idname, bl_label = "forgecad.ground_align", "Ground & Align to Wind"
     def execute(self, context):
@@ -767,8 +806,11 @@ class Sidebar(bpy.types.Panel):
                 jbox.prop(context.scene, "forgecad_jet_use_ambient", text="Ambient Temp")
                 if not context.scene.forgecad_jet_use_ambient:
                     jbox.prop(context.scene, "forgecad_jet_temp_c", text="Temp (C)")
-        cad = layout.box(); cad.label(text="CAD Prep")
+        cad = layout.box(); cad.label(text="CAD Prep & Live Edit")
         cad.operator(GroundAlign.bl_idname, text="Ground & Align to Wind", icon="SNAP_ON")
+        cad.operator(HotRevox.bl_idname, text="Re-Voxelize Now", icon="MOD_REMESH")
+        if getattr(APP, "last_hot_revox_ms", 0.0) > 0.0:
+            cad.label(text=f"Hot Re-Vox: {APP.last_hot_revox_ms:.1f} ms")
         cam = layout.box(); cam.label(text="Camera")
         cam.operator(ToggleOrbit.bl_idname, text="Orbit On" if APP.view.orbit_active else "Orbit Off",
                      depress=APP.view.orbit_active, icon="ORIENTATION_GIMBAL")

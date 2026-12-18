@@ -38,7 +38,7 @@ def main():
     prefs.is_dirty = False
     app = engine.APP = engine.Application(engine.arguments())
     engine.register_props()
-    for cls in (engine.Playback, engine.ToggleWindViz, engine.SetWindDirection, engine.ToggleOrbit, engine.GroundAlign, engine.Sidebar):
+    for cls in (engine.Playback, engine.ToggleWindViz, engine.SetWindDirection, engine.ToggleOrbit, engine.GroundAlign, engine.HotRevox, engine.Sidebar):
         bpy.utils.register_class(cls)
     if not bpy.app.background:
         bpy.app.timers.register(lambda: engine.setup_ui(app.view, app.args.panel), first_interval=0.)

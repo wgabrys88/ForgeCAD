@@ -968,6 +968,19 @@ def require_physical(frame: int, data: dict) -> dict:
         raise FloatingPointError(f"Invalid density or concentration at frame {frame}")
     return data
 
+def body_fingerprint(obj: bpy.types.Object) -> tuple:
+    mw = obj.matrix_world
+    mat_t = tuple(round(float(mw[r][c]), 4) for r in range(4) for c in range(4))
+    deps = bpy.context.evaluated_depsgraph_get()
+    ev = obj.evaluated_get(deps)
+    mesh = ev.to_mesh()
+    try:
+        nv, npoly = len(mesh.vertices), len(mesh.polygons)
+        bb = tuple(round(float(v), 4) for v in obj.dimensions)
+    finally:
+        ev.to_mesh_clear()
+    return (obj.name, mat_t, nv, npoly, bb)
+
 def live_mesh(obj: bpy.types.Object) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     evaluated = obj.evaluated_get(bpy.context.evaluated_depsgraph_get())
     mesh = evaluated.to_mesh()
@@ -1033,6 +1046,84 @@ class Occupancy:
         self.device.material.assign(self.mid); self.device.porosity.assign(self.p)
         self.device.wall.assign(self.wall)
         self.revision += 1
+
+    def update_dirty(self, dirty_indices: list[int] | None = None) -> tuple[np.ndarray, np.ndarray]:
+        from nvidia import sample_solid
+        bpy.context.view_layer.update()
+        old_p = self.p.copy()
+        idxs = list(range(len(self.items))) if dirty_indices is None else [i for i in dirty_indices if 0 <= i < len(self.items)]
+        if not idxs:
+            return np.empty(0, np.int64), np.empty(0, np.int64)
+        # Compute union dirty AABB padded by 2 cells
+        pad = 2.0 * float(self.grid.step)
+        lo_all, hi_all = None, None
+        live_map = {}
+        for i in idxs:
+            if len(self.cells[i]):
+                c_pts = self.grid.centres(self.cells[i])
+                c_lo, c_hi = c_pts.min(0) - pad, c_pts.max(0) + pad
+                lo_all = c_lo if lo_all is None else np.minimum(lo_all, c_lo)
+                hi_all = c_hi if hi_all is None else np.maximum(hi_all, c_hi)
+            if i < len(self.bodies):
+                world, tris, pose = live_mesh(self.bodies[i])
+                self.poses[i] = pose
+                if world.size and tris.size:
+                    live_map[i] = (world, tris)
+                    w_lo, w_hi = world.min(0) - pad, world.max(0) + pad
+                    lo_all = w_lo if lo_all is None else np.minimum(lo_all, w_lo)
+                    hi_all = w_hi if hi_all is None else np.maximum(hi_all, w_hi)
+        if lo_all is None:
+            return np.empty(0, np.int64), np.empty(0, np.int64)
+        dirty_cells = self.grid.cells(tuple(lo_all.tolist()), tuple(hi_all.tolist()))
+        if not dirty_cells.size:
+            return np.empty(0, np.int64), np.empty(0, np.int64)
+        # Reset only dirty_cells to background
+        self.mid[dirty_cells] = self.background[0][dirty_cells]
+        self.p[dirty_cells] = self.background[1][dirty_cells]
+        self.owner[dirty_cells] = -1
+        self.wall[dirty_cells] = 0.0
+        # Re-voxelize every body that overlaps dirty_cells
+        dirty_set_lo, dirty_set_hi = lo_all, hi_all
+        for i, item in enumerate(self.items):
+            if i >= len(self.bodies):
+                continue
+            if i in live_map:
+                world, tris = live_map[i]
+            else:
+                world, tris, pose = live_mesh(self.bodies[i])
+                self.poses[i] = pose
+                if not world.size or not tris.size:
+                    self.cells[i] = np.empty(0, np.int64)
+                    continue
+            w_lo, w_hi = world.min(0), world.max(0)
+            if np.any(w_hi < dirty_set_lo) or np.any(w_lo > dirty_set_hi):
+                continue
+            ov_lo = np.maximum(w_lo - float(self.grid.step), dirty_set_lo)
+            ov_hi = np.minimum(w_hi + float(self.grid.step), dirty_set_hi)
+            cand = self.grid.cells(tuple(ov_lo.tolist()), tuple(ov_hi.tolist()))
+            if not cand.size:
+                if i in live_map:
+                    self.cells[i] = np.empty(0, np.int64)
+                continue
+            frac = sample_solid(self.grid, world, tris, False, cand, min_wall_cells=self.min_wall_cells)
+            hit = frac > 0.0
+            ids, share = cand[hit], frac[hit]
+            mat = self.db.ids[item.material]
+            keep = share >= 1.0 - self.p[ids]
+            ids, share = ids[keep], share[keep]
+            self.mid[ids] = mat
+            self.owner[ids] = i
+            self.p[ids] = 1.0 - share * (1.0 - self.db.rows[mat].void)
+            if i in live_map:
+                self.cells[i] = ids
+        self.cells = [np.flatnonzero(self.owner == i) for i in range(len(self.items))]
+        self.device.material.assign(self.mid)
+        self.device.porosity.assign(self.p)
+        self.device.wall.assign(self.wall)
+        self.revision += 1
+        freed = np.flatnonzero((old_p == 0.0) & (self.p > 0.0))
+        newly_solid = np.flatnonzero((old_p > 0.0) & (self.p == 0.0))
+        return freed, newly_solid
 
 def scene_physics_flags(scene: Scene, items: tuple[Item, ...], config: Config) -> tuple[bool, bool, float]:
     jet_temps = [j.temperature_c for j in getattr(scene, "jets", ()) if j.enabled and j.temperature_c is not None]

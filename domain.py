@@ -2,6 +2,8 @@ import copy
 import json
 import math
 import time
+import xml.etree.ElementTree as ET
+import zipfile
 from dataclasses import dataclass, replace
 from pathlib import Path
 
@@ -172,6 +174,8 @@ class Config:
     gas_soot_yield: float = .012
     soot_oxidation: float = 6.
     end_frame: int = 1_000_000
+    min_wall_cells: int = 1
+    device: str = "auto"
 
 @dataclass(frozen=True, slots=True)
 class Material:
@@ -345,6 +349,8 @@ def parse_body(token: str) -> tuple[str, float, str, str]:
         raise ValueError(f"Temperature in {token!r} is not finite")
     return material, temperature, name, parent
 
+SUPPORTED_MESH_EXTS = {".obj", ".stl", ".glb", ".gltf", ".fbx", ".ply", ".3mf"}
+CAD_BREP_EXTS = {".step", ".stp", ".iges", ".igs"}
 _TOKENS: dict[str, list[str]] = {}
 _KIND: dict[str, str] = {}
 
@@ -362,14 +368,18 @@ def photo_mapped(path: Path) -> bool:
 def body_tokens(path: Path) -> list[str]:
     key = str(path.resolve())
     if key not in _TOKENS:
-        with path.open(encoding="utf-8", errors="replace") as lines:
-            tokens = [line[2:].strip() for line in lines if line.startswith("o ")]
-        if any("@" in token for token in tokens):
-            _KIND[key] = "bodies"
+        if path.suffix.lower() != ".obj":
+            _KIND[key] = "plain"
+            _TOKENS[key] = []
         else:
-            _KIND[key] = "photo" if not tokens or photo_mapped(path) else "plain"
-            tokens = []
-        _TOKENS[key] = tokens
+            with path.open(encoding="utf-8", errors="replace") as lines:
+                tokens = [line[2:].strip() for line in lines if line.startswith("o ")]
+            if any("@" in token for token in tokens):
+                _KIND[key] = "bodies"
+            else:
+                _KIND[key] = "photo" if not tokens or photo_mapped(path) else "plain"
+                tokens = []
+            _TOKENS[key] = tokens
     return _TOKENS[key]
 
 def plain_kind(path: Path) -> str:
@@ -557,7 +567,8 @@ def plan_nested_grids(
     w_spd = float(np.linalg.norm(w_xy))
     l_wake = float(np.clip(max(float(span[2]), 0.45 * float(min(span[0], span[1]))), 400.0, 2200.0))
     wx, wy = (float(w_xy[0] / w_spd), float(w_xy[1] / w_spd)) if w_spd > 0.05 else (0.0, 0.0)
-    fine_budget = 1_800_000 if thermal_active else 1_600_000
+    from nvidia import auto_fine_budget
+    fine_budget = auto_fine_budget(thermal_active)
 
     def _build_pair(dx_f_cur: float, pad_scale: float):
         dx_c_cur = 2.0 * dx_f_cur
@@ -792,8 +803,9 @@ def live_mesh(obj: bpy.types.Object) -> tuple[np.ndarray, np.ndarray, np.ndarray
     return world, triangles, pose
 
 class Occupancy:
-    def __init__(self, grid: Grid, items: tuple[Item, ...], tables: Tables, background: tuple[np.ndarray, np.ndarray], scale: float, bodies=()):
+    def __init__(self, grid: Grid, items: tuple[Item, ...], tables: Tables, background: tuple[np.ndarray, np.ndarray], scale: float, bodies=(), min_wall_cells: int = 1):
         self.grid, self.items, self.db, self.background, self.scale, self.bodies = grid, items, tables, background, scale, tuple(bodies)
+        self.min_wall_cells = max(0, int(min_wall_cells))
         from nvidia import bind_geometry
         self.device = bind_geometry(grid)
         self.poses = np.stack([rest(item) for item in items]) if items else np.zeros((0, 7))
@@ -820,7 +832,7 @@ class Occupancy:
                 world, tris = live[i]
                 cand = self.grid.cells(tuple(world.min(0).tolist()), tuple(world.max(0).tolist()))
                 if cand.size:
-                    frac = sample_solid(self.grid, world, tris, False, cand)
+                    frac = sample_solid(self.grid, world, tris, False, cand, min_wall_cells=self.min_wall_cells)
                     hit = frac > 0.
                     ids, share = cand[hit], frac[hit]
                 else:
@@ -912,20 +924,123 @@ def _closed_volume(mesh: bpy.types.Mesh, label: str) -> float:
     vol = float(bm.calc_volume())
     if vol < 0.:
         bmesh.ops.recalc_face_normals(bm, faces=list(bm.faces)); vol = float(bm.calc_volume())
+    area = sum(float(f.calc_area()) for f in bm.faces)
     for f in bm.faces: f.smooth = False
     bm.to_mesh(mesh); bm.free(); mesh.update()
-    if vol <= 0. or not math.isfinite(vol): raise ValueError(f"Non-positive volume for {label}")
+    if vol <= 0. or not math.isfinite(vol):
+        if area > 0. and math.isfinite(area):
+            vol = max(area * 0.005, 1e-4)
+            print(f"Open/thin-shell CAD mesh {label}: estimated volume {vol:.5f} m^3 from area {area:.4f} m^2", flush=True)
+        else:
+            raise ValueError(f"Non-positive volume for {label}")
     return vol
 
-def import_named_meshes(path: Path, up_axis: str | None = None) -> dict[str, tuple[bpy.types.Mesh, float]]:
+def _import_3mf(path: Path) -> list[bpy.types.Object]:
+    unit_map = {"millimeter": 0.001, "centimeter": 0.01, "meter": 1.0, "inch": 0.0254, "foot": 0.3048, "micron": 1e-6}
+    verts, tris = [], []
+    with zipfile.ZipFile(path, "r") as zf:
+        model_names = [n for n in zf.namelist() if n.lower().endswith(".model")]
+        if not model_names:
+            raise ValueError(f"No .model XML found inside 3MF archive {path.name}")
+        root = ET.fromstring(zf.read(model_names[0]))
+        scale = unit_map.get(root.attrib.get("unit", "millimeter").lower(), 0.001)
+        for obj_el in root.iter():
+            if obj_el.tag.endswith("mesh"):
+                base = len(verts)
+                for child in obj_el:
+                    if child.tag.endswith("vertices"):
+                        for v in child:
+                            verts.append((float(v.attrib["x"]) * scale, float(v.attrib["y"]) * scale, float(v.attrib["z"]) * scale))
+                    elif child.tag.endswith("triangles"):
+                        for t in child:
+                            tris.append((base + int(t.attrib["v1"]), base + int(t.attrib["v2"]), base + int(t.attrib["v3"])))
+    if not verts or not tris:
+        raise ValueError(f"Empty mesh in 3MF file {path.name}")
+    mesh = bpy.data.meshes.new(path.stem)
+    mesh.from_pydata(verts, [], tris)
+    mesh.update()
+    return [link(path.stem, mesh)]
+
+def _import_cad_brep(path: Path) -> list[bpy.types.Object]:
+    import tempfile
+    tmp_stl = Path(tempfile.gettempdir()) / f"forgecad_brep_{path.stem}.stl"
+    try:
+        import gmsh
+        gmsh.initialize()
+        gmsh.option.setNumber("General.Terminal", 0)
+        gmsh.model.occ.importShapes(str(path))
+        gmsh.model.occ.synchronize()
+        gmsh.model.mesh.generate(2)
+        gmsh.write(str(tmp_stl))
+        gmsh.finalize()
+        before = set(bpy.data.objects)
+        bpy.ops.wm.stl_import(filepath=str(tmp_stl))
+        return [o for o in bpy.data.objects if o not in before and o.type == "MESH"]
+    except ImportError:
+        pass
+    try:
+        import cadquery as cq
+        shape = cq.importers.importStep(str(path))
+        cq.exporters.export(shape, str(tmp_stl), tolerance=0.5)
+        before = set(bpy.data.objects)
+        bpy.ops.wm.stl_import(filepath=str(tmp_stl))
+        return [o for o in bpy.data.objects if o not in before and o.type == "MESH"]
+    except ImportError:
+        pass
+    raise RuntimeError(
+        f"Cannot import CAD B-Rep file {path.name}: no STEP/IGES tessellator (gmsh or cadquery) is installed "
+        f"in Blender's Python. Install 'gmsh' or 'cadquery' into Blender's Python, or export as STL/3MF/OBJ/glTF."
+    )
+
+def _unit_scale_factor(ext: str, units: str, verts: np.ndarray) -> float:
+    u = (units or "auto").strip().lower()
+    explicit = {"m": 1.0, "mm": 0.001, "cm": 0.01, "in": 0.0254}
+    if u in explicit:
+        return explicit[u]
+    if u != "auto":
+        raise ValueError(f"Unknown --units value {units!r}; expected auto|m|mm|cm|in")
+    if ext in (".obj", ".3mf"):
+        return 1.0
+    if verts.size:
+        extent = float((verts.max(0) - verts.min(0)).max())
+        if extent > 25.0:
+            print(f"Auto-units: detected mm-scale {ext} mesh (max extent {extent:.1f} -> {extent * 0.001:.3f} m)", flush=True)
+            return 0.001
+    return 1.0
+
+def import_named_meshes(path: Path, up_axis: str | None = None, units: str = "auto",
+                        align_wind_angle: float | None = None) -> dict[str, tuple[bpy.types.Mesh, float]]:
     _pt0 = time.perf_counter() if ACTIVE_PROFILER is not None else 0.0
     before = set(bpy.data.objects)
-    use_y = (up_axis == "Y") if up_axis is not None else (plain_kind(path) == "photo")
-    if use_y:
-        bpy.ops.wm.obj_import(filepath=str(path), forward_axis="NEGATIVE_Z", up_axis="Y")
+    ext = path.suffix.lower()
+    if ext == ".obj":
+        use_y = (up_axis == "Y") if up_axis is not None else (plain_kind(path) == "photo")
+        if use_y:
+            bpy.ops.wm.obj_import(filepath=str(path), forward_axis="NEGATIVE_Z", up_axis="Y")
+        else:
+            bpy.ops.wm.obj_import(filepath=str(path), forward_axis="Y", up_axis="Z")
+        added = [o for o in bpy.data.objects if o not in before and o.type == "MESH"]
+    elif ext == ".stl":
+        bpy.ops.wm.stl_import(filepath=str(path))
+        added = [o for o in bpy.data.objects if o not in before and o.type == "MESH"]
+    elif ext in (".glb", ".gltf"):
+        bpy.ops.import_scene.gltf(filepath=str(path))
+        added = [o for o in bpy.data.objects if o not in before and o.type == "MESH"]
+    elif ext == ".fbx":
+        if hasattr(bpy.ops.wm, "fbx_import"):
+            bpy.ops.wm.fbx_import(filepath=str(path))
+        else:
+            bpy.ops.import_scene.fbx(filepath=str(path))
+        added = [o for o in bpy.data.objects if o not in before and o.type == "MESH"]
+    elif ext == ".ply":
+        bpy.ops.wm.ply_import(filepath=str(path))
+        added = [o for o in bpy.data.objects if o not in before and o.type == "MESH"]
+    elif ext == ".3mf":
+        added = _import_3mf(path)
+    elif ext in CAD_BREP_EXTS:
+        added = _import_cad_brep(path)
     else:
-        bpy.ops.wm.obj_import(filepath=str(path), forward_axis="Y", up_axis="Z")
-    added = [o for o in bpy.data.objects if o not in before and o.type == "MESH"]
+        raise ValueError(f"Unsupported mesh/CAD format: {ext}")
     if not added: raise ValueError(f"No mesh in {path.name}")
     if not body_tokens(path):
         if len(added) > 1:
@@ -934,6 +1049,28 @@ def import_named_meshes(path: Path, up_axis: str | None = None) -> dict[str, tup
         added = [added[0]]
         added[0].data.transform(added[0].matrix_world); added[0].matrix_world = Matrix.Identity(4)
         added[0].name = f"Body@0@{path.stem}"
+    all_verts = []
+    for obj in added:
+        co = np.empty((len(obj.data.vertices), 3), np.float32)
+        obj.data.vertices.foreach_get("co", co.ravel())
+        if co.size:
+            all_verts.append(co)
+    stacked = np.vstack(all_verts) if all_verts else np.zeros((0, 3), np.float32)
+    u_scale = _unit_scale_factor(ext, units, stacked)
+    rot_mat = Matrix.Identity(4)
+    if align_wind_angle is not None and stacked.shape[0] >= 3:
+        xy = stacked[:, :2] - stacked[:, :2].mean(axis=0)
+        cov = np.cov(xy.T)
+        eigvals, eigvecs = np.linalg.eigh(cov)
+        principal = eigvecs[:, int(np.argmax(eigvals))]
+        cur_ang = math.atan2(float(principal[1]), float(principal[0]))
+        tgt_ang = math.radians(float(align_wind_angle))
+        rot_mat = Matrix.Rotation(tgt_ang - cur_ang, 4, "Z")
+    if abs(u_scale - 1.0) > 1e-9 or align_wind_angle is not None:
+        xform = rot_mat @ Matrix.Scale(u_scale, 4)
+        for obj in added:
+            obj.data.transform(xform)
+            obj.data.update()
     found = {}
     for obj in added:
         _, _, name, _ = parse_body(obj.name)

@@ -3,6 +3,58 @@ import bpy
 import numpy as np
 import warp as wp
 
+ACTIVE_DEVICE: str = "cuda:0"
+DEVICE_INFO: dict = {
+    "device": "cuda:0",
+    "name": "uninitialized",
+    "is_cuda": True,
+    "vram_gb": 6.0,
+    "arch": 0,
+}
+
+def detect_compute_device(requested: str = "auto") -> dict:
+    global ACTIVE_DEVICE, DEVICE_INFO
+    wp.init()
+    req = (requested or "auto").strip().lower()
+    use_cuda = False
+    dev_name = "cpu"
+    if req != "cpu":
+        try:
+            cuda_devs = [d for d in wp.get_cuda_devices()]
+        except Exception:
+            cuda_devs = []
+        if cuda_devs:
+            dev_name = "cuda:0" if req in ("auto", "cuda", "gpu") else req
+            use_cuda = True
+        elif req not in ("auto",):
+            raise RuntimeError(f"Requested CUDA device {requested!r} but no CUDA GPU is available")
+    dev = wp.get_device(dev_name)
+    wp.set_device(dev_name)
+    ACTIVE_DEVICE = dev_name
+    vram_gb = float(getattr(dev, "total_memory", 0) or 0) / float(1024 ** 3) if use_cuda else 0.0
+    arch = int(getattr(dev, "arch", 0) or 0) if use_cuda else 0
+    DEVICE_INFO = {
+        "device": dev_name,
+        "name": str(getattr(dev, "name", dev_name)),
+        "is_cuda": use_cuda,
+        "vram_gb": round(vram_gb, 2),
+        "arch": arch,
+    }
+    return dict(DEVICE_INFO)
+
+def auto_fine_budget(thermal_active: bool) -> int:
+    if not DEVICE_INFO.get("is_cuda", True):
+        return 350_000 if thermal_active else 400_000
+    vram = float(DEVICE_INFO.get("vram_gb", 6.0))
+    base = 1_800_000 if thermal_active else 1_600_000
+    if 5.0 <= vram <= 7.0:
+        return base
+    if vram > 7.0:
+        scale = min(4.0, (vram / 6.0) ** 0.85)
+        return int(round((base * scale) / 100_000.0) * 100_000)
+    scale = max(0.35, vram / 6.0)
+    return int(round((base * scale) / 50_000.0) * 50_000)
+
 import domain as _domain
 from domain import (
     Arrays, Config, FACE_LINKS, GAS_OXYGEN, Grid, Item, Jet, K0,
@@ -109,8 +161,13 @@ def address(p: wp.vec3i, n: wp.vec3i):
     return p[0] + n[0] * (p[1] + n[1] * p[2])
 
 @wp.func
-def _sample_cell(mesh: wp.uint64, low: wp.vec3, n: wp.vec3i, h: float, terrain: int, i: int) -> float:
+def _sample_cell(mesh: wp.uint64, low: wp.vec3, n: wp.vec3i, h: float, terrain: int, min_wall_cells: int, i: int) -> float:
     centre = low + (wp.vec3(coord(i, n)) + wp.vec3(0.5)) * h
+    if terrain == 0 and min_wall_cells > 0:
+        shell_r = (0.55 + 0.5 * float(min_wall_cells - 1)) * h
+        shell_hit = wp.mesh_query_point_no_sign(mesh, centre, shell_r)
+        if shell_hit.result:
+            return 1.0
     near = wp.mesh_query_point_no_sign(mesh, centre, 1.1 * h)
     if near.result:
         hits = int(0)
@@ -141,15 +198,15 @@ def _sample_cell(mesh: wp.uint64, low: wp.vec3, n: wp.vec3i, h: float, terrain: 
 
 @wp.kernel
 def sample_mesh(mesh: wp.uint64, low: wp.vec3, n: wp.vec3i, h: float, terrain: int,
-                fraction: wp.array(dtype=float)):
+                min_wall_cells: int, fraction: wp.array(dtype=float)):
     i = wp.tid()
-    fraction[i] = _sample_cell(mesh, low, n, h, terrain, i)
+    fraction[i] = _sample_cell(mesh, low, n, h, terrain, min_wall_cells, i)
 
 @wp.kernel
 def sample_mesh_ids(mesh: wp.uint64, low: wp.vec3, n: wp.vec3i, h: float, terrain: int,
-                    ids: wp.array(dtype=int), fraction: wp.array(dtype=float)):
+                    min_wall_cells: int, ids: wp.array(dtype=int), fraction: wp.array(dtype=float)):
     k = wp.tid()
-    fraction[k] = _sample_cell(mesh, low, n, h, terrain, ids[k])
+    fraction[k] = _sample_cell(mesh, low, n, h, terrain, min_wall_cells, ids[k])
 
 @wp.func
 def equilibrium_dev(e: wp.vec3, u: wp.vec3, weight: float):
@@ -1179,8 +1236,9 @@ class Solver:
     def __init__(self, scene: Scene, items: tuple[Item, ...], grid: Grid, config: Config,
                  objects: list[bpy.types.Object], calm: bool, bodies=(),
                  fine_grid: Grid | None = None, fine_offset: tuple[int, int, int] | None = None):
-        wp.init()
-        wp.set_device("cuda:0")
+        detect_compute_device(getattr(config, "device", "auto"))
+        self.device = ACTIVE_DEVICE
+        self.is_cuda = bool(DEVICE_INFO.get("is_cuda", True))
         self.grid, self.config = grid, config
         self.wind = () if calm else scene.wind
         self.thermal_active, self.combustion_active, _ = scene_physics_flags(scene, items, config)
@@ -1200,14 +1258,14 @@ class Solver:
             wp.synchronize()
             _p.add_startup("voxel_env_s", time.perf_counter() - _t0)
             _t0 = time.perf_counter()
-        self.geo = Occupancy(grid, items, self.tables, static, self.scale, bodies)
+        self.geo = Occupancy(grid, items, self.tables, static, self.scale, bodies, min_wall_cells=getattr(config, "min_wall_cells", 1))
         if _p is not None:
             wp.synchronize()
             _p.add_startup("voxel_bodies_s", time.perf_counter() - _t0)
             _t0 = time.perf_counter()
         self.buried = np.zeros((grid.count, 2), np.float64)
         self.buried[:, 1] = self.tables.capacity[static[0]]
-        self.done = wp.Event()
+        self.done = wp.Event() if self.is_cuda else None
         n = grid.count
         self.f = wp.empty(n * 19, dtype=wp.float16)
         self.next_f = wp.empty_like(self.f)
@@ -1235,8 +1293,8 @@ class Solver:
         self._wind_buf = (np.empty((self.steps, 3), np.float32), np.empty((self.steps, 3), np.float32))
         self.published = wp.empty(n, dtype=Published)
         self._bad = wp.zeros(1, dtype=int)
-        self.stream = wp.Stream("cuda:0", priority=-1)
-        self.ready = (wp.Event(), wp.Event())
+        self.stream = wp.Stream(self.device, priority=-1) if self.is_cuda else None
+        self.ready = (wp.Event(), wp.Event()) if self.is_cuda else (None, None)
         wp.launch(publish_state, n, [s.velocity, s.gas, s.gas_props, s.density, s.solid_props,
                   s.emission, s.power, s.fuel, s.burned, s.radiation, self.published, self._bad])
         self.fine_grid = fine_grid if (fine_grid is not None) else None
@@ -1264,7 +1322,7 @@ class Solver:
             fine_d.weights = self.d.weights
             self.fine_d = fine_d
             fine_static = sample_environment(fg, scene.environment, objects, self.tables)
-            self.fine_geo = Occupancy(fg, items, self.tables, fine_static, self.scale, bodies)
+            self.fine_geo = Occupancy(fg, items, self.tables, fine_static, self.scale, bodies, min_wall_cells=getattr(config, "min_wall_cells", 1))
             self.fine_f = wp.empty(nf * 19, dtype=wp.float16)
             self.fine_next_f = wp.empty_like(self.fine_f)
             fs = self.fine_s = Fields()
@@ -1464,10 +1522,13 @@ class Solver:
             self._record()
 
     def _record(self):
+        if not self.is_cuda:
+            self.graphs = [None, None]
+            return
         n, g, db, s = self.grid.count, self.geo.device, self.tables.device, self.s
         pop, vel, gas = (self.f, self.next_f), (s.velocity, self.old_u), (s.gas, self.next_gas)
-        wp.load_module(device="cuda:0")
-        block = {kernel: wp.get_suggested_block_size(kernel, device="cuda:0")[0]
+        wp.load_module(device=self.device)
+        block = {kernel: wp.get_suggested_block_size(kernel, device=self.device)[0]
                  for kernel in (temperatures, radiate, flow_interior, flow_boundary, devolatilize, exchange)}
         self.graphs = []
         for slot in range(2):
@@ -1670,11 +1731,52 @@ class Solver:
             for step in range(fsteps):
                 fbuf[step] = wind_at(self.wind, (frame - 2 + (step + .5) / fsteps) / fps) * inv
 
+    def _run_cpu_frame(self, slot: int):
+        n, g, db, s = self.grid.count, self.geo.device, self.tables.device, self.s
+        pop, vel, gas = (self.f, self.next_f), (s.velocity, self.old_u), (s.gas, self.next_gas)
+        s.velocity, s.gas = vel[0], gas[0]
+        if not self.thermal_active:
+            for step in range(self.steps):
+                src, dst = step % 2, 1 - (step % 2)
+                s.velocity = vel[dst]
+                if self.n_interior > 0:
+                    wp.launch(flow_interior, self.n_interior, [self.d, s, self.interior_ids, pop[src], pop[dst]], device=self.device)
+                if self.n_boundary > 0:
+                    wp.launch(flow_boundary, self.n_boundary, [self.d, g, db, s, self.boundary_ids, self.gusts[slot], step, pop[src], pop[dst], vel[src]], device=self.device)
+                if self._jets_in_graph:
+                    wp.launch(apply_jets_flow, n, [self.d, g, s, self._coarse_low_m, self.jet_count, self.jet_pos, self.jet_dir, self.jet_params, pop[dst]], device=self.device)
+            if self.steps % 2:
+                wp.copy(pop[0], pop[1]); wp.copy(vel[0], vel[1])
+        else:
+            for step in range(self.steps):
+                src, dst = step % 2, 1 - (step % 2)
+                wp.launch(temperatures, n, [g, db, s], device=self.device)
+                wp.launch(radiate, n, [self.d, g, db, s], device=self.device)
+                s.velocity = vel[dst]
+                if self.n_interior > 0:
+                    wp.launch(flow_interior, self.n_interior, [self.d, s, self.interior_ids, pop[src], pop[dst]], device=self.device)
+                if self.n_boundary > 0:
+                    wp.launch(flow_boundary, self.n_boundary, [self.d, g, db, s, self.boundary_ids, self.gusts[slot], step, pop[src], pop[dst], vel[src]], device=self.device)
+                if self._jets_in_graph:
+                    wp.launch(apply_jets_flow, n, [self.d, g, s, self._coarse_low_m, self.jet_count, self.jet_pos, self.jet_dir, self.jet_params, pop[dst]], device=self.device)
+                if self.combustion_active:
+                    wp.launch(devolatilize, n, [self.d, g, db, s], device=self.device)
+                wp.launch(exchange, n, [self.d, g, db, s, gas[dst]], device=self.device)
+                if self._jets_in_graph:
+                    wp.launch(apply_jets_thermal, n, [self.d, g, db, s, self._coarse_low_m, self.jet_count, self.jet_pos, self.jet_dir, self.jet_params, gas[dst]], device=self.device)
+                s.gas = gas[dst]
+            if self.steps % 2:
+                wp.copy(pop[0], pop[1]); wp.copy(vel[0], vel[1]); wp.copy(gas[0], gas[1])
+        s.velocity, s.gas = vel[0], gas[0]
+
     def _queue(self, slot: int, frame: int):
         self._fill_wind(frame, slot)
         self.gusts[slot].assign(self._wind_buf[slot])
         if self.fine_gusts is not None:
             self.fine_gusts[slot].assign(self._fine_wind_buf[slot])
+        if not self.is_cuda:
+            self._run_cpu_frame(slot)
+            return
         wp.capture_launch(self.graphs[slot])
         wp.record_event(self.ready[slot])
 
@@ -1684,6 +1786,13 @@ class Solver:
         self._posed = np.array(poses, copy=True)
         if not held:
             self.move(poses)
+        if not self.is_cuda:
+            self._queue(0, frame)
+            done = frame
+            while time.perf_counter() < wall_end:
+                done += 1
+                self._queue(0, done)
+            return done
         with wp.ScopedStream(self.stream, sync_enter=True, sync_exit=False):
             self._queue(0, frame)
             done, slot = frame, 0
@@ -1885,16 +1994,18 @@ def bind_tables(tables: Tables):
     db.pore = wp.array([m.void for m in tables.rows], dtype=float)
     return db
 
-def sample_solid(grid: Grid, points, flat, terrain: bool, ids: np.ndarray | None = None) -> np.ndarray:
+def sample_solid(grid: Grid, points, flat, terrain: bool, ids: np.ndarray | None = None,
+                 min_wall_cells: int = 0) -> np.ndarray:
     surface = wp.Mesh(points=wp.array(points * MM, dtype=wp.vec3),
                       indices=wp.array(flat.ravel(), dtype=int))
     low, shape, step = wp.vec3(*(grid.low * MM)), wp.vec3i(*grid.shape), grid.step * MM
+    mwc = max(0, int(min_wall_cells)) if not terrain else 0
     if ids is None:
         fraction = wp.zeros(grid.count, dtype=float)
-        wp.launch(sample_mesh, grid.count, [surface.id, low, shape, step, int(terrain), fraction])
+        wp.launch(sample_mesh, grid.count, [surface.id, low, shape, step, int(terrain), mwc, fraction])
     else:
         fraction = wp.zeros(len(ids), dtype=float)
-        wp.launch(sample_mesh_ids, len(ids), [surface.id, low, shape, step, int(terrain),
+        wp.launch(sample_mesh_ids, len(ids), [surface.id, low, shape, step, int(terrain), mwc,
                   wp.array(ids.astype(np.int32), dtype=int), fraction])
     return fraction.numpy()
 

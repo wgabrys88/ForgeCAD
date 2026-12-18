@@ -1069,7 +1069,8 @@ class View:
         sh = self.space.shading; sh.type = "MATERIAL"
         sh.use_scene_lights = sh.use_scene_world = sh.use_scene_lights_render = sh.use_scene_world_render = True
 
-    def assemble(self, items: tuple[Item, ...], up_axis: str | None = None):
+    def assemble(self, items: tuple[Item, ...], up_axis: str | None = None,
+                 units: str = "auto", align_wind_angle: float | None = None):
         for body in self.bodies:
             m = body.data; bpy.data.objects.remove(body, do_unlink=True); bpy.data.meshes.remove(m)
         self.bodies, self.masses, self.vertices, self.local_bounds = [], [], [], []
@@ -1078,7 +1079,9 @@ class View:
         for item in items:
             material, shader = self.materials[item.material]
             if item.file not in by_file:
-                by_file[item.file] = import_named_meshes(project(item.file), up_axis)
+                by_file[item.file] = import_named_meshes(
+                    project(item.file), up_axis=up_axis, units=units, align_wind_angle=align_wind_angle
+                )
             mesh, volume = by_file[item.file][item.name]
             if item.photo and len(mesh.materials):
                 for skin in mesh.materials:

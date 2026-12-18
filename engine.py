@@ -15,8 +15,8 @@ import numpy as np
 
 import domain as _domain
 from domain import (
-    Arrays, Config, Grid, HALF, Item, Jet, K0, MESH_MARGIN_MM, MM, Profiler,
-    SEAT_CLEARANCE_MM, Scene, XYZ, bodies_scene, domain_margins,
+    Arrays, CAD_BREP_EXTS, Config, Grid, HALF, Item, Jet, K0, MESH_MARGIN_MM, MM, Profiler,
+    SEAT_CLEARANCE_MM, SUPPORTED_MESH_EXTS, Scene, XYZ, bodies_scene, domain_margins,
     import_named_meshes, link, load_world, make_jet, make_wind_keys, parse_jet_cli, place,
     plan_nested_grids, project, rest, scene_physics_flags, select,
     subject_bounds, wind_at,
@@ -83,16 +83,21 @@ def processor_name() -> str:
     import platform
     return platform.processor() or platform.machine()
 
-def log_hardware():
+def log_hardware(requested_device: str = "auto"):
     threads = os.cpu_count()
     if not threads: raise RuntimeError("CPU thread count is unavailable")
+    from nvidia import auto_fine_budget, detect_compute_device
+    info = detect_compute_device(requested_device)
     print(f"CPU {processor_name()} {threads} threads", flush=True)
-    print("Backend warp CUDA device cuda:0", flush=True)
+    if info["is_cuda"]:
+        print(f"Backend warp CUDA device {info['device']} ({info['name']}, {info['vram_gb']:.2f} GB, sm_{info['arch']}) | fine budget iso={auto_fine_budget(False):,} therm={auto_fine_budget(True):,}", flush=True)
+    else:
+        print(f"Backend warp CPU fallback | fine budget iso={auto_fine_budget(False):,} therm={auto_fine_budget(True):,}", flush=True)
 
 class Application:
     def __init__(self, args: argparse.Namespace):
         _domain.ACTIVE_PROFILER = Profiler(args.profile) if getattr(args, "profile", None) is not None else None
-        log_hardware()
+        log_hardware(getattr(args, "device", "auto"))
         self.server_sock = self._pending_client = self._reload_t0 = None
         self._orbit_timer_running = False
         self.view = None
@@ -116,7 +121,12 @@ class Application:
         world_cfg = load_world(args.mesh)
         w = world_cfg["world"]
         ambient_c = float(w["ambient_c"])
-        self.config = Config(cell_mm=args.cell, ambient_c=ambient_c)
+        self.config = Config(
+            cell_mm=args.cell,
+            ambient_c=ambient_c,
+            min_wall_cells=int(getattr(args, "min_wall_cells", 1)),
+            device=str(getattr(args, "device", "auto")),
+        )
         self.calm = args.calm
         wind_speed = float(w["wind"]["speed"]) if args.wind_speed is None else float(args.wind_speed)
         wind_angle = float(w["wind"]["angle"]) if args.wind_angle is None else float(args.wind_angle)
@@ -213,7 +223,8 @@ class Application:
 
     def choose(self, scene: Scene):
         self.spec, self.items = scene, scene.items
-        self.view.assemble(self.items, scene.up_axis)
+        align_ang = self.wind_angle if bool(getattr(self.args, "align_wind", False)) else None
+        self.view.assemble(self.items, scene.up_axis, units=str(getattr(self.args, "units", "auto")), align_wind_angle=align_ang)
         self.items = self.seat_imported(self.items)
         _t_e = time.perf_counter() if _domain.ACTIVE_PROFILER is not None else 0.0
         self.view.clear_earth(); self.view.build_earth(self.items, scene)
@@ -224,7 +235,8 @@ class Application:
         if not boxes: return items
         lo, hi = np.min([b[0] for b in boxes], axis=0), np.max([b[1] for b in boxes], axis=0)
         mid = (lo + hi) * HALF
-        offset = (float(-mid[0]), float(-mid[1]), float(-lo[2] + SEAT_CLEARANCE_MM))
+        clearance = 0.0 if bool(getattr(self.args, "auto_ground", False)) else SEAT_CLEARANCE_MM
+        offset = (float(-mid[0]), float(-mid[1]), float(-lo[2] + clearance))
         seated = []
         for item, local in zip(items, self.view.local_bounds):
             seated.append(item if local is None else replace(item, position=offset))
@@ -440,7 +452,7 @@ class Application:
         elif not bpy.app.background:
             bpy.ops.wm.redraw_timer(type="DRAW_WIN_SWAP", iterations=1)
         solver = getattr(self, "solver", None)
-        if bpy.app.background and solver is not None and solver.done.is_complete:
+        if bpy.app.background and solver is not None and (solver.done is None or solver.done.is_complete):
             solver.snapshot(self.frame)
         elapsed = time.perf_counter() - self.clock
         print(f"Frames {self.frame}\nState stayed finite\nElapsed {elapsed:.3f} s", flush=True)
@@ -648,6 +660,26 @@ class ToggleOrbit(bpy.types.Operator):
         APP.ensure_orbit_timer()
         return {"FINISHED"}
 
+class GroundAlign(bpy.types.Operator):
+    bl_idname, bl_label = "forgecad.ground_align", "Ground & Align to Wind"
+    def execute(self, context):
+        if APP.view is None or not APP.view.bodies:
+            return {"CANCELLED"}
+        pts = []
+        for ob in APP.view.bodies:
+            for v in ob.bound_box:
+                pts.append(ob.matrix_world @ Vector(v))
+        min_z = min(p.z for p in pts)
+        cx = 0.5 * (min(p.x for p in pts) + max(p.x for p in pts))
+        cy = 0.5 * (min(p.y for p in pts) + max(p.y for p in pts))
+        for ob in APP.view.bodies:
+            ob.location.x -= cx
+            ob.location.y -= cy
+            ob.location.z -= min_z
+        bpy.context.view_layer.update()
+        APP.view.area.tag_redraw()
+        return {"FINISHED"}
+
 class Sidebar(bpy.types.Panel):
     bl_idname, bl_label, bl_category, bl_space_type, bl_region_type = "FORGECAD_PT_panel", "ForgeCAD", "ForgeCAD", "VIEW_3D", "UI"
     def draw(self, context):
@@ -685,6 +717,8 @@ class Sidebar(bpy.types.Panel):
                 jbox.prop(context.scene, "forgecad_jet_use_ambient", text="Ambient Temp")
                 if not context.scene.forgecad_jet_use_ambient:
                     jbox.prop(context.scene, "forgecad_jet_temp_c", text="Temp (C)")
+        cad = layout.box(); cad.label(text="CAD Prep")
+        cad.operator(GroundAlign.bl_idname, text="Ground & Align to Wind", icon="SNAP_ON")
         cam = layout.box(); cam.label(text="Camera")
         cam.operator(ToggleOrbit.bl_idname, text="Orbit On" if APP.view.orbit_active else "Orbit Off",
                      depress=APP.view.orbit_active, icon="ORIENTATION_GIMBAL")
@@ -742,8 +776,11 @@ def arguments(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--cell", type=float, default=Config().cell_mm)
     p.add_argument("--material", default=None)
     p.add_argument("--temperature", type=float, default=None)
-    for flag in ("calm", "start", "wind-streamlines", "wind-smoke", "panel", "no-refine"):
+    for flag in ("calm", "start", "wind-streamlines", "wind-smoke", "panel", "no-refine", "auto-ground", "align-wind"):
         p.add_argument(f"--{flag}", action="store_true")
+    p.add_argument("--device", default="auto", choices=("auto", "cuda", "cpu"))
+    p.add_argument("--units", default="auto", choices=("auto", "m", "mm", "cm", "in"))
+    p.add_argument("--min-wall-cells", type=int, default=1, metavar="0..3")
     p.add_argument("--wind-angle", type=float, default=None)
     p.add_argument("--wind-speed", type=float, default=None)
     p.add_argument("--jet", action="append", default=[], metavar="X,Y,Z,DX,DY,DZ,R,SPEED[,TEMP_C]")
@@ -777,13 +814,16 @@ def arguments(argv: list[str] | None = None) -> argparse.Namespace:
     args = p.parse_args(norm_raw)
     if args.target:
         mesh = project(args.target)
-        if mesh.suffix.lower() != ".obj" or not mesh.is_file():
-            p.error("Pass an OBJ file")
+        valid_exts = SUPPORTED_MESH_EXTS | CAD_BREP_EXTS
+        if mesh.suffix.lower() not in valid_exts or not mesh.is_file():
+            p.error(f"Pass a supported mesh/CAD file ({', '.join(sorted(valid_exts))})")
         args.mesh = mesh
     elif args.serve is not None:
         args.mesh = None
     else:
-        p.error("Pass an OBJ file")
+        p.error("Pass a supported mesh/CAD file")
+    if not (0 <= args.min_wall_cells <= 3):
+        p.error("--min-wall-cells must be between 0 and 3")
     if args.temperature is not None and not math.isfinite(args.temperature):
         p.error("Temperature must be finite")
     if args.wind_angle is not None and not math.isfinite(args.wind_angle):

@@ -1,6 +1,15 @@
+import time
+import bpy
+import numpy as np
 import warp as wp
 
-from engine import *
+from engine import (
+    Arrays, Config, FACE_LINKS, GAS_OXYGEN, Grid, Item, K0,
+    LATTICE_DIRECTIONS, LATTICE_WEIGHTS, MM, Occupancy, Q,
+    SUBSTEPS_PER_BATCH, Scene, Tables, XYZ,
+    paces, prime_state, relocate_bodies, require_physical,
+    sample_environment, shift_stored, wind_at,
+)
 
 @wp.struct
 class Domain:
@@ -13,7 +22,6 @@ class Domain:
     energy: float
     oxidation: wp.vec3
     aerosol: wp.vec2
-    vapor_cap: float
     directions: wp.array(dtype=wp.vec3i)
     weights: wp.array(dtype=float)
 
@@ -22,14 +30,13 @@ class Geometry:
     material: wp.array(dtype=int)
     porosity: wp.array(dtype=float)
     wall: wp.array(dtype=wp.vec3)
-    port: wp.array(dtype=wp.vec3)
 
 @wp.struct
 class Substance:
     table: wp.array2d(dtype=wp.vec3)
     interval: wp.array(dtype=float)
     surface: wp.array(dtype=wp.vec2)
-    chemistry: wp.array(dtype=wp.vec4)
+    chemistry: wp.array(dtype=wp.vec3)
     soot: wp.array(dtype=float)
     pore: wp.array(dtype=float)
 
@@ -43,7 +50,6 @@ class Fields:
     solid_props: wp.array(dtype=wp.vec3)
     radiation: wp.array(dtype=float)
     vapor: wp.array(dtype=float)
-    steam: wp.array(dtype=float)
     power: wp.array(dtype=float)
     emission: wp.array(dtype=float)
     burned: wp.array(dtype=wp.float64)
@@ -64,11 +70,11 @@ class Published:
 
 @wp.kernel
 def publish_state(velocity: wp.array(dtype=wp.vec3), gas: wp.array(dtype=wp.vec4),
-                   props: wp.array(dtype=wp.vec3), density: wp.array(dtype=float),
-                   solid: wp.array(dtype=wp.vec3), emission: wp.array(dtype=float),
-                   power: wp.array(dtype=float), fuel: wp.array(dtype=wp.float64),
-                   burned: wp.array(dtype=wp.float64), radiation: wp.array(dtype=float),
-                   out: wp.array(dtype=Published)):
+                  props: wp.array(dtype=wp.vec3), density: wp.array(dtype=float),
+                  solid: wp.array(dtype=wp.vec3), emission: wp.array(dtype=float),
+                  power: wp.array(dtype=float), fuel: wp.array(dtype=wp.float64),
+                  burned: wp.array(dtype=wp.float64), radiation: wp.array(dtype=float),
+                  out: wp.array(dtype=Published)):
     i = wp.tid()
     out[i] = Published(velocity[i], gas[i], props[i][0], density[i], solid[i][0],
                        emission[i], power[i], fuel[i], burned[i], radiation[i])
@@ -83,13 +89,10 @@ def address(p: wp.vec3i, n: wp.vec3i):
         return int(-1)
     return p[0] + n[0] * (p[1] + n[1] * p[2])
 
-@wp.kernel
-def sample_mesh(mesh: wp.uint64, low: wp.vec3, n: wp.vec3i, h: float, terrain: int,
-                fraction: wp.array(dtype=float)):
-    i = wp.tid()
+@wp.func
+def _sample_cell(mesh: wp.uint64, low: wp.vec3, n: wp.vec3i, h: float, terrain: int, i: int) -> float:
     centre = low + (wp.vec3(coord(i, n)) + wp.vec3(0.5)) * h
     near = wp.mesh_query_point_no_sign(mesh, centre, 1.1 * h)
-
     if near.result:
         hits = int(0)
         for k in range(27):
@@ -106,15 +109,28 @@ def sample_mesh(mesh: wp.uint64, low: wp.vec3, n: wp.vec3i, h: float, terrain: i
                 up = wp.mesh_query_ray(mesh, p, wp.vec3(0.0, 0.0, 1.0), float(n[2]) * h)
                 if up.result and up.normal[2] > 0.0:
                     hits += 1
-        fraction[i] = float(hits) / 27.0
-    elif terrain == 1:
+        return float(hits) / 27.0
+    if terrain == 1:
         roof = wp.mesh_query_ray(mesh, centre, wp.vec3(0.0, 0.0, 1.0), float(n[2]) * h)
         if roof.result and roof.normal[2] > 0.0:
-            fraction[i] = 1.0
-    else:
-        inside = wp.mesh_query_point_sign_normal(mesh, centre, wp.length(wp.vec3(n)) * h)
-        if inside.result and inside.sign < 0.0:
-            fraction[i] = 1.0
+            return 1.0
+        return 0.0
+    inside = wp.mesh_query_point_sign_normal(mesh, centre, wp.length(wp.vec3(n)) * h)
+    if inside.result and inside.sign < 0.0:
+        return 1.0
+    return 0.0
+
+@wp.kernel
+def sample_mesh(mesh: wp.uint64, low: wp.vec3, n: wp.vec3i, h: float, terrain: int,
+                fraction: wp.array(dtype=float)):
+    i = wp.tid()
+    fraction[i] = _sample_cell(mesh, low, n, h, terrain, i)
+
+@wp.kernel
+def sample_mesh_ids(mesh: wp.uint64, low: wp.vec3, n: wp.vec3i, h: float, terrain: int,
+                    ids: wp.array(dtype=int), fraction: wp.array(dtype=float)):
+    k = wp.tid()
+    fraction[k] = _sample_cell(mesh, low, n, h, terrain, ids[k])
 
 @wp.func
 def equilibrium(e: wp.vec3, u: wp.vec3, weight: float):
@@ -168,7 +184,6 @@ def flow(d: Domain, geom: Geometry, mat: Substance, state: Fields,
         j = address(src, n)
         val = float(0.0)
         if j < 0:
-
             wind_in = bool(False)
             leaving = float(0.0)
             for axis in range(3):
@@ -207,7 +222,6 @@ def flow(d: Domain, geom: Geometry, mat: Substance, state: Fields,
     force = wp.vec3(0.0, 0.0, d.gravity * d.dt * d.dt / d.dx * (1.0 - d.air[0] / t))
     target = u + force
     if p < 1.0:
-
         scale = mat.surface[geom.material[i]][1]
         if scale == 0.0:
             scale = d.dx
@@ -217,11 +231,6 @@ def flow(d: Domain, geom: Geometry, mat: Substance, state: Fields,
         rel = target - geom.wall[i]
         target = geom.wall[i] + 2.0 * rel / (a + wp.sqrt(a * a + 4.0 * b * wp.length(rel)))
     relaxation = 1.0 - 1.0 / tau
-    port = geom.port[i]
-    if wp.dot(port, port) > 0.0:
-        target = port
-        rho = 1.0
-        relaxation = 0.0
     state.velocity[i] = target
     state.density[i] = rho
 
@@ -259,13 +268,11 @@ def fourth(t: float):
 
 @wp.kernel
 def radiate(d: Domain, geom: Geometry, db: Substance, s: Fields):
-
     i = wp.tid()
     if geom.porosity[i] == 1.0:
         return
     x = coord(i, d.n)
     e = db.surface[geom.material[i]][0]
-
     if e <= 0.0:
         s.radiation[i] = 0.0
         return
@@ -299,26 +306,16 @@ def harmonic(a: float, b: float):
 
 @wp.kernel
 def devolatilize(d: Domain, geom: Geometry, db: Substance, s: Fields):
-
     i = wp.tid()
     if geom.porosity[i] != 0.0:
         return
     law = db.chemistry[geom.material[i]]
-    pos = coord(i, d.n)
-    if law[2] == 0.0:
-        if law[3] <= 0.0:
-            return
-        amount = law[3] * d.dt / float(FACE_LINKS)
-        for q in range(1, FACE_LINKS + 1):
-            j = address(pos + d.directions[q], d.n)
-            if j >= 0 and geom.porosity[j] > 0.0:
-                wp.atomic_add(s.steam, j, amount)
-        return
-    if float(s.fuel[i]) <= 0.0:
+    if law[2] == 0.0 or float(s.fuel[i]) <= 0.0:
         return
     activation = wp.clamp((s.solid_props[i][0] - law[0]) * law[1], 0.0, 1.0)
     if activation == 0.0:
         return
+    pos = coord(i, d.n)
     amount = wp.min(float(s.fuel[i]) / float(FACE_LINKS), d.air[2] * law[2] * activation * d.dt / float(FACE_LINKS))
     for q in range(1, FACE_LINKS + 1):
         j = address(pos + d.directions[q], d.n)
@@ -369,16 +366,10 @@ def exchange(d: Domain, geom: Geometry, db: Substance, s: Fields, updated: wp.ar
                 solid_heat += (r - p) * diff * harmonic(body[1], air[1]) * (air[0] - body[0])
 
     if p > 0.0:
-
         g = (g + incoming) / (1.0 + weight)
         g[0] += gas_heat / p
         g[2] += s.vapor[i] / p
-        steam = s.steam[i] / p
-        if steam > 0.0:
-            room = wp.max(0.0, d.vapor_cap - g[3])
-            g[3] = g[3] + wp.min(steam, room)
         s.vapor[i] = 0.0
-        s.steam[i] = 0.0
         if p < 1.0:
             diameter = db.surface[m][1]
             if diameter == 0.0:
@@ -398,15 +389,13 @@ def exchange(d: Domain, geom: Geometry, db: Substance, s: Fields, updated: wp.ar
         if float(s.fuel[i]) > 0.0 and p < 1.0:
             active = wp.clamp((body[0] - law[0]) * law[1], 0.0, 1.0)
             react = g[1] * (1.0 - wp.exp(-law[2] * active * d.dt))
-
             owned = db.pore[m]
             if owned > 0.0 and p > owned:
                 react = react * (owned * (1.0 - p) / ((1.0 - owned) * p))
             consumed = wp.min(react, float(s.fuel[i]) * (1.0 - p) / p)
             s.fuel[i] = s.fuel[i] - wp.float64(consumed * p / (1.0 - p))
-            released = consumed * (1.0 - law[3])
+            released = consumed
             g[1] -= released
-            g[2] += consumed * law[3]
             g[3] += consumed * db.soot[m]
             solid_heat += released * p * d.energy
 
@@ -416,8 +405,6 @@ def exchange(d: Domain, geom: Geometry, db: Substance, s: Fields, updated: wp.ar
         g[2] -= flame
         g[0] += flame * d.energy
         g[3] = (g[3] + d.aerosol[0] * flame) * wp.exp(-activation * g[1] * d.aerosol[1] * d.dt)
-        if wp.dot(geom.port[i], geom.port[i]) > 0.0:
-            g = ambient
         s.burned[i] = s.burned[i] + wp.float64((flame + released) * p)
         s.power[i] = (flame + released) * p * d.energy / d.dt
         s.emission[i] = flame * p * d.energy / d.dt
@@ -437,17 +424,13 @@ def lattice(config: Config, grid: Grid, keys: tuple[XYZ, ...], items: tuple[Item
     d.directions = wp.array(LATTICE_DIRECTIONS, dtype=wp.vec3i)
     d.weights = wp.array(LATTICE_WEIGHTS, dtype=float)
     d.n = wp.vec3i(*grid.shape)
-    d.dx = dx
-    d.dt = dt
-    d.gravity = config.gravity
-    d.cs = config.smagorinsky
+    d.dx, d.dt, d.gravity, d.cs = dx, dt, config.gravity, config.smagorinsky
     d.air = wp.vec4(config.ambient_c + K0, config.air_density,
                     config.air_density * config.oxygen, config.diffusivity)
     d.energy = config.heat_per_oxygen
     d.oxidation = wp.vec3(config.gas_ignition_c + K0, 1. / (config.gas_hot_c - config.gas_ignition_c),
                           config.oxidation_rate)
     d.aerosol = wp.vec2(config.gas_soot_yield, config.soot_oxidation)
-    d.vapor_cap = VAPOR_SATURATION
     return d, steps
 
 class Solver:
@@ -481,7 +464,7 @@ class Solver:
         self.next_gas = wp.empty_like(s.gas)
         s.gas_props = wp.empty(n, dtype=wp.vec3)
         s.solid_props = wp.empty_like(s.gas_props)
-        s.radiation, s.vapor, s.steam, s.power, s.emission = (wp.zeros(n, dtype=float) for _ in range(5))
+        s.radiation, s.vapor, s.power, s.emission = (wp.zeros(n, dtype=float) for _ in range(4))
         s.burned, s.density = wp.zeros(n, dtype=wp.float64), wp.ones(n, dtype=float)
         wind = wp.vec3(*(wind_at(self.wind, 0.) / self.scale))
         wp.launch(initialize_flow, n, [self.d, self.geo.device, wind, self.f, s.velocity])
@@ -499,54 +482,40 @@ class Solver:
     def carry_fields(self, shift: tuple[int, int, int]):
         def bind(array, stride: int, population: bool = False):
             return array.numpy, (lambda values, array=array: array.assign(values)), stride, population
-
         shift_stored(self.grid, shift, (
-            bind(self.s.velocity, 3),
-            bind(self.old_u, 3),
-            bind(self.s.gas, 4),
-            bind(self.s.density, 1),
-            bind(self.f, Q, True),
+            bind(self.s.velocity, 3), bind(self.old_u, 3), bind(self.s.gas, 4),
+            bind(self.s.density, 1), bind(self.f, Q, True),
         ))
 
     def move(self, poses: np.ndarray):
         def expose_freed(freed: np.ndarray):
             wp.launch(expose, len(freed), [self.d, self.geo.device, wp.array(freed, dtype=int),
                                            self.f, self.s.velocity])
-
         def read():
             return self.s.solid.numpy(), self.s.fuel.numpy()
-
         def write(energy, fuel):
-            self.s.solid.assign(energy)
-            self.s.fuel.assign(fuel)
-
+            self.s.solid.assign(energy); self.s.fuel.assign(fuel)
         relocate_bodies(self, poses, expose_freed, read, write)
 
     def _record(self):
         n, g, db, s = self.grid.count, self.geo.device, self.tables.device, self.s
-        pop = (self.f, self.next_f)
-        vel = (s.velocity, self.old_u)
-        gas = (s.gas, self.next_gas)
+        pop, vel, gas = (self.f, self.next_f), (s.velocity, self.old_u), (s.gas, self.next_gas)
         wp.load_module(device="cuda:0")
         block = {kernel: wp.get_suggested_block_size(kernel, device="cuda:0")[0]
                  for kernel in (temperatures, radiate, flow, devolatilize, exchange)}
         self.graphs = []
         for slot in range(2):
-            s.velocity = vel[0]
-            s.gas = gas[0]
+            s.velocity, s.gas = vel[0], gas[0]
             with wp.ScopedCapture(device="cuda:0") as capture:
                 wp.launch(temperatures, n, [g, db, s], device="cuda:0", block_dim=block[temperatures])
                 step = 0
                 while step < self.steps:
-                    s.velocity = vel[step % 2]
-                    s.gas = gas[step % 2]
+                    s.velocity, s.gas = vel[step % 2], gas[step % 2]
                     wp.launch(radiate, n, [self.d, g, db, s], device="cuda:0", block_dim=block[radiate])
                     end = min(self.steps, step + SUBSTEPS_PER_BATCH)
                     while step < end:
-                        src = step % 2
-                        dst = 1 - src
-                        s.velocity = vel[dst]
-                        s.gas = gas[src]
+                        src, dst = step % 2, 1 - (step % 2)
+                        s.velocity, s.gas = vel[dst], gas[src]
                         wp.launch(flow, n, [self.d, g, db, s, self.gusts[slot], step, pop[src], pop[dst], vel[src]],
                                   device="cuda:0", block_dim=block[flow])
                         wp.launch(devolatilize, n, [self.d, g, db, s], device="cuda:0", block_dim=block[devolatilize])
@@ -554,15 +523,10 @@ class Solver:
                         s.gas = gas[dst]
                         step += 1
                 if self.steps % 2:
-                    wp.copy(pop[0], pop[1])
-                    wp.copy(vel[0], vel[1])
-                    wp.copy(gas[0], gas[1])
+                    wp.copy(pop[0], pop[1]); wp.copy(vel[0], vel[1]); wp.copy(gas[0], gas[1])
             self.graphs.append(capture.graph)
-        s.velocity = vel[0]
-        s.gas = gas[0]
-        self.f, self.next_f = pop
-        self.old_u = vel[1]
-        self.next_gas = gas[1]
+        s.velocity, s.gas = vel[0], gas[0]
+        self.f, self.next_f, self.old_u, self.next_gas = *pop, vel[1], gas[1]
 
     def _fill_wind(self, frame: int, slot: int):
         buf = self._wind_buf[slot]
@@ -587,20 +551,17 @@ class Solver:
             self.move(poses)
         with wp.ScopedStream(self.stream, sync_enter=True, sync_exit=False):
             self._queue(0, frame)
-            done = frame
-            slot = 0
+            done, slot = frame, 0
             if time.perf_counter() < wall_end:
                 self._queue(1, frame + 1)
-                done = frame + 1
-                slot = 1
+                done, slot = frame + 1, 1
             while time.perf_counter() < wall_end:
                 prev = slot ^ 1
                 wp.synchronize_event(self.ready[prev])
                 if time.perf_counter() >= wall_end:
                     break
                 self._queue(prev, done + 1)
-                slot = prev
-                done += 1
+                slot, done = prev, done + 1
             wp.synchronize_event(self.ready[slot])
             wp.record_event(self.done)
             wp.synchronize_event(self.done)
@@ -627,17 +588,22 @@ def bind_tables(tables: Tables):
     db.interval = wp.array(tables.step, dtype=float)
     db.surface = wp.array([(m.emissivity, m.particle_mm * MM) for m in tables.rows], dtype=wp.vec2)
     db.chemistry = wp.array([(m.ignition_c + K0, 1. / (m.hot_c - m.ignition_c) if m.rate else 0.,
-                              m.rate, m.volatile_share) for m in tables.rows], dtype=wp.vec4)
+                              m.rate) for m in tables.rows], dtype=wp.vec3)
     db.soot = wp.array([m.soot_yield for m in tables.rows], dtype=float)
     db.pore = wp.array([m.void for m in tables.rows], dtype=float)
     return db
 
-def sample_solid(grid: Grid, points, flat, terrain: bool):
-    fraction = wp.zeros(grid.count, dtype=float)
+def sample_solid(grid: Grid, points, flat, terrain: bool, ids: np.ndarray | None = None) -> np.ndarray:
     surface = wp.Mesh(points=wp.array(points * MM, dtype=wp.vec3),
                       indices=wp.array(flat.ravel(), dtype=int))
-    wp.launch(sample_mesh, grid.count, [surface.id, wp.vec3(*(grid.low * MM)),
-              wp.vec3i(*grid.shape), grid.step * MM, int(terrain), fraction])
+    low, shape, step = wp.vec3(*(grid.low * MM)), wp.vec3i(*grid.shape), grid.step * MM
+    if ids is None:
+        fraction = wp.zeros(grid.count, dtype=float)
+        wp.launch(sample_mesh, grid.count, [surface.id, low, shape, step, int(terrain), fraction])
+    else:
+        fraction = wp.zeros(len(ids), dtype=float)
+        wp.launch(sample_mesh_ids, len(ids), [surface.id, low, shape, step, int(terrain),
+                  wp.array(ids.astype(np.int32), dtype=int), fraction])
     return fraction.numpy()
 
 def bind_geometry(grid: Grid):
@@ -645,7 +611,6 @@ def bind_geometry(grid: Grid):
     device.material = wp.empty(grid.count, dtype=int)
     device.porosity = wp.empty(grid.count, dtype=float)
     device.wall = wp.empty(grid.count, dtype=wp.vec3)
-    device.port = wp.empty(grid.count, dtype=wp.vec3)
     return device
 
 @wp.func
@@ -654,30 +619,14 @@ def _sample_scalar_trilinear(field: wp.array(dtype=float), px: float, py: float,
     x = wp.clamp(px, 0.0, float(nx - 1) - 1.0e-4)
     y = wp.clamp(py, 0.0, float(ny - 1) - 1.0e-4)
     z = wp.clamp(pz, 0.0, float(nz - 1) - 1.0e-4)
-    x0 = int(wp.floor(x))
-    y0 = int(wp.floor(y))
-    z0 = int(wp.floor(z))
-    x1 = wp.min(x0 + 1, nx - 1)
-    y1 = wp.min(y0 + 1, ny - 1)
-    z1 = wp.min(z0 + 1, nz - 1)
-    fx = x - float(x0)
-    fy = y - float(y0)
-    fz = z - float(z0)
-    c000 = field[(z0 * ny + y0) * nx + x0]
-    c100 = field[(z0 * ny + y0) * nx + x1]
-    c010 = field[(z0 * ny + y1) * nx + x0]
-    c110 = field[(z0 * ny + y1) * nx + x1]
-    c001 = field[(z1 * ny + y0) * nx + x0]
-    c101 = field[(z1 * ny + y0) * nx + x1]
-    c011 = field[(z1 * ny + y1) * nx + x0]
-    c111 = field[(z1 * ny + y1) * nx + x1]
-    c00 = c000 * (1.0 - fx) + c100 * fx
-    c10 = c010 * (1.0 - fx) + c110 * fx
-    c01 = c001 * (1.0 - fx) + c101 * fx
-    c11 = c011 * (1.0 - fx) + c111 * fx
-    c0 = c00 * (1.0 - fy) + c10 * fy
-    c1 = c01 * (1.0 - fy) + c11 * fy
-    return c0 * (1.0 - fz) + c1 * fz
+    x0, y0, z0 = int(wp.floor(x)), int(wp.floor(y)), int(wp.floor(z))
+    x1, y1, z1 = wp.min(x0 + 1, nx - 1), wp.min(y0 + 1, ny - 1), wp.min(z0 + 1, nz - 1)
+    fx, fy, fz = x - float(x0), y - float(y0), z - float(z0)
+    c00 = field[(z0 * ny + y0) * nx + x0] * (1.0 - fx) + field[(z0 * ny + y0) * nx + x1] * fx
+    c10 = field[(z0 * ny + y1) * nx + x0] * (1.0 - fx) + field[(z0 * ny + y1) * nx + x1] * fx
+    c01 = field[(z1 * ny + y0) * nx + x0] * (1.0 - fx) + field[(z1 * ny + y0) * nx + x1] * fx
+    c11 = field[(z1 * ny + y1) * nx + x0] * (1.0 - fx) + field[(z1 * ny + y1) * nx + x1] * fx
+    return (c00 * (1.0 - fy) + c10 * fy) * (1.0 - fz) + (c01 * (1.0 - fy) + c11 * fy) * fz
 
 @wp.kernel
 def _tracer_inject(src: wp.array(dtype=float), emitter: wp.array(dtype=float),
@@ -690,14 +639,10 @@ def _tracer_semi_lagrangian(src: wp.array(dtype=float), vel: wp.array(dtype=wp.v
                             scale: float, nx: int, ny: int, nz: int,
                             phi_hat: wp.array(dtype=float)):
     i = wp.tid()
-    x = i % nx
-    y = (i // nx) % ny
-    z = i // (nx * ny)
     v = vel[i]
-    bx = float(x) - v[0] * scale
-    by = float(y) - v[1] * scale
-    bz = float(z) - v[2] * scale
-    phi_hat[i] = _sample_scalar_trilinear(src, bx, by, bz, nx, ny, nz)
+    phi_hat[i] = _sample_scalar_trilinear(
+        src, float(i % nx) - v[0] * scale, float((i // nx) % ny) - v[1] * scale,
+        float(i // (nx * ny)) - v[2] * scale, nx, ny, nz)
 
 @wp.kernel
 def _tracer_maccormack(src: wp.array(dtype=float), phi_hat: wp.array(dtype=float),
@@ -708,23 +653,13 @@ def _tracer_maccormack(src: wp.array(dtype=float), phi_hat: wp.array(dtype=float
     if air[i] == 0:
         dst[i] = 0.0
         return
-    x = i % nx
-    y = (i // nx) % ny
-    z = i // (nx * ny)
-    v = vel[i]
-    bx = float(x) - v[0] * scale
-    by = float(y) - v[1] * scale
-    bz = float(z) - v[2] * scale
-    if (bx < 0.0 or bx > float(nx - 1) or by < 0.0 or by > float(ny - 1)
-            or bz < 0.0 or bz > float(nz - 1)):
+    x, y, z, v = float(i % nx), float((i // nx) % ny), float(i // (nx * ny)), vel[i]
+    bx, by, bz = x - v[0] * scale, y - v[1] * scale, z - v[2] * scale
+    if bx < 0.0 or bx > float(nx - 1) or by < 0.0 or by > float(ny - 1) or bz < 0.0 or bz > float(nz - 1):
         dst[i] = 0.0
         return
-    fx = float(x) + v[0] * scale
-    fy = float(y) + v[1] * scale
-    fz = float(z) + v[2] * scale
-    phi_back = _sample_scalar_trilinear(phi_hat, fx, fy, fz, nx, ny, nz)
-    adv = wp.clamp(phi_hat[i] + 0.45 * (src[i] - phi_back), 0.0, 1.0)
-    dst[i] = adv * 0.997
+    phi_back = _sample_scalar_trilinear(phi_hat, x + v[0] * scale, y + v[1] * scale, z + v[2] * scale, nx, ny, nz)
+    dst[i] = wp.clamp(phi_hat[i] + 0.45 * (src[i] - phi_back), 0.0, 1.0) * 0.997
 
 @wp.kernel
 def _tracer_finish(src: wp.array(dtype=float), emitter: wp.array(dtype=float),
@@ -733,7 +668,6 @@ def _tracer_finish(src: wp.array(dtype=float), emitter: wp.array(dtype=float),
     dst[i] = wp.max(src[i], emitter[i]) if air[i] != 0 else 0.0
 
 class TracerGPU:
-
     def __init__(self, shape: tuple[int, int, int]):
         self.shape, (nz, ny, nx) = shape, shape; self.n = nx * ny * nz
         self.f = wp.zeros(self.n, dtype=float, device="cuda:0")
@@ -756,11 +690,8 @@ class TracerGPU:
             self._emitter_key = emitter_key
         for _ in range(n_sub):
             wp.launch(_tracer_inject, self.n, [self.f, self.emitter, self.f_inj], device="cuda:0")
-            wp.launch(_tracer_semi_lagrangian, self.n,
-                      [self.f_inj, self.vel, scale, nx, ny, nz, self.phi_hat], device="cuda:0")
-            wp.launch(_tracer_maccormack, self.n,
-                      [self.f_inj, self.phi_hat, self.vel, self.air, scale, nx, ny, nz, self.f_next],
-                      device="cuda:0")
+            wp.launch(_tracer_semi_lagrangian, self.n, [self.f_inj, self.vel, scale, nx, ny, nz, self.phi_hat], device="cuda:0")
+            wp.launch(_tracer_maccormack, self.n, [self.f_inj, self.phi_hat, self.vel, self.air, scale, nx, ny, nz, self.f_next], device="cuda:0")
             self.f, self.f_next = self.f_next, self.f
         wp.launch(_tracer_finish, self.n, [self.f, self.emitter, self.air, self.f_next], device="cuda:0")
         self.f, self.f_next = self.f_next, self.f

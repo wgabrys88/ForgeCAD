@@ -1,10 +1,15 @@
 import argparse
+import atexit
+import copy
+import json
 import math
 import os
+import shutil
+import socket
 import sys
 import time
 from dataclasses import dataclass, replace
-from enum import StrEnum, auto
+from enum import StrEnum
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
@@ -13,81 +18,54 @@ import bmesh
 import bpy
 import numpy as np
 from mathutils import Euler, Matrix, Quaternion, Vector
-from mathutils.bvhtree import BVHTree
 
 type XYZ = tuple[float, float, float]
 type Rotation = tuple[float, float, float, float]
 type Curve = tuple[tuple[float, float], ...]
 type Arrays = dict[str, np.ndarray]
 
-# --- Core constants & scene/view/viz configuration ---
 IDENTITY = (1., 0., 0., 0.)
 K0, MM, HALF = 273.15, 0.001, 0.5
 SUBSTEPS_PER_BATCH, Q, FACE_LINKS, EDGE_LINKS = 24, 19, 6, 12
 TABLE_COUNT, TABLE_TOP_C = 8192, 5000.
-SUBCELL, NEAR_FACTOR, SURFACE_FACTOR, SIGN_FACTOR = 3, 1.1, 0.195, 2.
 LATTICE_REST, LATTICE_FACE, LATTICE_EDGE = 1. / 3., 1. / 18., 1. / 36.
 GAS_ENTHALPY, GAS_OXYGEN, GAS_FUEL, GAS_VAPOR = 0, 1, 2, 3
-
-EARTH_DENSITY, EARTH_CP, EARTH_CONDUCTIVITY = 1550., 1260., 0.85
-EARTH_COLOR, EARTH_ROUGHNESS, EARTH_EMISSIVITY = (0.40, 0.26, 0.12), 0.96, 0.95
-EARTH_GRAIN_MM, EARTH_INITIAL_C, EARTH_DEPTH_MM, EARTH_APRON_MM = 240., 22., 2000., 12000.
-AIR_AMBIENT_C, DEFAULT_MATERIAL = 14., "Firebrick"
-MESH_MARGIN_MM, SEAT_CLEARANCE_MM, VAPOR_SATURATION = (400., 400., 400.), 2., 0.016
-
+MESH_MARGIN_MM, SEAT_CLEARANCE_MM = (400., 400., 400.), 2.
 COURSED, GRAIN, SOIL, METAL = "coursed", "grain", "soil", "metal"
-SOIL_DARK, SOIL_LIGHT, SOIL_SCALE, SOIL_DETAIL, SOIL_BUMP = (0.22, 0.12, 0.05), (0.40, 0.24, 0.10), 0.55, 2., 0.12
-BRICK_SCALE, BRICK_WIDTH, BRICK_ROW, BRICK_MORTAR, BRICK_MORTAR_SMOOTH = 1., 0.28, 0.12, 0.008, 0.04
-BRICK_LIGHT_GAIN, BRICK_DARK_GAIN, BRICK_BUMP, BRICK_BUMP_M = 1.12, 0.55, 0.32, 0.01
-TILE_COLOR, TILE_SCALE, TILE_WIDTH, TILE_ROW, TILE_MORTAR = (0.30, 0.18, 0.13), 1., 0.34, 0.15, 0.012
-TILE_LIGHT_GAIN, TILE_DARK_GAIN, TILE_BUMP = 1., 0.62, 0.18
-MORTAR_COLOR, ROOF_NORMAL_Z = (0.48, 0.45, 0.41), 0.45
-GRAIN_STOPS, GRAIN_GAINS, GRAIN_DETAIL, GRAIN_NOISE_ROUGHNESS, GRAIN_BUMP, GRAIN_RELIEF = (0.24, 0.76), (0.28, 1.65), 5., 0.68, 0.42, 0.00035
-PLANCK_SLOPE, INCANDESCENT_GAIN = -22135., 1.4e9
 
-DEFAULT_SUN, SKY_LIGHT, WORK_AREA_SHARE = (38., 196., 5.), 0.85, 4
+WORK_AREA_SHARE = 4
 EEVEE_VOLUME_TILE, EEVEE_VOLUME_SAMPLES, EEVEE_VOLUME_END_M = "2", 128, 40.
-SHOT_WIDTH, SHOT_HEIGHT, SENSOR_HEIGHT_MM, VIEW_EXPOSURE, SHOT_SETTLE_S = 1600, 900, 24., 0., 0.45
+SHOT_WIDTH, SHOT_HEIGHT, SENSOR_HEIGHT_MM, VIEW_EXPOSURE, SHOT_SETTLE_S = 1600, 900, 24., 0., 0.35
 SOLVE_SLICE_S, DRAW_YIELD_S = 1., 0.01
 VIEW_ELEVATION, VIEW_AZIMUTH = 64., -36.
 SUBJECT_LENS_MM, SUBJECT_SENSOR_MM, SUBJECT_FILL, SUBJECT_AIM, SUBJECT_HEADROOM, SUBJECT_MIN_DISTANCE_M = 50., 72., 0.76, 0.42, 0.22, 0.8
 CLIP_START, CLIP_END = 0.01, 1000.
-
-AIR_VOXEL_MM, AIR_PAD, AIR_REACH, AIR_FLOOR, AIR_FILES, AIR_CACHE_MB, AIR_FOLDER = 50., 2, 2, 1e-3, 2, 256, "forgecad-air"
+AIR_FOLDER = "forgecad-air"
 STREAM_ACROSS, STREAM_HEIGHT, STREAM_CAVITY_TARGET, STREAM_MIN_SPEED, STREAM_SIDES = 15, 5, 90, 0.005, 5
-TRACER_ACROSS, TRACER_HEIGHT, TRACER_CAVITY_TARGET, TRACER_DENSITY, TRACER_FLOOR = 11, 4, 20, 5.4, 0.02
-HEAT_STOPS = (0., 60., 250., 600., 1200.)
-HEAT_COLORS = ((0.50, 0.08, 0.01), (0.85, 0.20, 0.02), (1.00, 0.38, 0.05), (1.00, 0.58, 0.18), (1.00, 0.80, 0.50))
+TRACER_ACROSS, TRACER_HEIGHT, TRACER_CAVITY_TARGET = 11, 4, 20
 
-def lattice_directions() -> tuple[tuple[int, int, int], ...]:
-    directions = [(0, 0, 0)]
-    for vector in ((1, 0, 0), (0, 1, 0), (0, 0, 1), (1, 1, 0), (1, -1, 0),
-                   (1, 0, 1), (1, 0, -1), (0, 1, 1), (0, 1, -1)):
-        directions.extend((vector, tuple(-component for component in vector)))
-    if len(directions) != Q:
-        raise RuntimeError(f"Lattice has {len(directions)} directions")
-    return tuple(directions)
+def _lattice_directions() -> tuple[tuple[int, int, int], ...]:
+    dirs = [(0, 0, 0)]
+    for v in ((1, 0, 0), (0, 1, 0), (0, 0, 1), (1, 1, 0), (1, -1, 0),
+              (1, 0, 1), (1, 0, -1), (0, 1, 1), (0, 1, -1)):
+        dirs.extend((v, tuple(-c for c in v)))
+    return tuple(dirs)
 
-LATTICE_DIRECTIONS = lattice_directions()
+LATTICE_DIRECTIONS = _lattice_directions()
 LATTICE_WEIGHTS = (LATTICE_REST, *([LATTICE_FACE] * FACE_LINKS), *([LATTICE_EDGE] * EDGE_LINKS))
-if len(LATTICE_WEIGHTS) != Q:
-    raise RuntimeError("Lattice weights do not match the directions")
 
 @dataclass(frozen=True, slots=True)
 class Config:
     cell_mm: float = 20.
-    margin_mm: XYZ = (300., 300., 600.)
-    calm_margin_mm: XYZ = (200., 200., 400.)
     fps: int = 24
     gravity: float = 9.81
     lattice_speed: float = 0.085
     smagorinsky: float = 0.14
-    ambient_c: float = 20.
+    ambient_c: float = 14.
     air_density: float = 1.2041183
     oxygen: float = 0.2314
     heat_per_oxygen: float = 12_298_000.
     diffusivity: float = 2.e-5
-
     air_cp: Curve = ((14., 1006.37), (226.85, 1029.87), (526.85, 1098.69),
                      (726.85, 1140.95), (1026.85, 1187.83), (1326.85, 1219.11))
     oxidation_rate: float = 240.
@@ -95,8 +73,6 @@ class Config:
     gas_hot_c: float = 826.85
     gas_soot_yield: float = .012
     soot_oxidation: float = 6.
-    smoke_extinction: float = 450.
-    run_seconds: float = 20.
     end_frame: int = 1_000_000
 
 @dataclass(frozen=True, slots=True)
@@ -116,7 +92,6 @@ class Material:
     ignition_c: float = 0.
     hot_c: float = 0.
     rate: float = 0.
-    volatile_share: float = 0.
     soot_yield: float = 0.
     finish: str = GRAIN
 
@@ -124,14 +99,14 @@ class Material:
 class Environment:
     material: str
     terrain: bool = True
-    initial_c: float = 20.
+    initial_c: float = 14.
 
 @dataclass(frozen=True, slots=True)
 class Item:
     name: str
     material: str
     position: XYZ
-    initial_c: float = 20.
+    initial_c: float = 14.
     fixed_to: str = ""
     file: str = ""
     photo: bool = False
@@ -145,29 +120,65 @@ class Scene:
     items: tuple[Item, ...]
     wind: tuple[XYZ, ...]
     sun: XYZ
+    sky_light: float
+    ground_enabled: bool
+    ground_margin_m: float
+    ground_depth_m: float
+    visuals: dict
+    up_axis: str | None = None
 
-def forge_materials(ambient: float) -> tuple[Material, ...]:
+def _deep_merge(base: dict, over: dict) -> dict:
+    out = copy.deepcopy(base)
+    for k, v in over.items():
+        if isinstance(v, dict) and isinstance(out.get(k), dict):
+            out[k] = _deep_merge(out[k], v)
+        else:
+            out[k] = copy.deepcopy(v)
+    return out
 
-    charcoal_void = 0.80
-    return (
-        Material("Soil", EARTH_DENSITY, ((ambient, EARTH_CP),), ((ambient, EARTH_CONDUCTIVITY),),
-                 EARTH_COLOR, EARTH_ROUGHNESS, emissivity=EARTH_EMISSIVITY,
-                 grain_mm=EARTH_GRAIN_MM, finish=SOIL),
-        Material("Firebrick", 2100., ((ambient, 960.),), ((ambient, 1.15),),
-                 (0.62, 0.30, 0.18), 0.88, emissivity=0.75, grain_mm=6., finish=COURSED),
-        Material("Charcoal", 2260., ((25., 710.),), ((25., 0.084),),
-                 (0.12, 0.10, 0.09), 0.92, emissivity=0.95, grain_mm=8.,
-                 void=charcoal_void, particle_mm=10., heating_value=26_400_000.,
-                 ignition_c=485., hot_c=900., rate=1.5, finish=GRAIN),
-        Material("Steel", 7874., ((25., 449.),), ((25., 80.),),
-                 (0.32, 0.30, 0.28), 0.48, metallic=1., emissivity=0.79, finish=METAL),
-    )
+def load_world(mesh_path: Path | None = None) -> dict:
+    data = json.loads((ROOT / "world.json").read_text(encoding="utf-8"))
+    if mesh_path is not None:
+        for sidecar in (Path(f"{mesh_path}.json"), mesh_path.with_suffix(".json")):
+            if sidecar.is_file():
+                over = json.loads(sidecar.read_text(encoding="utf-8"))
+                if "materials" in over:
+                    by_name = {m["name"]: m for m in data["materials"]}
+                    for m in over["materials"]:
+                        by_name[m["name"]] = _deep_merge(by_name.get(m["name"], {}), m)
+                    data["materials"] = list(by_name.values())
+                    over = {k: v for k, v in over.items() if k != "materials"}
+                data = _deep_merge(data, over)
+                break
+    return data
+
+def build_materials(raw: list[dict]) -> tuple[Material, ...]:
+    out = []
+    for m in raw:
+        out.append(Material(
+            name=m["name"], density=float(m["density"]),
+            cp=tuple((float(t), float(v)) for t, v in m["cp"]),
+            conductivity=tuple((float(t), float(v)) for t, v in m["conductivity"]),
+            color=tuple(float(c) for c in m["color"]),
+            roughness=float(m["roughness"]),
+            metallic=float(m.get("metallic", 0.)),
+            emissivity=float(m.get("emissivity", 0.9)),
+            grain_mm=float(m.get("grain_mm", 4.)),
+            void=float(m.get("void", 0.)),
+            particle_mm=float(m.get("particle_mm", 0.)),
+            heating_value=float(m.get("heating_value", 0.)),
+            ignition_c=float(m.get("ignition_c", 0.)),
+            hot_c=float(m.get("hot_c", 0.)),
+            rate=float(m.get("rate", 0.)),
+            soot_yield=float(m.get("soot_yield", 0.)),
+            finish=str(m.get("finish", GRAIN)),
+        ))
+    return tuple(out)
 
 def parse_body(token: str) -> tuple[str, float, str, str]:
     parts = token.split("@")
     if len(parts) not in (3, 4) or any(not part for part in parts):
-        raise ValueError(
-            f"Object {token!r} must be Material@celsius@name or Material@celsius@name@fixedto")
+        raise ValueError(f"Object {token!r} must be Material@celsius@name or Material@celsius@name@fixedto")
     material, raw, name = parts[0], parts[1], parts[2]
     parent = parts[3] if len(parts) == 4 else ""
     try:
@@ -179,6 +190,7 @@ def parse_body(token: str) -> tuple[str, float, str, str]:
     return material, temperature, name, parent
 
 _TOKENS: dict[str, list[str]] = {}
+_KIND: dict[str, str] = {}
 
 def photo_mapped(path: Path) -> bool:
     with path.open(encoding="utf-8", errors="replace") as lines:
@@ -204,8 +216,6 @@ def body_tokens(path: Path) -> list[str]:
         _TOKENS[key] = tokens
     return _TOKENS[key]
 
-_KIND: dict[str, str] = {}
-
 def plain_kind(path: Path) -> str:
     body_tokens(path)
     return _KIND[str(path.resolve())]
@@ -216,26 +226,34 @@ def make_wind_keys(speed: float, angle_deg: float) -> tuple[XYZ, ...]:
     ang = float(angle_deg) % 360.
     return ((0., float(speed), ang), (30., float(speed), ang))
 
-def bodies_scene(path: Path, config: Config, material: str, celsius: float,
-                 wind_speed: float = 2.4, wind_angle: float = 0.) -> Scene:
-    materials = forge_materials(config.ambient_c)
+def bodies_scene(path: Path, world_cfg: dict, config: Config, material: str, celsius: float,
+                 wind_speed: float, wind_angle: float) -> Scene:
+    materials = build_materials(world_cfg["materials"])
     known = {row.name for row in materials}
     relative = path.resolve().relative_to(ROOT).as_posix()
     tokens = body_tokens(path)
     photo = plain_kind(path) == "photo"
     specs = [parse_body(token) for token in tokens] or [(material, celsius, path.stem, "")]
-    names = [name for _material, _temperature, name, _parent in specs]
+    names = [name for _, _, name, _ in specs]
     if len(names) != len(set(names)):
         raise ValueError(f"Body names in {path.name} must be unique")
     items = []
-    for material, temperature, name, parent in specs:
-        if material not in known:
-            raise ValueError(f"Unknown material {material} on {name}")
+    for mat, temp, name, parent in specs:
+        if mat not in known:
+            raise ValueError(f"Unknown material {mat} on {name}")
         if parent and parent not in names:
             raise ValueError(f"{name} is fixed to unknown body {parent}")
-        items.append(Item(name, material, (0., 0., 0.), initial_c=temperature, fixed_to=parent, file=relative, photo=photo))
-    ground = Environment("Soil", terrain=True, initial_c=config.ambient_c)
-    return Scene(path.stem, ground, materials, tuple(items), make_wind_keys(wind_speed, wind_angle), DEFAULT_SUN)
+        items.append(Item(name, mat, (0., 0., 0.), initial_c=temp, fixed_to=parent, file=relative, photo=photo))
+    w = world_cfg["world"]
+    g = w["ground"]
+    ground = Environment(g["material"], terrain=True, initial_c=config.ambient_c)
+    sun = tuple(float(v) for v in w["sun"])
+    return Scene(
+        path.stem, ground, materials, tuple(items), make_wind_keys(wind_speed, wind_angle),
+        sun, float(w["sky_light"]), bool(g.get("enabled", True)),
+        float(g["margin_m"]), float(g["depth_m"]), world_cfg["visuals"],
+        up_axis=world_cfg.get("up_axis"),
+    )
 
 def basis(pose: np.ndarray) -> np.ndarray:
     return np.array(Quaternion(pose[3:]).normalized().to_matrix())
@@ -271,13 +289,10 @@ class Grid:
     step: float
 
     @classmethod
-    def around(cls, items: tuple[Item, ...], config: Config, calm: bool, local_bounds=(),
-               margin: XYZ | None = None, sink_mm: float = 0.):
+    def around(cls, items: tuple[Item, ...], config: Config, local_bounds=(),
+               margin: XYZ = MESH_MARGIN_MM, sink_mm: float = 0.):
         b_lo, b_hi = subject_bounds(items, local_bounds)
-        if margin is None:
-            x, y, z = config.calm_margin_mm if calm else config.margin_mm
-        else:
-            x, y, z = margin
+        x, y, z = margin
         h = config.cell_mm
         below = sink_mm if sink_mm else min(x, y)
         lo = np.floor((b_lo - (x, y, below)) / h)
@@ -324,8 +339,7 @@ class Tables:
         self.ids = {m.name: i for i, m in enumerate(materials, 1)}
         air = Material("Atmosphere", config.air_density, config.air_cp, (), (1, 1, 1), 0)
         self.rows = (air, *materials)
-        self.capacity = np.array([m.density * m.heating_value / config.heat_per_oxygen
-                                  for m in self.rows])
+        self.capacity = np.array([m.density * m.heating_value / config.heat_per_oxygen for m in self.rows])
         count = TABLE_COUNT
         t = np.linspace(config.ambient_c, TABLE_TOP_C, count)
         kelvin = t + K0
@@ -333,10 +347,7 @@ class Tables:
         self.curves = np.empty((len(self.rows), count, 3), np.float32)
         for i, m in enumerate(self.rows):
             cp = np.interp(t, *zip(*m.cp)) * m.density
-            if i:
-                k = np.interp(t, *zip(*m.conductivity))
-            else:
-                k = .0241 * (kelvin / 273.) ** 1.5 * 467. / (kelvin + 194.)
+            k = np.interp(t, *zip(*m.conductivity)) if i else .0241 * (kelvin / 273.) ** 1.5 * 467. / (kelvin + 194.)
             h = np.r_[0., np.cumsum(.5 * (cp[1:] + cp[:-1]) * np.diff(t))]
             self.step[i] = h[-1] / (count - 1)
             energy = np.arange(count) * self.step[i]
@@ -348,26 +359,12 @@ class Tables:
         curve = self.curves[m, :, 0]
         return self.step[m] * np.interp(celsius + K0, curve, np.arange(curve.size))
 
-def cell_fraction(bvh, centre, offsets, step: float, far: float, terrain: bool, ray: float) -> float:
-    near = lambda p, r: bvh.find_nearest((float(p[0]), float(p[1]), float(p[2])), float(r))
-    inside = lambda h, p: h[0] is not None and float(np.dot(np.subtract(p, h[0]), h[1])) < 0.0
-    up = lambda p: (c := bvh.ray_cast((float(p[0]), float(p[1]), float(p[2])), (0., 0., 1.), float(ray)))[0] is not None and float(c[1][2]) > 0.0
-    if near(centre, NEAR_FACTOR * step)[0] is not None:
-        hits = sum(
-            near(p, SURFACE_FACTOR * step)[0] is not None
-            or (up(p) if terrain else inside(near(p, SIGN_FACTOR * step), p))
-            for p in (centre + offsets)
-        )
-        return hits / float(SUBCELL ** 3)
-    return 1. if (up(centre) if terrain else inside(near(centre, far), centre)) else 0.
-
 def sample_environment(grid: Grid, env: Environment, objects: list[bpy.types.Object],
                        tables: Tables) -> tuple[np.ndarray, np.ndarray]:
     air = np.zeros(grid.count, np.int32), np.ones(grid.count, np.float32)
     if not objects:
         return air
-    vertices, faces = [], []
-    offset = 0
+    vertices, faces, offset = [], [], 0
     for ob in objects:
         world, tris = mesh_world(ob.data, np.array(ob.matrix_world))
         for chunk in np.array_split(tris, 1 + len(tris) // 100000):
@@ -438,15 +435,12 @@ def nearest_occupied(grid: Grid, occupied: np.ndarray, points: np.ndarray) -> np
     donor[missing] = chosen
     return donor
 
-def relocate_bodies(solver, poses: np.ndarray, expose, read_extensive, write_extensive,
-                    after_carry=None) -> None:
+def relocate_bodies(solver, poses: np.ndarray, expose, read_extensive, write_extensive) -> None:
     geo = solver.geo
     old_cells, old_p, old_poses, old_owner = geo.cells, geo.p, geo.poses, geo.owner
     geo.update(poses, 1. / solver.config.fps)
     poses = geo.poses
     solver.carry_fields(geo.carry)
-    if after_carry is not None:
-        after_carry()
     freed = np.flatnonzero((old_p == 0) & (geo.p > 0))
     if freed.size:
         expose(freed)
@@ -457,11 +451,9 @@ def relocate_bodies(solver, poses: np.ndarray, expose, read_extensive, write_ext
     uncovered = (old_owner >= 0) & (geo.owner < 0)
     energy[uncovered], fuel[uncovered] = solver.buried[uncovered].T
     for old, new, before, now in zip(old_cells, geo.cells, old_poses, poses):
-        if not len(new):
-            continue
+        if not len(new): continue
         if not len(old):
-            energy[new] = 0.
-            fuel[new] = solver.tables.capacity[geo.mid[new]]
+            energy[new], fuel[new] = 0., solver.tables.capacity[geo.mid[new]]
             continue
         points = (solver.grid.centres(new) - now[:3]) @ basis(now) @ basis(before).T + before[:3]
         sample = nearest_occupied(solver.grid, old, points)
@@ -470,10 +462,7 @@ def relocate_bodies(solver, poses: np.ndarray, expose, read_extensive, write_ext
         weight = 1. - geo.p[new]
         for k in range(2):
             integral = weight.astype(float) @ values[:, k]
-            if integral > 0.:
-                values[:, k] *= total[k] / integral
-            else:
-                values[:, k] = total[k] / weight.sum()
+            values[:, k] = values[:, k] * (total[k] / integral) if integral > 0. else total[k] / weight.sum()
         energy[new], fuel[new] = values.T
     write_extensive(energy, fuel)
 
@@ -505,28 +494,30 @@ class Occupancy:
         self.carry = (0, 0, 0)
         self.update(self.poses, 1.)
 
-    def mesh_coverage(self, bvh, low: np.ndarray, high: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
-        ids = self.grid.cells(tuple(low.tolist()), tuple(high.tolist()))
-        if not ids.size: return ids, np.empty(0, np.float32)
-        step, far = float(self.grid.step), float(np.linalg.norm(self.grid.shape)) * float(self.grid.step)
-        offsets = (np.indices((SUBCELL, SUBCELL, SUBCELL)).reshape(3, -1).T - 1.) * (step / SUBCELL)
-        share = np.array([cell_fraction(bvh, c, offsets, step, far, False, far) for c in self.grid.centres(ids)], np.float32)
-        keep = share > 0
-        return ids[keep], share[keep]
-
     def update(self, poses: np.ndarray, dt: float):
+        from nvidia import sample_solid
         n = self.grid.count; poses = np.array(poses, float, copy=True)
         bpy.context.view_layer.update()
         live = []
         for idx, item in enumerate(self.items):
             if idx >= len(self.bodies): raise RuntimeError(f"No Blender object for {item.name}")
             world, tris, pose = live_mesh(self.bodies[idx]); poses[idx] = pose
-            live.append(None if not world.size or not tris.size else (BVHTree.FromPolygons(world.tolist(), [tuple(int(v) for v in f) for f in tris]), world.min(0), world.max(0)))
+            live.append(None if not world.size or not tris.size else (world, tris))
         self.mid, self.p = (a.copy() for a in self.background)
         self.owner, self.wall = np.full(n, -1, np.int32), np.zeros((n, 3), np.float32)
-        jet = np.zeros_like(self.wall); self.cells, mesh_shifts, kept = [], [], []
+        self.cells, mesh_shifts, kept = [], [], []
         for i, (item, old, pose) in enumerate(zip(self.items, self.poses, poses)):
-            ids, share = (np.empty(0, np.int64), np.empty(0, np.float32)) if live[i] is None else self.mesh_coverage(*live[i])
+            if live[i] is None:
+                ids, share = np.empty(0, np.int64), np.empty(0, np.float32)
+            else:
+                world, tris = live[i]
+                cand = self.grid.cells(tuple(world.min(0).tolist()), tuple(world.max(0).tolist()))
+                if cand.size:
+                    frac = sample_solid(self.grid, world, tris, False, cand)
+                    hit = frac > 0.
+                    ids, share = cand[hit], frac[hit]
+                else:
+                    ids, share = np.empty(0, np.int64), np.empty(0, np.float32)
             mat = self.db.ids[item.material]
             keep = share >= 1. - self.p[ids]; ids, share = ids[keep], share[keep]
             self.mid[ids], self.owner[ids], self.p[ids] = mat, i, 1. - share * (1. - self.db.rows[mat].void)
@@ -540,22 +531,20 @@ class Occupancy:
         factor = MM / (dt * self.scale)
         for ids, full, rem in kept:
             self.wall[ids] = (rem if self.carry != (0, 0, 0) else full) * factor
-        self.poses, self.jet = poses, jet
+        self.poses = poses
         self.device.material.assign(self.mid); self.device.porosity.assign(self.p)
-        self.device.wall.assign(self.wall); self.device.port.assign(jet)
+        self.device.wall.assign(self.wall)
 
 def paces(config: Config, grid: Grid, keys: tuple[XYZ, ...], items: tuple[Item, ...]) -> tuple[float, float, int]:
     dx = float(grid.step) * MM
-    speeds = [math.sqrt(2 * config.gravity * float(grid.shape[2]) * dx)]
-    speeds.extend(key[1] for key in keys)
+    speeds = [math.sqrt(2 * config.gravity * float(grid.shape[2]) * dx), *(key[1] for key in keys)]
     steps = math.ceil(max(speeds) / (config.lattice_speed * dx * config.fps))
     return dx, 1. / (config.fps * steps), steps
 
 def prime_state(gas: np.ndarray, solid: np.ndarray, geo: Occupancy, scene: Scene) -> None:
     tables = geo.db
     for item, ids in zip(geo.items, geo.cells):
-        if len(ids) == 0:
-            continue
+        if len(ids) == 0: continue
         solid[ids] = tables.enthalpy(tables.ids[item.material], item.initial_c)
         gas[ids, GAS_ENTHALPY] = tables.enthalpy(0, item.initial_c)
     name = scene.environment.material
@@ -585,8 +574,6 @@ def select(obj: bpy.types.Object):
     obj.select_set(True)
     bpy.context.view_layer.objects.active = obj
 
-_NAMED_MESHES: dict[str, dict[str, tuple[bpy.types.Mesh, float]]] = {}
-
 def _closed_volume(mesh: bpy.types.Mesh, label: str) -> float:
     bm = bmesh.new(); bm.from_mesh(mesh); bm.normal_update()
     vol = float(bm.calc_volume())
@@ -597,11 +584,10 @@ def _closed_volume(mesh: bpy.types.Mesh, label: str) -> float:
     if vol <= 0. or not math.isfinite(vol): raise ValueError(f"Non-positive volume for {label}")
     return vol
 
-def import_named_meshes(path: Path) -> dict[str, tuple[bpy.types.Mesh, float]]:
-    key = str(path.resolve())
-    if (cached := _NAMED_MESHES.get(key)) is not None: return cached
+def import_named_meshes(path: Path, up_axis: str | None = None) -> dict[str, tuple[bpy.types.Mesh, float]]:
     before = set(bpy.data.objects)
-    if plain_kind(path) == "photo":
+    use_y = (up_axis == "Y") if up_axis is not None else (plain_kind(path) == "photo")
+    if use_y:
         bpy.ops.wm.obj_import(filepath=str(path), forward_axis="NEGATIVE_Z", up_axis="Y")
     else:
         bpy.ops.wm.obj_import(filepath=str(path), forward_axis="Y", up_axis="Z")
@@ -613,22 +599,14 @@ def import_named_meshes(path: Path) -> dict[str, tuple[bpy.types.Mesh, float]]:
                 bpy.ops.object.join()
         added = [added[0]]
         added[0].data.transform(added[0].matrix_world); added[0].matrix_world = Matrix.Identity(4)
-        added[0].name = f"{DEFAULT_MATERIAL}@{AIR_AMBIENT_C:g}@{path.stem}"
+        added[0].name = f"Body@0@{path.stem}"
     found = {}
     for obj in added:
         _, _, name, _ = parse_body(obj.name)
         if name in found: raise ValueError(f"Duplicate body {name} in {path.name}")
-        obj.data.use_fake_user = True
         found[name] = (obj.data, _closed_volume(obj.data, name))
         bpy.data.objects.remove(obj, do_unlink=True)
-    _NAMED_MESHES[key] = found
     return found
-
-def body_mesh(item: Item) -> tuple[bpy.types.Mesh, float]:
-    meshes = import_named_meshes(project(item.file))
-    if item.name not in meshes:
-        raise ValueError(f"No object for {item.name}")
-    return meshes[item.name]
 
 def place(obj: bpy.types.Object, pose: np.ndarray):
     obj.location = pose[:3] * MM
@@ -689,28 +667,25 @@ class Nodes:
         return node
 
     def scalar(self, op: str, source, output: str | int, value: float):
-        node = self.node("ShaderNodeMath")
-        node.operation = op
+        node = self.node("ShaderNodeMath"); node.operation = op
         self.wire(source, output, node, 0)
         node.inputs[1].default_value = value
         return node
 
-def incandescence(nodes: Nodes, emissivity: float):
+def incandescence(nodes: Nodes, emissivity: float, vis: dict):
     temperature = nodes.attribute("kelvin")
     color = nodes.node("ShaderNodeBlackbody")
     nodes.wire(temperature, "Fac", color, "Temperature")
-
-    ratio = nodes.node("ShaderNodeMath")
-    ratio.operation = "DIVIDE"
-    ratio.inputs[0].default_value = PLANCK_SLOPE
+    ratio = nodes.node("ShaderNodeMath"); ratio.operation = "DIVIDE"
+    ratio.inputs[0].default_value = float(vis["planck_slope"])
     nodes.wire(temperature, "Fac", ratio, 1)
     intensity = nodes.scalar("EXPONENT", ratio, 0, 0.)
-    strength = nodes.scalar("MULTIPLY", intensity, 0, emissivity * INCANDESCENT_GAIN)
+    strength = nodes.scalar("MULTIPLY", intensity, 0, emissivity * float(vis["incandescent_gain"]))
     return color, strength
 
-def rgba(color: XYZ, gain: float = 1.) -> tuple[float, float, float, float]:
-    red, green, blue = np.clip(np.multiply(color, gain), 0., 1.)
-    return (float(red), float(green), float(blue), 1.)
+def rgba(color, gain: float = 1.) -> tuple[float, float, float, float]:
+    r, g, b = np.clip(np.multiply(color, gain), 0., 1.)
+    return (float(r), float(g), float(b), 1.)
 
 def course_vector(nodes: Nodes):
     parts = nodes.node("ShaderNodeSeparateXYZ")
@@ -738,40 +713,39 @@ def course_vector(nodes: Nodes):
             total = add
     return total
 
-def brick_node(nodes: Nodes, vector, scale: float, width: float, row: float, mortar: float,
-               primary: tuple[float, float, float, float], secondary: tuple[float, float, float, float],
-               mortar_color: tuple[float, float, float, float]):
-    brick = nodes.node("ShaderNodeTexBrick", Scale=scale, Mortar_Size=mortar,
-                       Mortar_Smooth=BRICK_MORTAR_SMOOTH, Brick_Width=width, Row_Height=row)
+def brick_node(nodes: Nodes, vector, cfg: dict, mortar_smooth: float, primary, secondary, mortar_color):
+    brick = nodes.node("ShaderNodeTexBrick", Scale=cfg["scale"], Mortar_Size=cfg["mortar"],
+                       Mortar_Smooth=mortar_smooth, Brick_Width=cfg["width"], Row_Height=cfg["row"])
     brick.inputs["Color1"].default_value = primary
     brick.inputs["Color2"].default_value = secondary
     brick.inputs["Mortar"].default_value = mortar_color
     nodes.wire(vector, "Vector", brick, "Vector")
     return brick
 
-def _glow_bsdf(nodes: Nodes, data: Material):
+def _glow_bsdf(nodes: Nodes, data: Material, vis: dict):
     bsdf = nodes.node("ShaderNodeBsdfPrincipled", Roughness=data.roughness, Metallic=data.metallic)
-    color, strength = incandescence(nodes, data.emissivity)
+    color, strength = incandescence(nodes, data.emissivity, vis)
     nodes.wire(color, "Color", bsdf, "Emission Color")
     nodes.wire(strength, 0, bsdf, "Emission Strength")
     return bsdf
 
-def patterned_bsdf(nodes: Nodes, data: Material, texture, bump: float):
-    bsdf = _glow_bsdf(nodes, data)
+def patterned_bsdf(nodes: Nodes, data: Material, texture, bump: float, vis: dict):
+    bsdf = _glow_bsdf(nodes, data, vis)
     nodes.wire(texture, "Color", bsdf, "Base Color")
-    relief = nodes.node("ShaderNodeBump", Strength=bump, Distance=BRICK_BUMP_M)
+    relief = nodes.node("ShaderNodeBump", Strength=bump, Distance=vis["brick"]["bump_m"])
     nodes.wire(texture, "Fac", relief, "Height")
     nodes.wire(relief, "Normal", bsdf, "Normal")
     return bsdf
 
 def _noise_surface(nodes: Nodes, data: Material, output, scale: float, detail: float,
-                   colors: tuple[tuple, tuple], bump: float, distance: float) -> None:
-    bsdf = _glow_bsdf(nodes, data)
+                   colors: tuple[tuple, tuple], bump: float, distance: float, vis: dict) -> None:
+    gr = vis["grain"]
+    bsdf = _glow_bsdf(nodes, data, vis)
     nodes.wire(bsdf, "BSDF", output, "Surface")
-    tex = nodes.node("ShaderNodeTexNoise", Scale=scale, Detail=detail, Roughness=GRAIN_NOISE_ROUGHNESS)
+    tex = nodes.node("ShaderNodeTexNoise", Scale=scale, Detail=detail, Roughness=gr["noise_roughness"])
     nodes.wire(nodes.node("ShaderNodeTexCoord"), "Object", tex, "Vector")
     tone = nodes.node("ShaderNodeValToRGB")
-    for marker, level, col in zip(tone.color_ramp.elements, GRAIN_STOPS, colors):
+    for marker, level, col in zip(tone.color_ramp.elements, gr["stops"], colors):
         marker.position, marker.color = level, col
     nodes.wire(tex, "Fac", tone, "Fac")
     nodes.wire(tone, "Color", bsdf, "Base Color")
@@ -779,47 +753,51 @@ def _noise_surface(nodes: Nodes, data: Material, output, scale: float, detail: f
     nodes.wire(tex, "Fac", relief, "Height")
     nodes.wire(relief, "Normal", bsdf, "Normal")
 
-def coursed_surface(nodes: Nodes, data: Material, output) -> None:
+def coursed_surface(nodes: Nodes, data: Material, output, vis: dict) -> None:
+    br, ti = vis["brick"], vis["tile"]
     split = nodes.node("ShaderNodeSeparateXYZ")
     nodes.wire(nodes.node("ShaderNodeNewGeometry"), "Normal", split, "Vector")
-    slope = nodes.scalar("GREATER_THAN", split, "Z", ROOF_NORMAL_Z)
-    mortar, vector = rgba(MORTAR_COLOR), course_vector(nodes)
-    brick = brick_node(nodes, vector, BRICK_SCALE, BRICK_WIDTH, BRICK_ROW, BRICK_MORTAR,
-                       rgba(data.color, BRICK_LIGHT_GAIN), rgba(data.color, BRICK_DARK_GAIN), mortar)
-    tile = brick_node(nodes, vector, TILE_SCALE, TILE_WIDTH, TILE_ROW, TILE_MORTAR,
-                      rgba(TILE_COLOR, TILE_LIGHT_GAIN), rgba(TILE_COLOR, TILE_DARK_GAIN), mortar)
+    slope = nodes.scalar("GREATER_THAN", split, "Z", vis["roof_normal_z"])
+    mortar, vector = rgba(vis["mortar_color"]), course_vector(nodes)
+    brick = brick_node(nodes, vector, br, br["mortar_smooth"],
+                       rgba(data.color, br["light_gain"]), rgba(data.color, br["dark_gain"]), mortar)
+    tile = brick_node(nodes, vector, ti, br["mortar_smooth"],
+                      rgba(ti["color"], ti["light_gain"]), rgba(ti["color"], ti["dark_gain"]), mortar)
     mix = nodes.node("ShaderNodeMixShader")
     nodes.wire(slope, "Value", mix, 0)
-    nodes.wire(patterned_bsdf(nodes, data, brick, BRICK_BUMP), "BSDF", mix, 1)
-    nodes.wire(patterned_bsdf(nodes, data, tile, TILE_BUMP), "BSDF", mix, 2)
+    nodes.wire(patterned_bsdf(nodes, data, brick, br["bump"], vis), "BSDF", mix, 1)
+    nodes.wire(patterned_bsdf(nodes, data, tile, ti["bump"], vis), "BSDF", mix, 2)
     nodes.wire(mix, "Shader", output, "Surface")
 
-def surface_material(data: Material) -> bpy.types.Material:
+def surface_material(data: Material, vis: dict) -> bpy.types.Material:
     material = bpy.data.materials.new(data.name)
     material.use_nodes = True
-    nodes = Nodes(material.node_tree)
-    nodes.tree.nodes.clear()
+    nodes = Nodes(material.node_tree); nodes.tree.nodes.clear()
     output = nodes.node("ShaderNodeOutputMaterial")
     if data.finish == COURSED:
-        coursed_surface(nodes, data, output)
+        coursed_surface(nodes, data, output, vis)
     elif data.finish == SOIL:
-        _noise_surface(nodes, data, output, SOIL_SCALE, SOIL_DETAIL, (rgba(SOIL_DARK), rgba(SOIL_LIGHT)), SOIL_BUMP, BRICK_BUMP_M)
+        so = vis["soil"]
+        _noise_surface(nodes, data, output, so["scale"], so["detail"],
+                       (rgba(so["dark"]), rgba(so["light"])), so["bump"], vis["brick"]["bump_m"], vis)
     elif data.finish == METAL:
-        bsdf = _glow_bsdf(nodes, data)
+        bsdf = _glow_bsdf(nodes, data, vis)
         bsdf.inputs["Base Color"].default_value = rgba(data.color)
         nodes.wire(bsdf, "BSDF", output, "Surface")
     else:
-        _noise_surface(nodes, data, output, 1. / (data.grain_mm * MM), GRAIN_DETAIL, tuple(rgba(data.color, g) for g in GRAIN_GAINS), GRAIN_BUMP, data.grain_mm * GRAIN_RELIEF)
+        gr = vis["grain"]
+        _noise_surface(nodes, data, output, 1. / (data.grain_mm * MM), gr["detail"],
+                       tuple(rgba(data.color, g) for g in gr["gains"]), gr["bump"], data.grain_mm * gr["relief"], vis)
     return material
 
-def add_glow(existing: bpy.types.Material, emissivity: float) -> None:
+def add_glow(existing: bpy.types.Material, emissivity: float, vis: dict) -> None:
     existing.use_nodes = True
     nodes = Nodes(existing.node_tree)
     for output in list(nodes.tree.nodes):
         if output.type != "OUTPUT_MATERIAL" or not output.inputs["Surface"].is_linked:
             continue
         prior = output.inputs["Surface"].links[0].from_socket
-        color, strength = incandescence(nodes, emissivity)
+        color, strength = incandescence(nodes, emissivity, vis)
         light = nodes.node("ShaderNodeEmission")
         nodes.wire(color, "Color", light, "Color")
         nodes.wire(strength, 0, light, "Strength")
@@ -829,24 +807,22 @@ def add_glow(existing: bpy.types.Material, emissivity: float) -> None:
         nodes.wire(add, 0, output, "Surface")
 
 class EnvironmentHeat:
-    def __init__(self, objects: list[bpy.types.Object], grid: Grid, default, ambient: float):
+    def __init__(self, objects: list[bpy.types.Object], grid: Grid, default, ambient: float, vis: dict):
         self.samples, self.ambient, linked = [], ambient, set()
         material, shader = default
         for obj in objects:
             mesh = obj.data
             world, _ = mesh_world(mesh, np.array(obj.matrix_world))
             verts = np.flatnonzero(np.all((world >= grid.low) & (world < grid.high), axis=1))
-            if not verts.size:
-                continue
+            if not verts.size: continue
             kelvin = np.full(len(world), ambient, np.float32)
             attr = mesh.attributes.get("kelvin") or mesh.attributes.new("kelvin", "FLOAT", "POINT")
             attr.data.foreach_set("value", kelvin)
             self.samples.append((mesh, verts, grid.indices(world[verts]), kelvin))
-            if not mesh.materials:
-                mesh.materials.append(shader)
+            if not mesh.materials: mesh.materials.append(shader)
             for m in mesh.materials:
                 if m != shader and m not in linked:
-                    linked.add(m); add_glow(m, material.emissivity)
+                    linked.add(m); add_glow(m, material.emissivity, vis)
 
     def update(self, frame: Arrays):
         for mesh, verts, ids, kelvin in self.samples:
@@ -857,7 +833,7 @@ class EnvironmentHeat:
                 mesh.attributes["kelvin"].data.foreach_set("value", kelvin)
                 mesh.update()
 
-def lighting(spec: Scene, config: Config):
+def lighting(spec: Scene):
     scene = bpy.context.scene
     scene.render.engine = "BLENDER_EEVEE"
     scene.view_settings.view_transform = "AgX"
@@ -870,7 +846,7 @@ def lighting(spec: Scene, config: Config):
     alt, az, _ = spec.sun
     sky = nodes.node("ShaderNodeTexSky")
     sky.sky_type, sky.sun_elevation, sky.sun_rotation, sky.sun_disc = "MULTIPLE_SCATTERING", math.radians(alt), math.radians(az), False
-    dome = nodes.node("ShaderNodeBackground", Strength=SKY_LIGHT)
+    dome = nodes.node("ShaderNodeBackground", Strength=spec.sky_light)
     nodes.wire(sky, "Color", dome, "Color")
     nodes.wire(dome, "Background", nodes.node("ShaderNodeOutputWorld"), "Surface")
     if hasattr(scene.world, "use_sun_shadow"): scene.world.use_sun_shadow = False
@@ -885,8 +861,7 @@ def _resample(field: np.ndarray, factor: int, axis: int) -> np.ndarray:
     return np.take(field, lo, axis) * (1. - w) + np.take(field, hi, axis) * w
 
 def _box(field: np.ndarray, width: int, axis: int) -> np.ndarray:
-    if width < 2:
-        return field
+    if width < 2: return field
     pad = [(0, 0)] * field.ndim; pad[axis] = (width // 2, width - 1 - width // 2)
     tot = np.cumsum(np.pad(field, pad, mode="edge"), axis=axis, dtype=np.float32)
     tot = np.concatenate((np.zeros_like(np.take(tot, [0], axis)), tot), axis)
@@ -898,9 +873,9 @@ def _refine(field: np.ndarray, factor: int) -> np.ndarray:
         field = _box(_resample(field, factor, axis), factor, axis)
     return field
 
-def _into_solids(field: np.ndarray, air: np.ndarray) -> np.ndarray:
+def _into_solids(field: np.ndarray, air: np.ndarray, reach: int) -> np.ndarray:
     val, known = np.where(air, field, 0.).astype(np.float32), air.astype(np.float32)
-    for _ in range(AIR_REACH):
+    for _ in range(reach):
         v, k = np.pad(val * known, 1), np.pad(known, 1)
         tot = v[2:, 1:-1, 1:-1] + v[:-2, 1:-1, 1:-1] + v[1:-1, 2:, 1:-1] + v[1:-1, :-2, 1:-1] + v[1:-1, 1:-1, 2:] + v[1:-1, 1:-1, :-2]
         wt = k[2:, 1:-1, 1:-1] + k[:-2, 1:-1, 1:-1] + k[1:-1, 2:, 1:-1] + k[1:-1, :-2, 1:-1] + k[1:-1, 1:-1, 2:] + k[1:-1, 1:-1, :-2]
@@ -908,7 +883,7 @@ def _into_solids(field: np.ndarray, air: np.ndarray) -> np.ndarray:
         val, known = np.where(grow, tot / np.maximum(wt, 1.), val), np.where(grow, 1., known)
     return val
 
-def air_signals(grid: Grid, data: Arrays) -> dict[str, np.ndarray]:
+def air_signals(grid: Grid, data: Arrays, ambient_c: float, reach: int) -> dict[str, np.ndarray]:
     nx, ny, nz = (int(v) for v in grid.shape); shape = (nz, ny, nx)
     cube = lambda a: np.asarray(a, np.float32).reshape(shape)
     gas = np.asarray(data["gas"], np.float32)
@@ -917,7 +892,7 @@ def air_signals(grid: Grid, data: Arrays) -> dict[str, np.ndarray]:
     wind = np.asarray(data["wind"], np.float32).reshape(3)
     vel = np.asarray(data["velocity"], np.float32).reshape(shape + (3,))
     raw = {
-        "heat": np.maximum(cube(data["temperature"]) - (AIR_AMBIENT_C + K0), 0.),
+        "heat": np.maximum(cube(data["temperature"]) - (ambient_c + K0), 0.),
         "spent": np.clip(1. - ox / max(float(np.median(ox[air])), 1e-4), 0., 1.),
         "stir": np.linalg.norm(vel - wind, axis=-1) / max(float(np.linalg.norm(wind)), 0.5),
         "vapor": np.maximum(vap - float(np.median(vap[air])), 0.),
@@ -925,16 +900,17 @@ def air_signals(grid: Grid, data: Arrays) -> dict[str, np.ndarray]:
         "flame": np.maximum(cube(data["flame"]), 0.),
         "radiation": cube(data["radiation"]) if "radiation" in data else np.zeros(shape, np.float32),
     }
-    return {k: (_into_solids(v, air) if v.any() else v) for k, v in raw.items()}
+    return {k: (_into_solids(v, air, reach) if v.any() else v) for k, v in raw.items()}
 
-def air_look(grid: Grid, data: Arrays, tracer: np.ndarray | None = None):
-    factor = max(1, round(float(grid.step) / AIR_VOXEL_MM))
-    shape = tuple((int(v) + 2 * AIR_PAD) * factor for v in grid.shape)
-    signals = air_signals(grid, data)
+def air_look(grid: Grid, data: Arrays, ambient_c: float, vis: dict, tracer: np.ndarray | None = None):
+    pad, reach = int(vis["air_pad"]), int(vis["air_reach"])
+    factor = max(1, round(float(grid.step) / float(vis["air_voxel_mm"])))
+    shape = tuple((int(v) + 2 * pad) * factor for v in grid.shape)
+    signals = air_signals(grid, data, ambient_c, reach)
     if tracer is not None and tracer.any():
         nx, ny, nz = (int(v) for v in grid.shape)
-        signals["tracer"] = _into_solids(tracer, np.asarray(data["material"]).reshape((nz, ny, nx)) == 0)
-    s = {k: (_refine(np.pad(v, AIR_PAD).transpose(2, 1, 0), factor) if v.any() else np.float32(0.)) for k, v in signals.items()}
+        signals["tracer"] = _into_solids(tracer, np.asarray(data["material"]).reshape((nz, ny, nx)) == 0, reach)
+    s = {k: (_refine(np.pad(v, pad).transpose(2, 1, 0), factor) if v.any() else np.float32(0.)) for k, v in signals.items()}
     heat = s["heat"]; warm = 1. - np.exp(-heat / 120.); hot = np.clip(heat / 900., 0., 1.)
     fire = 1. - np.exp(-s["flame"] / 2.e4)
     rad = np.sign(s["radiation"]) * np.clip((np.abs(s["radiation"]) - 2.e4) / 1.6e5, 0., 1.)
@@ -947,15 +923,17 @@ def air_look(grid: Grid, data: Arrays, tracer: np.ndarray | None = None):
         (0.5 * fire, (1.00, 0.80, 0.50)),
     ]
     if "tracer" in s:
-        parts.append((TRACER_DENSITY * np.clip((s["tracer"] - TRACER_FLOOR) / (0.46 - TRACER_FLOOR), 0., 1.), (0.12, 0.36, 0.74)))
+        tf = float(vis["tracer_floor"])
+        parts.append((float(vis["tracer_density"]) * np.clip((s["tracer"] - tf) / (0.46 - tf), 0., 1.), (0.12, 0.36, 0.74)))
     density = np.zeros(shape, np.float32)
     for part, _ in parts: density += part
-    active = density >= AIR_FLOOR; density[~active] = 0.
+    active = density >= float(vis["air_floor"]); density[~active] = 0.
     on = lambda f: f[active] if np.ndim(f) else np.asarray(f)
     color, glow = np.zeros(shape + (3,), np.float32), np.zeros(shape + (3,), np.float32)
     color[active] = sum(on(p)[..., None] * np.array(t, np.float32) for p, t in parts) / density[active][..., None]
     shine = on(heat)
-    ramp = np.stack([np.interp(shine, HEAT_STOPS, [c[k] for c in HEAT_COLORS]) for k in range(3)], -1)
+    hs, hc = vis["heat_stops"], vis["heat_colors"]
+    ramp = np.stack([np.interp(shine, hs, [c[k] for c in hc]) for k in range(3)], -1)
     lit = ramp * (8. * on(warm) ** 2 + 60. * on(hot))[..., None]
     lit += np.array((1.00, 0.85, 0.55), np.float32) * (12. * on(fire))[..., None]
     lit += np.where(on(rad)[..., None] >= 0., np.array((0.90, 0.15, 0.05)), np.array((0.20, 0.40, 1.00))) * (0.8 * np.abs(on(rad)))[..., None]
@@ -973,25 +951,34 @@ def _air_material() -> bpy.types.Material:
     return mat
 
 class AirVolume:
-    def __init__(self):
+    def __init__(self, vis: dict):
         import openvdb
-        self.vdb = openvdb
+        self.vdb, self.vis = openvdb, vis
         self.folder = Path(bpy.app.tempdir) / AIR_FOLDER
         self.folder.mkdir(parents=True, exist_ok=True)
-        bpy.context.preferences.system.memory_cache_limit = AIR_CACHE_MB
+        bpy.context.preferences.system.memory_cache_limit = int(vis["air_cache_mb"])
         bpy.context.preferences.is_dirty = False
         self.obj, self.serial, self.files = None, 0, []
+        atexit.register(self.cleanup)
+
+    def cleanup(self) -> None:
+        for p in list(self.files):
+            try: p.unlink(missing_ok=True)
+            except OSError: pass
+        self.files.clear()
+        shutil.rmtree(self.folder, ignore_errors=True)
 
     def _grid(self, kind, name: str, values: np.ndarray, voxel: float):
         g = kind(); g.copyFromArray(values); g.name = name
         g.transform = self.vdb.createLinearTransform(voxelSize=voxel)
         return g
 
-    def update(self, grid: Grid, data: Arrays, tracer: np.ndarray | None = None) -> None:
+    def update(self, grid: Grid, data: Arrays, ambient_c: float, tracer: np.ndarray | None = None) -> None:
         clock = time.perf_counter()
-        density, color, glow, factor = air_look(grid, data, tracer)
+        density, color, glow, factor = air_look(grid, data, ambient_c, self.vis, tracer)
         voxel = float(grid.step) * MM / factor
         self.serial += 1
+        self.folder.mkdir(parents=True, exist_ok=True)
         path = self.folder / f"air-{self.serial:06d}.vdb"
         self.vdb.write(str(path), grids=[
             self._grid(self.vdb.FloatGrid, "density", density, voxel),
@@ -1001,12 +988,13 @@ class AirVolume:
         if self.obj is None:
             vol = bpy.data.volumes.new("Air"); vol.filepath = str(path); vol.materials.append(_air_material())
             self.obj = link("Air", vol)
-            self.obj.location = Vector(((np.asarray(grid.low, float) - AIR_PAD * float(grid.step)) * MM + HALF * voxel).tolist())
+            self.obj.location = Vector(((np.asarray(grid.low, float) - int(self.vis["air_pad"]) * float(grid.step)) * MM + HALF * voxel).tolist())
         else:
             self.obj.data.filepath = str(path)
         self.files.append(path)
-        while len(self.files) > AIR_FILES:
-            self.files.pop(0).unlink()
+        while len(self.files) > int(self.vis["air_files"]):
+            try: self.files.pop(0).unlink(missing_ok=True)
+            except OSError: pass
         print(f"Air volume {density.shape[0]}x{density.shape[1]}x{density.shape[2]} voxels of {voxel / MM:.0f} mm, {int(np.count_nonzero(density))} active, peak density {float(density.max()):.2f}, written in {time.perf_counter() - clock:.3f} s", flush=True)
 
 def _wind_basis(wind: np.ndarray) -> tuple[np.ndarray, np.ndarray, float]:
@@ -1017,36 +1005,26 @@ def _wind_basis(wind: np.ndarray) -> tuple[np.ndarray, np.ndarray, float]:
     w_perp = np.array((-w_dir[1], w_dir[0], 0.), np.float32)
     return w_dir, w_perp, max(float(np.linalg.norm(w)), 0.5)
 
-def _rake_bounds(grid: Grid, subject_box: tuple[np.ndarray, np.ndarray] | None,
-                 w_dir: np.ndarray, w_perp: np.ndarray):
-    lo_g = np.asarray(grid.low, np.float32) * MM
-    hi_g = np.asarray(grid.high, np.float32) * MM
-    if subject_box is not None:
-        lo_s, hi_s = (np.asarray(subject_box[0], np.float32), np.asarray(subject_box[1], np.float32))
-    else:
-        lo_s, hi_s = lo_g, hi_g
-    corners = np.array([(x, y, z) for x in (lo_s[0], hi_s[0])
-                        for y in (lo_s[1], hi_s[1])
-                        for z in (lo_s[2], hi_s[2])], np.float32)
-    u_vals = corners @ w_dir
-    v_vals = corners @ w_perp
+def _rake_bounds(grid: Grid, subject_box: tuple[np.ndarray, np.ndarray] | None, w_dir: np.ndarray, w_perp: np.ndarray):
+    lo_g, hi_g = np.asarray(grid.low, np.float32) * MM, np.asarray(grid.high, np.float32) * MM
+    lo_s, hi_s = (np.asarray(subject_box[0], np.float32), np.asarray(subject_box[1], np.float32)) if subject_box is not None else (lo_g, hi_g)
+    corners = np.array([(x, y, z) for x in (lo_s[0], hi_s[0]) for y in (lo_s[1], hi_s[1]) for z in (lo_s[2], hi_s[2])], np.float32)
+    u_vals, v_vals = corners @ w_dir, corners @ w_perp
     return lo_g, hi_g, lo_s, hi_s, float(u_vals.min()), float(u_vals.max()), float(v_vals.min()), float(v_vals.max())
 
 def _sample_trilinear(field: np.ndarray, ix: np.ndarray, iy: np.ndarray, iz: np.ndarray) -> np.ndarray:
     nz, ny, nx = field.shape[:3]
-    x = np.clip(ix, 0., nx - 1.0001); y = np.clip(iy, 0., ny - 1.0001); z = np.clip(iz, 0., nz - 1.0001)
+    x, y, z = np.clip(ix, 0., nx - 1.0001), np.clip(iy, 0., ny - 1.0001), np.clip(iz, 0., nz - 1.0001)
     x0, y0, z0 = np.floor(x).astype(np.intp), np.floor(y).astype(np.intp), np.floor(z).astype(np.intp)
     x1, y1, z1 = np.minimum(x0 + 1, nx - 1), np.minimum(y0 + 1, ny - 1), np.minimum(z0 + 1, nz - 1)
     fx, fy, fz = (x - x0).astype(np.float32), (y - y0).astype(np.float32), (z - z0).astype(np.float32)
-    if field.ndim == 4:
-        fx, fy, fz = fx[..., None], fy[..., None], fz[..., None]
+    if field.ndim == 4: fx, fy, fz = fx[..., None], fy[..., None], fz[..., None]
     c0 = (field[z0, y0, x0] * (1. - fx) + field[z0, y0, x1] * fx) * (1. - fy) + (field[z0, y1, x0] * (1. - fx) + field[z0, y1, x1] * fx) * fy
     c1 = (field[z1, y0, x0] * (1. - fx) + field[z1, y0, x1] * fx) * (1. - fy) + (field[z1, y1, x0] * (1. - fx) + field[z1, y1, x1] * fx) * fy
     return c0 * (1. - fz) + c1 * fz
 
 def _stream_material() -> bpy.types.Material:
-    if (existing := bpy.data.materials.get("Wind streamlines")) is not None:
-        return existing
+    if (existing := bpy.data.materials.get("Wind streamlines")) is not None: return existing
     mat = bpy.data.materials.new("Wind streamlines"); mat.use_nodes = True
     nodes = Nodes(mat.node_tree); nodes.tree.nodes.clear()
     col = nodes.attribute("stream_color")
@@ -1055,12 +1033,11 @@ def _stream_material() -> bpy.types.Material:
     nodes.wire(bsdf, "BSDF", nodes.node("ShaderNodeOutputMaterial"), "Surface")
     return mat
 
-def _speed_rgba(ratio: np.ndarray) -> np.ndarray:
-    stops = np.array((0.03, 0.28, 0.78, 1.18), np.float32)
-    r = np.interp(ratio, stops, (0.18, 0.00, 0.00, 0.96)).astype(np.float32)
-    g = np.interp(ratio, stops, (0.04, 0.24, 0.58, 0.26)).astype(np.float32)
-    b = np.interp(ratio, stops, (0.76, 0.90, 0.56, 0.02)).astype(np.float32)
-    return np.stack((r, g, b, np.ones_like(r)), axis=-1)
+def _speed_rgba(ratio: np.ndarray, vis: dict) -> np.ndarray:
+    stops = np.array(vis["stream_stops"], np.float32)
+    rgb = vis["stream_rgb"]
+    ch = [np.interp(ratio, stops, [c[k] for c in rgb]).astype(np.float32) for k in range(3)]
+    return np.stack((*ch, np.ones_like(ch[0])), axis=-1)
 
 def _rake_seeds(lo_g, hi_g, w_dir, w_perp, step_m, u_pos, v0, v1, n_v, z0, z1, n_z) -> np.ndarray:
     vs = np.linspace(v0, v1, n_v, dtype=np.float32)
@@ -1069,18 +1046,20 @@ def _rake_seeds(lo_g, hi_g, w_dir, w_perp, step_m, u_pos, v0, v1, n_v, z0, z1, n
                    lo_g + 0.75 * step_m, hi_g - 0.75 * step_m) for z in zs for v in vs]
     return np.asarray(pts, np.float32)
 
-def _interior_cavity_mask(grid: Grid, air: np.ndarray,
-                          subject_box: tuple[np.ndarray, np.ndarray] | None) -> np.ndarray:
+def _interior_cavity_mask(grid: Grid, air: np.ndarray, subject_box: tuple[np.ndarray, np.ndarray] | None) -> np.ndarray:
     nz, ny, nx = air.shape
     step_m, lo_g = float(grid.step) * MM, np.asarray(grid.low, np.float32) * MM
     solid = (~air).astype(np.int32)
     if subject_box is not None:
         lo_s, hi_s = (np.asarray(subject_box[0], np.float32), np.asarray(subject_box[1], np.float32))
+        span = hi_s - lo_s
         i0 = np.clip(np.floor((lo_s - lo_g) / step_m).astype(int), 0, (nx, ny, nz))
         i1 = np.clip(np.ceil((hi_s - lo_g) / step_m).astype(int), 0, (nx, ny, nz))
     else:
+        span = np.asarray(grid.shape, np.float32) * step_m
         i0, i1 = np.zeros(3, int), np.array((nx, ny, nz), int)
-    r_xy, r_z = max(4, int(round(0.32 / step_m))), max(3, int(round(0.28 / step_m)))
+    r_xy = max(4, min(32, int(round(max(0.15, 0.26 * min(float(span[0]), float(span[1]))) / step_m))))
+    r_z = max(3, min(24, int(round(max(0.15, 0.31 * float(span[2])) / step_m))))
     cx = np.pad(np.cumsum(solid, axis=2), ((0, 0), (0, 0), (1, 0)))
     cy = np.pad(np.cumsum(solid, axis=1), ((0, 0), (1, 0), (0, 0)))
     cz = np.pad(np.cumsum(solid, axis=0), ((1, 0), (0, 0), (0, 0)))
@@ -1097,8 +1076,7 @@ def _interior_cavity_mask(grid: Grid, air: np.ndarray,
 
 def _sample_cavity_seeds(grid: Grid, cavity_mask: np.ndarray, target: int) -> np.ndarray:
     coords = np.argwhere(cavity_mask)
-    if not len(coords) or target <= 0:
-        return np.empty((0, 3), np.float32)
+    if not len(coords) or target <= 0: return np.empty((0, 3), np.float32)
     if len(coords) > target:
         s = max(1, int(round((len(coords) / float(target)) ** (1. / 3.))))
         sub = coords[(coords[:, 0] % s == 0) & (coords[:, 1] % s == 0) & (coords[:, 2] % s == 0)]
@@ -1109,8 +1087,8 @@ def _sample_cavity_seeds(grid: Grid, cavity_mask: np.ndarray, target: int) -> np
     return lo_g + (coords[:, ::-1].astype(np.float32) + 0.5) * step_m
 
 class WindStreamlines:
-    def __init__(self):
-        self.obj = None
+    def __init__(self, vis: dict):
+        self.obj, self.vis = None, vis
 
     def hide(self) -> None:
         if self.obj is not None:
@@ -1127,17 +1105,13 @@ class WindStreamlines:
         sample_v = lambda p: _sample_trilinear(vel_air, *((p - lo_g) / step_m - 0.5).T)
         for _ in range(max_steps):
             ids = np.flatnonzero(active)
-            if not ids.size:
-                break
+            if not ids.size: break
             p_cur = pts[ids]
             v1 = sample_v(p_cur); s1 = np.linalg.norm(v1, axis=-1); ok1 = s1 >= STREAM_MIN_SPEED
             for k, lid in enumerate(ids):
-                if ok1[k]:
-                    traces[lid].append(p_cur[k].copy()); speeds[lid].append(float(s1[k]))
-                else:
-                    active[lid] = False
-            if not ok1.any():
-                break
+                if ok1[k]: traces[lid].append(p_cur[k].copy()); speeds[lid].append(float(s1[k]))
+                else: active[lid] = False
+            if not ok1.any(): break
             ids, p_cur = ids[ok1], p_cur[ok1]
             v2 = sample_v(p_cur + 0.5 * ds * (sign * v1[ok1]) / s1[ok1, None])
             s2 = np.linalg.norm(v2, axis=-1); ok2 = s2 >= STREAM_MIN_SPEED
@@ -1151,12 +1125,11 @@ class WindStreamlines:
 
     def update(self, grid: Grid, data: Arrays, subject_box: tuple[np.ndarray, np.ndarray] | None) -> None:
         clock = time.perf_counter()
-        nx, ny, nz = (int(v) for v in grid.shape)
-        step_m = float(grid.step) * MM
+        nx, ny, nz = (int(v) for v in grid.shape); step_m = float(grid.step) * MM
         air = np.asarray(data["material"]).reshape((nz, ny, nx)) == 0
         vel_air = np.where(air[..., None], np.asarray(data["velocity"], np.float32).reshape((nz, ny, nx, 3)), 0.)
         w_dir, w_perp, w_ref = _wind_basis(data["wind"])
-        lo_g, hi_g, lo_s, hi_s, u_min, _u_max, v_min, v_max = _rake_bounds(grid, subject_box, w_dir, w_perp)
+        lo_g, hi_g, lo_s, hi_s, u_min, _, v_min, v_max = _rake_bounds(grid, subject_box, w_dir, w_perp)
         rake_pts = _rake_seeds(lo_g, hi_g, w_dir, w_perp, step_m, u_min - max(0.20, 3. * step_m), v_min, v_max,
                                STREAM_ACROSS, max(float(lo_s[2]) + 0.03, float(lo_g[2]) + 1.1 * step_m, 0.03),
                                min(float(hi_s[2]) + 0.03, float(hi_g[2]) - 1.5 * step_m), STREAM_HEIGHT)
@@ -1179,8 +1152,7 @@ class WindStreamlines:
         k_idx = np.arange(STREAM_SIDES, dtype=np.int32)[None, :]; k_next = (k_idx + 1) % STREAM_SIDES
         all_v, all_f, all_c, v_off, kept = [], [], [], 0, 0
         for pts_list, spd_list, cav in zip(traces, speeds, is_cavity):
-            if len(pts_list) < 4:
-                continue
+            if len(pts_list) < 4: continue
             kept += 1; P = np.asarray(pts_list, np.float32); S = np.asarray(spd_list, np.float32); n = len(P)
             T = np.empty_like(P); T[0] = P[1] - P[0]; T[-1] = P[-1] - P[-2]; T[1:-1] = P[2:] - P[:-2]
             T /= np.maximum(np.linalg.norm(T, axis=-1, keepdims=True), 1e-6)
@@ -1196,21 +1168,19 @@ class WindStreamlines:
                     N /= nl
                 rings[i] = P[i] + rad * (cos_a * N + sin_a * np.cross(T[i], N))
             all_v.append(rings.reshape(-1, 3))
-            all_c.append(np.repeat(_speed_rgba(S / w_ref), STREAM_SIDES, axis=0))
+            all_c.append(np.repeat(_speed_rgba(S / w_ref, self.vis), STREAM_SIDES, axis=0))
             ii = np.arange(n - 1, dtype=np.int32)[:, None]
             v00, v01 = v_off + ii * STREAM_SIDES + k_idx, v_off + ii * STREAM_SIDES + k_next
             all_f.append(np.stack((v00, v01, v01 + STREAM_SIDES, v00 + STREAM_SIDES), axis=-1).reshape(-1, 4))
             v_off += n * STREAM_SIDES
-        if not all_v:
-            self.hide(); return
+        if not all_v: self.hide(); return
         verts, faces, colors = np.concatenate(all_v), np.concatenate(all_f), np.concatenate(all_c)
         mesh = bpy.data.meshes.new("Wind Streamlines")
         mesh.from_pydata(verts.tolist(), [], faces.tolist())
         mesh.polygons.foreach_set("use_smooth", [True] * len(mesh.polygons))
         mesh.color_attributes.new("stream_color", "FLOAT_COLOR", "POINT").data.foreach_set("color", colors.ravel().tolist())
         mesh.materials.append(_stream_material()); mesh.update()
-        if self.obj is None:
-            self.obj = link("Wind Streamlines", mesh)
+        if self.obj is None: self.obj = link("Wind Streamlines", mesh)
         else:
             old, self.obj.data = self.obj.data, mesh
             if old.users == 0: bpy.data.meshes.remove(old)
@@ -1223,12 +1193,10 @@ class WindSmokeTracer:
 
     def reset(self) -> None:
         self.field = self.last_frame = self._emitter = self._emitter_key = None
-        if self._gpu is not None:
-            self._gpu.reset()
+        if self._gpu is not None: self._gpu.reset()
 
     def _build_emitter(self, grid: Grid, air: np.ndarray, subject_box, w_dir: np.ndarray, w_perp: np.ndarray):
-        nz, ny, nx = air.shape
-        step_m = float(grid.step) * MM
+        nz, ny, nx = air.shape; step_m = float(grid.step) * MM
         lo_g, hi_g, lo_s, hi_s, u_min, u_max, v_min, v_max = _rake_bounds(grid, subject_box, w_dir, w_perp)
         rake = _rake_seeds(lo_g, hi_g, w_dir, w_perp, step_m, u_min - max(0.18, 2.8 * step_m),
                            v_min - 0.06, v_max + 0.06, TRACER_ACROSS,
@@ -1273,8 +1241,7 @@ class WindSmokeTracer:
         max_v = max(float(np.linalg.norm(vel_air, axis=-1).max()), w_ref, 0.5)
         n_sub = max(1, min(24, int(math.ceil(max_v * dt_sim / (1.15 * step_m)))))
         from nvidia import TracerGPU
-        if self._gpu is None or self._gpu.shape != shape:
-            self._gpu = TracerGPU(shape)
+        if self._gpu is None or self._gpu.shape != shape: self._gpu = TracerGPU(shape)
         self.field = self._gpu.step(vel_air, air, self._emitter, key, n_sub, float(dt_sim / (n_sub * step_m)))
         print(f"Wind smoke tracer (GPU): {n_sub} substeps ({dt_sim:.2f} s sim, {self._n_cav} cavity), peak {float(self.field.max()):.2f} in {time.perf_counter() - clock:.3f} s", flush=True)
         return self.field
@@ -1286,23 +1253,30 @@ class View:
         self.region = next(r for r in self.area.regions if r.type == "WINDOW")
         self.ui = next(r for r in self.area.regions if r.type == "UI")
         self.space = self.area.spaces.active
-        self.space.show_region_ui = True
         self.space.overlay.show_overlays = self.space.show_gizmo = False
-        self.config, self.bodies, self.glowing = config, [], set()
+        self.config, self.bodies, self.environment, self.glowing = config, [], [], set()
         self.view_azimuth, self.view_elevation = float(view_azimuth), float(view_elevation)
-        self.subject_box = self.streamlines = self.smoke_tracer = self.fields = None
+        self.subject_box = self.streamlines = self.smoke_tracer = self.fields = self.vis = None
 
     def context(self):
         return bpy.context.temp_override(window=self.window, area=self.area, region=self.region)
 
     def load(self, spec: Scene):
+        if self.fields is not None:
+            self.fields.cleanup()
+        if bpy.context.scene.rigidbody_world is not None:
+            bpy.ops.rigidbody.world_remove()
         for obj in list(bpy.context.scene.objects):
             bpy.data.objects.remove(obj, do_unlink=True)
-        self.bodies.clear(); self.environment = []
+        for col in (bpy.data.meshes, bpy.data.volumes, bpy.data.materials):
+            for block in list(col):
+                if block.users == 0: col.remove(block)
+        self.bodies.clear(); self.environment.clear(); self.glowing.clear()
         self.fields = self.streamlines = self.smoke_tracer = self.subject_box = None
-        self.materials = {m.name: (m, surface_material(m)) for m in spec.materials}
+        self.vis = spec.visuals
+        self.materials = {m.name: (m, surface_material(m, self.vis)) for m in spec.materials}
         self.ground = spec.environment.material
-        lighting(spec, self.config)
+        lighting(spec)
         self.space.region_3d.view_perspective = "PERSP"
         self.space.clip_start, self.space.clip_end = CLIP_START, CLIP_END
         eevee = bpy.context.scene.eevee
@@ -1311,22 +1285,24 @@ class View:
         sh = self.space.shading; sh.type = "MATERIAL"
         sh.use_scene_lights = sh.use_scene_world = sh.use_scene_lights_render = sh.use_scene_world_render = True
 
-    def assemble(self, items: tuple[Item, ...]):
+    def assemble(self, items: tuple[Item, ...], up_axis: str | None = None):
         for body in self.bodies:
             m = body.data; bpy.data.objects.remove(body, do_unlink=True); bpy.data.meshes.remove(m)
         self.bodies, self.masses, self.vertices, self.local_bounds = [], [], [], []
+        by_file: dict[str, dict[str, tuple[bpy.types.Mesh, float]]] = {}
         for item in items:
             material, shader = self.materials[item.material]
-            mesh, volume = body_mesh(item)
+            if item.file not in by_file:
+                by_file[item.file] = import_named_meshes(project(item.file), up_axis)
+            mesh, volume = by_file[item.file][item.name]
             if item.photo and len(mesh.materials):
                 for skin in mesh.materials:
                     if skin is not None and skin.name not in self.glowing:
-                        add_glow(skin, material.emissivity); self.glowing.add(skin.name)
+                        add_glow(skin, material.emissivity, self.vis); self.glowing.add(skin.name)
             else:
                 mesh.materials.clear()
                 for poly in mesh.polygons: poly.material_index = 0
                 mesh.materials.append(shader)
-            mesh.use_fake_user = False
             coords = np.empty((len(mesh.vertices), 3), np.float32)
             mesh.vertices.foreach_get("co", coords.ravel())
             local = coords / MM
@@ -1364,18 +1340,20 @@ class View:
             if m.users == 0: bpy.data.meshes.remove(m)
         self.environment = kept
 
-    def build_earth(self, items: tuple[Item, ...]) -> None:
+    def build_earth(self, items: tuple[Item, ...], spec: Scene) -> None:
+        if not spec.ground_enabled: return
         lo, hi = subject_bounds(items, self.local_bounds)
-        low = np.array((lo[0] - EARTH_APRON_MM, lo[1] - EARTH_APRON_MM, -EARTH_DEPTH_MM), float)
-        high = np.array((hi[0] + EARTH_APRON_MM, hi[1] + EARTH_APRON_MM, 0.), float)
+        apron, depth = spec.ground_margin_m / MM, spec.ground_depth_m / MM
+        low = np.array((lo[0] - apron, lo[1] - apron, -depth), float)
+        high = np.array((hi[0] + apron, hi[1] + apron, 0.), float)
         mesh, bm = bpy.data.meshes.new("Ground"), bmesh.new()
         bmesh.ops.create_cube(bm, size=1.)
         bmesh.ops.scale(bm, vec=Vector(((high - low) * MM).tolist()), verts=list(bm.verts))
         bmesh.ops.translate(bm, vec=Vector(((high + low) * 0.5 * MM).tolist()), verts=list(bm.verts))
         for f in bm.faces: f.smooth = False
         bm.to_mesh(mesh); bm.free(); mesh.update()
-        mesh.attributes.new("kelvin", "FLOAT", "POINT").data.foreach_set("value", np.full(len(mesh.vertices), EARTH_INITIAL_C + K0, np.float32))
-        mesh.materials.append(surface_material(replace(self.materials[self.ground][0], name="Ground", finish=SOIL)))
+        mesh.attributes.new("kelvin", "FLOAT", "POINT").data.foreach_set("value", np.full(len(mesh.vertices), self.config.ambient_c + K0, np.float32))
+        mesh.materials.append(surface_material(replace(self.materials[self.ground][0], name="Ground", finish=SOIL), self.vis))
         self.environment.append(link("Ground", mesh))
         bpy.context.view_layer.update()
 
@@ -1400,10 +1378,10 @@ class View:
             tracer = self.smoke_tracer.step(grid, data, frame, self.config.fps, self.subject_box)
         elif self.smoke_tracer is not None:
             self.smoke_tracer.reset()
-        if self.fields is None: self.fields = AirVolume()
-        self.fields.update(grid, data, tracer)
+        if self.fields is None: self.fields = AirVolume(self.vis)
+        self.fields.update(grid, data, self.config.ambient_c, tracer)
         if wind_streamlines:
-            if self.streamlines is None: self.streamlines = WindStreamlines()
+            if self.streamlines is None: self.streamlines = WindStreamlines(self.vis)
             self.streamlines.update(grid, data, self.subject_box)
         elif self.streamlines is not None:
             self.streamlines.hide()
@@ -1432,48 +1410,119 @@ class Phase(StrEnum):
 def processor_name() -> str:
     if sys.platform == "win32":
         import winreg
-        with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE,
-                            r"HARDWARE\DESCRIPTION\System\CentralProcessor\0") as key:
-            name, _kind = winreg.QueryValueEx(key, "ProcessorNameString")
+        with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, r"HARDWARE\DESCRIPTION\System\CentralProcessor\0") as key:
+            name, _ = winreg.QueryValueEx(key, "ProcessorNameString")
         return str(name).strip()
     import platform
     return platform.processor() or platform.machine()
 
 def log_hardware():
     threads = os.cpu_count()
-    if not threads:
-        raise RuntimeError("CPU thread count is unavailable")
+    if not threads: raise RuntimeError("CPU thread count is unavailable")
     print(f"CPU {processor_name()} {threads} threads", flush=True)
     print("Backend warp CUDA device cuda:0", flush=True)
 
 class Application:
     def __init__(self, args: argparse.Namespace):
         log_hardware()
+        self.server_sock = self._pending_client = self._reload_t0 = None
+        self.view = None
+        self._apply_args(args)
+
+    def _apply_args(self, args: argparse.Namespace):
         self.args, self.phase, self.frame, self.last_data, self.shots = args, Phase.READY, 0, None, {}
         for number, path in args.shot_at:
             self.shots.setdefault(int(number), []).append(Path(path))
+        world_cfg = load_world(args.mesh)
+        w = world_cfg["world"]
+        ambient_c = float(w["ambient_c"])
+        self.config = Config(cell_mm=args.cell, ambient_c=ambient_c)
         self.calm = args.calm
-        self.wind_speed = 0. if args.calm else float(args.wind_speed)
-        self.wind_angle = float(args.wind_angle) % 360.
+        wind_speed = float(w["wind"]["speed"]) if args.wind_speed is None else float(args.wind_speed)
+        wind_angle = float(w["wind"]["angle"]) if args.wind_angle is None else float(args.wind_angle)
+        self.wind_speed = 0. if args.calm else wind_speed
+        self.wind_angle = wind_angle % 360.
         self.wind_streamlines, self.wind_smoke = bool(args.wind_streamlines), bool(args.wind_smoke)
-        self.config = Config(cell_mm=args.cell, ambient_c=AIR_AMBIENT_C)
-        scene = bodies_scene(args.mesh, self.config, args.material, args.temperature, self.wind_speed, self.wind_angle)
         self.last = min(self.config.end_frame, args.stop_at) if args.stop_at else self.config.end_frame
-        w = bpy.context.scene
-        w.render.fps, w.render.fps_base = self.config.fps, 1.
-        w.frame_start, w.frame_end = 1, self.config.end_frame
-        w.frame_set(1); w.unit_settings.system = "METRIC"
+        bs = bpy.context.scene
+        bs.render.fps, bs.render.fps_base = self.config.fps, 1.
+        bs.frame_start, bs.frame_end = 1, self.config.end_frame
+        bs.frame_set(1); bs.unit_settings.system = "METRIC"
         az = VIEW_AZIMUTH if args.view_azimuth is None else float(args.view_azimuth)
         el = VIEW_ELEVATION if args.view_elevation is None else float(args.view_elevation)
-        self.view = View(self.config, view_azimuth=az, view_elevation=el)
-        with self.view.context():
-            self.view.load(scene); self.choose(scene)
+        if self.view is None:
+            self.view = View(self.config, view_azimuth=az, view_elevation=el)
+        else:
+            self.view.config, self.view.view_azimuth, self.view.view_elevation = self.config, az, el
+        if args.mesh is not None:
+            mat = args.material or world_cfg.get("material") or w["default_material"]
+            temp = float(world_cfg.get("temperature", ambient_c)) if args.temperature is None else float(args.temperature)
+            scene = bodies_scene(args.mesh, world_cfg, self.config, mat, temp, self.wind_speed, self.wind_angle)
+            with self.view.context():
+                self.view.load(scene); self.choose(scene)
+        else:
+            self.spec = None; self.items = ()
+
+    def reload(self, argv: list[str]) -> None:
+        self._reload_t0 = time.perf_counter()
+        new_args = arguments(argv)
+        new_args.serve = self.args.serve
+        self._apply_args(new_args)
+        if new_args.start and new_args.mesh is not None:
+            with self.view.context():
+                self.start()
+            bpy.app.timers.register(self.timer, first_interval=0.)
+
+    def start_server(self, port: int) -> None:
+        sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        sock.bind(("127.0.0.1", port))
+        sock.listen(4); sock.setblocking(False)
+        self.server_sock = sock
+        print(f"ForgeCAD server listening on 127.0.0.1:{port}", flush=True)
+        bpy.app.timers.register(self._poll_server, first_interval=0.05)
+
+    def _reply_client(self, payload: dict) -> None:
+        if self._pending_client is None: return
+        try:
+            self._pending_client.sendall((json.dumps(payload) + "\n").encode("utf-8"))
+        finally:
+            self._pending_client.close(); self._pending_client = None
+
+    def _poll_server(self) -> float | None:
+        if self.server_sock is None: return None
+        if self._pending_client is not None: return 0.05
+        try:
+            conn, _ = self.server_sock.accept()
+        except BlockingIOError:
+            return 0.05
+        conn.settimeout(5.)
+        chunks = []
+        while data := conn.recv(4096):
+            chunks.append(data)
+        req = json.loads(b"".join(chunks).decode("utf-8") or "{}")
+        if req.get("cmd") == "quit":
+            if self.view and self.view.fields: self.view.fields.cleanup()
+            try: conn.sendall((json.dumps({"ok": True, "quit": True}) + "\n").encode("utf-8"))
+            finally: conn.close()
+            self.server_sock.close(); self.server_sock = None
+            bpy.context.preferences.view.use_save_prompt = False
+            bpy.ops.wm.quit_blender()
+            return None
+        self._pending_client = conn
+        try:
+            self.reload(req.get("argv", []))
+            if not self.args.start:
+                self._reply_client({"ok": True, "reload_s": round(time.perf_counter() - self._reload_t0, 3)})
+        except Exception as exc:
+            self._reply_client({"ok": False, "error": str(exc)})
+        return 0.05
 
     def choose(self, scene: Scene):
         self.spec, self.items = scene, scene.items
-        self.view.assemble(self.items)
+        self.view.assemble(self.items, scene.up_axis)
         self.items = self.seat_imported(self.items)
-        self.view.clear_earth(); self.view.build_earth(self.items)
+        self.view.clear_earth(); self.view.build_earth(self.items, scene)
 
     def seat_imported(self, items: tuple[Item, ...]) -> tuple[Item, ...]:
         boxes = [b for b in self.view.local_bounds if b is not None]
@@ -1502,14 +1551,15 @@ class Application:
 
     def start(self):
         self.phase, self.frame, self.clock, self._poses, self._continued = Phase.RUNNING, 1, time.perf_counter(), None, False
-        self.grid = Grid.around(self.items, self.config, self.calm, self.view.local_bounds, MESH_MARGIN_MM, EARTH_DEPTH_MM)
+        depth_mm = self.spec.ground_depth_m / MM if self.spec.ground_enabled else 0.
+        self.grid = Grid.around(self.items, self.config, self.view.local_bounds, MESH_MARGIN_MM, depth_mm)
         print(f"Grid {'x'.join(str(int(v)) for v in self.grid.shape)} at {self.grid.step:g} mm", flush=True)
         self.motion = Dynamics(self.view, self.items, self.config)
         from nvidia import Solver
         self.solver = Solver(self.spec, self.items, self.grid, self.config, self.view.environment, self.calm, self.view.bodies)
         self.solver.wall_end = time.perf_counter() + 1e9 if (self.args.wall is None or self.args.stop_at) else self.clock + self.args.wall
         self.view.frame_subject(self.items)
-        self.view.environment_heat = EnvironmentHeat(self.view.environment, self.grid, self.view.materials[self.spec.environment.material], self.config.ambient_c + K0)
+        self.view.environment_heat = EnvironmentHeat(self.view.environment, self.grid, self.view.materials[self.spec.environment.material], self.config.ambient_c + K0, self.spec.visuals)
         if bpy.app.background and self.args.wall is not None and not self.args.stop_at:
             self._poses = self.motion.advance(self.frame)
             self.frame = self.solver.burst(self._poses, self.frame, self.clock + self.args.wall)
@@ -1517,10 +1567,8 @@ class Application:
 
     def solve_slice(self):
         wall_hit = lambda: self.args.wall is not None and time.perf_counter() >= self.clock + self.args.wall
-        if self.frame >= self.last:
-            self.finish(); return
-        if wall_hit():
-            self.solver.snapshot(self.frame); self.finish(); return
+        if self.frame >= self.last: self.finish(); return
+        if wall_hit(): self.solver.snapshot(self.frame); self.finish(); return
         horizon = time.perf_counter() + SOLVE_SLICE_S
         if self.args.wall is not None: horizon = min(horizon, self.clock + self.args.wall)
         if self._poses is None: self._poses = self.motion.advance(self.frame)
@@ -1548,12 +1596,19 @@ class Application:
         solver = getattr(self, "solver", None)
         if bpy.app.background and solver is not None and solver.done.is_complete:
             solver.snapshot(self.frame)
-        print(f"Frames {self.frame}\nState stayed finite\nElapsed {time.perf_counter() - self.clock:.3f} s", flush=True)
+        elapsed = time.perf_counter() - self.clock
+        print(f"Frames {self.frame}\nState stayed finite\nElapsed {elapsed:.3f} s", flush=True)
         if solver is not None and len(solver.geo.poses):
             print(f"Body centre {solver.geo.poses[0, :3].tolist()} mm", flush=True)
         self.view.ui.tag_redraw()
-        if self.args.start:
-            bpy.context.preferences.view.use_save_prompt = False; bpy.ops.wm.quit_blender()
+        if self._pending_client is not None:
+            reload_s = round(time.perf_counter() - self._reload_t0, 3) if self._reload_t0 else round(elapsed, 3)
+            self._reply_client({"ok": True, "frames": self.frame, "elapsed_s": round(elapsed, 3), "total_s": reload_s})
+            return
+        if self.args.start and self.server_sock is None:
+            if self.view.fields is not None: self.view.fields.cleanup()
+            bpy.context.preferences.view.use_save_prompt = False
+            bpy.ops.wm.quit_blender()
 
     def tick(self):
         if self.phase == Phase.RUNNING: self.solve_slice()
@@ -1581,10 +1636,8 @@ class Playback(bpy.types.Operator):
     def execute(self, context):
         if APP.phase == Phase.READY:
             APP.start(); bpy.app.timers.register(APP.timer, first_interval=0.)
-        elif APP.phase == Phase.RUNNING:
-            APP.phase = Phase.PAUSED
-        elif APP.phase == Phase.PAUSED:
-            APP.phase = Phase.RUNNING
+        elif APP.phase == Phase.RUNNING: APP.phase = Phase.PAUSED
+        elif APP.phase == Phase.PAUSED: APP.phase = Phase.RUNNING
         APP.view.ui.tag_redraw()
         return {"FINISHED"}
 
@@ -1607,7 +1660,10 @@ class SetWindDirection(bpy.types.Operator):
 class Sidebar(bpy.types.Panel):
     bl_idname, bl_label, bl_category, bl_space_type, bl_region_type = "FORGECAD_PT_panel", "ForgeCAD", "ForgeCAD", "VIEW_3D", "UI"
     def draw(self, context):
-        layout = self.layout; layout.label(text=APP.spec.name)
+        layout = self.layout
+        if APP.spec is None:
+            layout.label(text="Waiting for scene..."); return
+        layout.label(text=APP.spec.name)
         if APP.phase == Phase.FINISHED:
             layout.label(text="Finished")
         else:
@@ -1625,8 +1681,7 @@ class Sidebar(bpy.types.Panel):
                 row.operator(SetWindDirection.bl_idname, text=txt).delta = val
 
 def dock_window() -> bool:
-    if sys.platform != "win32":
-        return True
+    if sys.platform != "win32": return True
     import ctypes
     from ctypes import wintypes
     u32, work, found, pid = ctypes.windll.user32, wintypes.RECT(), [], os.getpid()
@@ -1639,8 +1694,7 @@ def dock_window() -> bool:
             found.append(hwnd)
         return True
     u32.EnumWindows(visit, 0)
-    if not found:
-        return False
+    if not found: return False
     hwnd = found[0]
     if u32.IsZoomed(hwnd) or u32.IsIconic(hwnd): u32.ShowWindow(hwnd, 9)
     width, height = work.right - work.left, work.bottom - work.top
@@ -1654,49 +1708,61 @@ def dock_window() -> bool:
     print(f"Window {x} {y} {w}x{h} in work area {work.left} {work.top} {work.right} {work.bottom}", flush=True)
     return True
 
-def open_panel():
-    view = APP.view
-    for side in [a for a in view.window.screen.areas if a.type in ("OUTLINER", "PROPERTIES")]:
-        with bpy.context.temp_override(window=view.window, screen=view.window.screen, area=side):
+def setup_ui(view: View, show_panel: bool = False) -> float | None:
+    screen = view.window.screen
+    for area in [a for a in screen.areas if a.type != "VIEW_3D"]:
+        with bpy.context.temp_override(window=view.window, screen=screen, area=area):
             bpy.ops.screen.area_close()
-    if not dock_window():
-        return 0.25
-    try:
-        next(r for r in view.area.regions if r.type == "UI").active_panel_category = Sidebar.bl_category
-    except (AttributeError, TypeError):
-        view.area.tag_redraw(); return 0.25
+    with bpy.context.temp_override(window=view.window, screen=screen, area=view.area, region=view.region):
+        if hasattr(screen, "show_statusbar"):
+            screen.show_statusbar = False
+        view.space.show_region_toolbar = False
+        view.space.show_region_tool_header = False
+        view.space.show_region_ui = bool(show_panel)
+        if show_panel:
+            try:
+                next(r for r in view.area.regions if r.type == "UI").active_panel_category = Sidebar.bl_category
+            except (AttributeError, TypeError, StopIteration):
+                pass
     view.area.tag_redraw()
-    return None
+    return None if dock_window() else 0.05
 
-def arguments() -> argparse.Namespace:
+def arguments(argv: list[str] | None = None) -> argparse.Namespace:
     p = argparse.ArgumentParser(prog="ForgeCAD")
     p.add_argument("target", nargs="?")
     p.add_argument("--cell", type=float, default=Config().cell_mm)
-    p.add_argument("--material", default=DEFAULT_MATERIAL)
-    p.add_argument("--temperature", type=float, default=Config().ambient_c)
-    for flag in ("calm", "start", "wind-streamlines", "wind-smoke"):
+    p.add_argument("--material", default=None)
+    p.add_argument("--temperature", type=float, default=None)
+    for flag in ("calm", "start", "wind-streamlines", "wind-smoke", "panel"):
         p.add_argument(f"--{flag}", action="store_true")
-    p.add_argument("--wind-angle", type=float, default=0.)
-    p.add_argument("--wind-speed", type=float, default=2.4)
+    p.add_argument("--wind-angle", type=float, default=None)
+    p.add_argument("--wind-speed", type=float, default=None)
     p.add_argument("--view-azimuth", type=float, default=None)
     p.add_argument("--view-elevation", type=float, default=None)
     p.add_argument("--shot", type=Path)
     p.add_argument("--shot-at", nargs=2, action="append", default=[], metavar=("FRAME", "PATH"))
     p.add_argument("--stop-at", type=int)
     p.add_argument("--wall", type=float, metavar="SECONDS")
-    args = p.parse_args(sys.argv[sys.argv.index("--") + 1:])
-    if not args.target:
+    p.add_argument("--serve", nargs="?", const=47420, type=int, default=None, metavar="PORT")
+    raw = argv if argv is not None else sys.argv[sys.argv.index("--") + 1:]
+    args = p.parse_args(raw)
+    if args.target:
+        mesh = project(args.target)
+        if mesh.suffix.lower() != ".obj" or not mesh.is_file():
+            p.error("Pass an OBJ file")
+        args.mesh = mesh
+    elif args.serve is not None:
+        args.mesh = None
+    else:
         p.error("Pass an OBJ file")
-    mesh = project(args.target)
-    if mesh.suffix.lower() != ".obj" or not mesh.is_file():
-        p.error("Pass an OBJ file")
-    args.mesh = mesh
-    if not math.isfinite(args.temperature) or not math.isfinite(args.wind_angle):
-        p.error("Temperature and wind angle must be finite")
+    if args.temperature is not None and not math.isfinite(args.temperature):
+        p.error("Temperature must be finite")
+    if args.wind_angle is not None and not math.isfinite(args.wind_angle):
+        p.error("Wind angle must be finite")
     if args.cell <= 0. or not math.isfinite(args.cell) or args.cell >= 400.:
         p.error("Cell size must be positive, finite, and finer than 400 mm")
     if args.wall is not None and (args.wall <= 0. or not math.isfinite(args.wall)):
         p.error("Wall-clock limit must be positive and finite")
-    if args.wind_speed < 0. or not math.isfinite(args.wind_speed):
+    if args.wind_speed is not None and (args.wind_speed < 0. or not math.isfinite(args.wind_speed)):
         p.error("Wind speed must be non-negative and finite")
     return args

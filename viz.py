@@ -422,8 +422,16 @@ class AirVolume:
             from nvidia import AirLookGPU
             self._gpu = AirLookGPU()
         factor = _air_factor(grid, self.vis)
+        vis_use = self.vis
+        sp = data.get("species")
+        if sp is not None and tracer_gpu is None and tracer is None:
+            nx, ny, nz = (int(v) for v in grid.shape)
+            sp3 = np.clip(np.asarray(sp, np.float32).reshape((nz, ny, nx)) * 0.55, 0.0, 1.0)
+            if float(sp3.max()) > 0.015:
+                tracer = sp3
+                vis_use = dict(self.vis, wind_smoke_color=[0.12, 0.92, 0.52], wind_smoke_opacity=0.45)
         density, color, glow, factor, n_active, peak = self._gpu.compute(
-            grid, data, ambient_c, self.vis, factor,
+            grid, data, ambient_c, vis_use, factor,
             tracer_gpu=tracer_gpu, tracer_np=tracer,
             ground_enabled=ground_enabled, solver=solver,
         )
@@ -564,6 +572,85 @@ def _nozzle_material() -> bpy.types.Material:
     nodes.wire(bsdf, "BSDF", nodes.node("ShaderNodeOutputMaterial"), "Surface")
     return mat
 
+
+def _prim_material(name: str, rgba_col: tuple[float, float, float, float], emit: float = 0.35) -> bpy.types.Material:
+    mat = bpy.data.materials.get(name)
+    if mat is None:
+        mat = bpy.data.materials.new(name)
+        mat.use_nodes = True
+        nodes = Nodes(mat.node_tree)
+        bsdf = mat.node_tree.nodes["Principled BSDF"]
+        bsdf.inputs["Base Color"].default_value = rgba_col
+        bsdf.inputs["Roughness"].default_value = 0.4
+        bsdf.inputs["Alpha"].default_value = rgba_col[3]
+        if "Emission Color" in bsdf.inputs:
+            bsdf.inputs["Emission Color"].default_value = rgba_col
+            bsdf.inputs["Emission Strength"].default_value = emit
+    return mat
+
+class PrimitiveIndicators:
+    def __init__(self):
+        self.objects: list[bpy.types.Object] = []
+
+    def clear(self) -> None:
+        for obj in self.objects:
+            mesh = obj.data
+            if obj.name in bpy.data.objects:
+                bpy.data.objects.remove(obj, do_unlink=True)
+            if mesh is not None and mesh.users == 0:
+                bpy.data.meshes.remove(mesh)
+        self.objects.clear()
+
+    def update(self, heat_sources=(), outlets=(), porous_zones=(), species_sources=()) -> None:
+        self.clear()
+        for k, h in enumerate(heat_sources):
+            if not h.enabled: continue
+            bm = bmesh.new()
+            bmesh.ops.create_cube(bm, size=2.0)
+            bmesh.ops.scale(bm, vec=Vector(h.half_size), verts=bm.verts)
+            mesh = bpy.data.meshes.new(f"HeatSource_{k}")
+            bm.to_mesh(mesh); bm.free()
+            col = (1.0, 0.32, 0.06, 0.30) if (h.watts >= 0.0 and (h.target_c is None or h.target_c >= 20.0)) else (0.12, 0.65, 1.0, 0.30)
+            mesh.materials.append(_prim_material("HeatSourceWarm" if col[0] > 0.5 else "HeatSourceCool", col, 0.8))
+            obj = link(f"HeatSource_{k}", mesh)
+            obj.location = Vector(h.position)
+            obj.display_type = "WIRE"
+            self.objects.append(obj)
+        for k, o in enumerate(outlets):
+            if not o.enabled: continue
+            bm = bmesh.new()
+            bmesh.ops.create_cone(bm, cap_ends=False, segments=20, radius1=o.radius_m, radius2=o.radius_m, depth=max(0.03, o.radius_m * 0.45))
+            mesh = bpy.data.meshes.new(f"Outlet_{k}")
+            bm.to_mesh(mesh); bm.free()
+            col = (0.15, 0.85, 0.95, 0.65) if o.dp_pa >= 0.0 else (0.85, 0.35, 0.95, 0.65)
+            mesh.materials.append(_prim_material("OutletPush" if o.dp_pa >= 0.0 else "OutletPull", col, 0.5))
+            obj = link(f"Outlet_{k}", mesh)
+            obj.location = Vector(o.position)
+            obj.rotation_mode = "QUATERNION"
+            obj.rotation_quaternion = Vector((0.0, 0.0, 1.0)).rotation_difference(Vector(o.direction).normalized())
+            self.objects.append(obj)
+        for k, pz in enumerate(porous_zones):
+            if not pz.enabled: continue
+            bm = bmesh.new()
+            bmesh.ops.create_cube(bm, size=2.0)
+            bmesh.ops.scale(bm, vec=Vector(pz.half_size), verts=bm.verts)
+            mesh = bpy.data.meshes.new(f"PorousZone_{k}")
+            bm.to_mesh(mesh); bm.free()
+            mesh.materials.append(_prim_material("PorousZoneMat", (0.35, 0.78, 0.30, 0.25), 0.25))
+            obj = link(f"PorousZone_{k}", mesh)
+            obj.location = Vector(pz.position)
+            obj.display_type = "WIRE"
+            self.objects.append(obj)
+        for k, sp in enumerate(species_sources):
+            if not sp.enabled: continue
+            bm = bmesh.new()
+            bmesh.ops.create_uvsphere(bm, u_segments=12, v_segments=8, radius=sp.radius_m)
+            mesh = bpy.data.meshes.new(f"SpeciesSource_{k}")
+            bm.to_mesh(mesh); bm.free()
+            mesh.materials.append(_prim_material("SpeciesSourceMat", (0.10, 0.95, 0.55, 0.55), 0.7))
+            obj = link(f"SpeciesSource_{k}", mesh)
+            obj.location = Vector(sp.position)
+            self.objects.append(obj)
 
 class JetNozzles:
     def __init__(self):
@@ -1036,7 +1123,7 @@ class View:
         self.orbit_deg_s, self.orbit_active, self._orbit_angle_deg = float(orbit_deg_s), False, 0.0
         self._orbit_last_t = self._orbit_last_rot = None
         self._shot_warm = False
-        self.subject_box = self.streamlines = self.smoke_tracer = self.fields = self.vis = self.jet_nozzles = None
+        self.subject_box = self.streamlines = self.smoke_tracer = self.fields = self.vis = self.jet_nozzles = self.prim_indicators = None
         self._cavity_cache = None
         self._body_ids_cache, self._body_kelvin_cache, self._body_pose_cache = [], [], []
 
@@ -1054,7 +1141,7 @@ class View:
             for block in list(col):
                 if block.users == 0: col.remove(block)
         self.bodies.clear(); self.environment.clear(); self.glowing.clear()
-        self.fields = self.streamlines = self.smoke_tracer = self.subject_box = self._cavity_cache = self.jet_nozzles = None
+        self.fields = self.streamlines = self.smoke_tracer = self.subject_box = self._cavity_cache = self.jet_nozzles = self.prim_indicators = None
         self._body_ids_cache, self._body_kelvin_cache, self._body_pose_cache = [], [], []
         self.vis = spec.visuals
         self.materials = {m.name: (m, surface_material(m, self.vis)) for m in spec.materials}
@@ -1272,6 +1359,13 @@ class View:
         if self.jet_nozzles is None:
             self.jet_nozzles = JetNozzles()
         self.jet_nozzles.update(jets)
+
+    def update_primitives(self, heat_sources=(), outlets=(), porous_zones=(), species_sources=()) -> None:
+        if not (heat_sources or outlets or porous_zones or species_sources) and self.prim_indicators is None:
+            return
+        if self.prim_indicators is None:
+            self.prim_indicators = PrimitiveIndicators()
+        self.prim_indicators.update(heat_sources, outlets, porous_zones, species_sources)
 
     def screenshot(self, path: Path):
         if self.fields is not None:

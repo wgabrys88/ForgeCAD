@@ -271,6 +271,130 @@ def parse_jets_cfg(raw: list[dict] | None) -> tuple[Jet, ...]:
         ))
     return tuple(out)
 
+MAX_PRIMITIVES = 8
+
+@dataclass(frozen=True, slots=True)
+class HeatSource:
+    position: XYZ
+    half_size: XYZ
+    watts: float
+    target_c: float | None = None
+    enabled: bool = True
+
+@dataclass(frozen=True, slots=True)
+class PressureOutlet:
+    position: XYZ
+    direction: XYZ
+    radius_m: float
+    dp_pa: float
+    enabled: bool = True
+
+@dataclass(frozen=True, slots=True)
+class PorousZone:
+    position: XYZ
+    half_size: XYZ
+    darcy: float
+    forchheimer: float
+    enabled: bool = True
+
+@dataclass(frozen=True, slots=True)
+class SpeciesSource:
+    position: XYZ
+    radius_m: float
+    rate: float
+    diffusivity: float = 1.0e-4
+    enabled: bool = True
+
+def make_heat_source(position: XYZ, half_size: XYZ, watts: float,
+                     target_c: float | None = None, enabled: bool = True) -> HeatSource:
+    pos = tuple(float(v) for v in position)
+    hs = tuple(max(float(v), 1e-4) for v in half_size)
+    w = float(watts)
+    tc = None if target_c is None else float(target_c)
+    if not (all(math.isfinite(v) for v in (*pos, *hs, w)) and (tc is None or math.isfinite(tc))):
+        raise ValueError("Invalid HeatSource parameters")
+    return HeatSource(pos, hs, w, tc, bool(enabled))
+
+def parse_heat_source_cli(spec: str) -> HeatSource:
+    parts = [s.strip() for s in spec.split(",")]
+    if len(parts) not in (7, 8):
+        raise ValueError("HeatSource spec must be x,y,z,rx,ry,rz,watts[,target_c]")
+    v = [float(x) for x in parts[:7]]
+    tc = None if len(parts) == 7 or not parts[7] or parts[7].lower() == "none" else float(parts[7])
+    return make_heat_source((v[0], v[1], v[2]), (v[3], v[4], v[5]), v[6], tc, True)
+
+def parse_heat_sources_cfg(raw: list[dict] | None) -> tuple[HeatSource, ...]:
+    if not raw: return ()
+    return tuple(make_heat_source(
+        tuple(r["position"]), tuple(r["half_size"]), float(r.get("watts", 0.0)),
+        None if r.get("target_c") is None else float(r["target_c"]), bool(r.get("enabled", True))
+    ) for r in raw[:MAX_PRIMITIVES])
+
+def make_outlet(position: XYZ, direction: XYZ, radius_m: float, dp_pa: float, enabled: bool = True) -> PressureOutlet:
+    pos = tuple(float(v) for v in position)
+    dx, dy, dz = (float(v) for v in direction)
+    mag = math.sqrt(dx * dx + dy * dy + dz * dz)
+    odir = (dx / mag, dy / mag, dz / mag) if mag > 1e-8 else (1.0, 0.0, 0.0)
+    rad, dp = float(radius_m), float(dp_pa)
+    if not (all(math.isfinite(v) for v in (*pos, *odir, rad, dp)) and rad > 0.0):
+        raise ValueError("Invalid PressureOutlet parameters")
+    return PressureOutlet(pos, odir, rad, dp, bool(enabled))
+
+def parse_outlet_cli(spec: str) -> PressureOutlet:
+    parts = [s.strip() for s in spec.split(",")]
+    if len(parts) != 8:
+        raise ValueError("Outlet spec must be x,y,z,dx,dy,dz,radius_m,dp_pa")
+    v = [float(x) for x in parts]
+    return make_outlet((v[0], v[1], v[2]), (v[3], v[4], v[5]), v[6], v[7], True)
+
+def parse_outlets_cfg(raw: list[dict] | None) -> tuple[PressureOutlet, ...]:
+    if not raw: return ()
+    return tuple(make_outlet(
+        tuple(r["position"]), tuple(r["direction"]), float(r["radius_m"]), float(r["dp_pa"]), bool(r.get("enabled", True))
+    ) for r in raw[:MAX_PRIMITIVES])
+
+def make_porous(position: XYZ, half_size: XYZ, darcy: float, forchheimer: float, enabled: bool = True) -> PorousZone:
+    pos = tuple(float(v) for v in position)
+    hs = tuple(max(float(v), 1e-4) for v in half_size)
+    da, fo = max(0.0, float(darcy)), max(0.0, float(forchheimer))
+    if not all(math.isfinite(v) for v in (*pos, *hs, da, fo)):
+        raise ValueError("Invalid PorousZone parameters")
+    return PorousZone(pos, hs, da, fo, bool(enabled))
+
+def parse_porous_cli(spec: str) -> PorousZone:
+    parts = [s.strip() for s in spec.split(",")]
+    if len(parts) != 8:
+        raise ValueError("Porous spec must be x,y,z,rx,ry,rz,darcy,forchheimer")
+    v = [float(x) for x in parts]
+    return make_porous((v[0], v[1], v[2]), (v[3], v[4], v[5]), v[6], v[7], True)
+
+def parse_porous_cfg(raw: list[dict] | None) -> tuple[PorousZone, ...]:
+    if not raw: return ()
+    return tuple(make_porous(
+        tuple(r["position"]), tuple(r["half_size"]), float(r.get("darcy", 0.0)), float(r.get("forchheimer", 0.0)), bool(r.get("enabled", True))
+    ) for r in raw[:MAX_PRIMITIVES])
+
+def make_species(position: XYZ, radius_m: float, rate: float, diffusivity: float = 1.0e-4, enabled: bool = True) -> SpeciesSource:
+    pos = tuple(float(v) for v in position)
+    rad, rt, diff = float(radius_m), max(0.0, float(rate)), max(0.0, float(diffusivity))
+    if not (all(math.isfinite(v) for v in (*pos, rad, rt, diff)) and rad > 0.0):
+        raise ValueError("Invalid SpeciesSource parameters")
+    return SpeciesSource(pos, rad, rt, diff, bool(enabled))
+
+def parse_species_cli(spec: str) -> SpeciesSource:
+    parts = [s.strip() for s in spec.split(",")]
+    if len(parts) not in (5, 6):
+        raise ValueError("Species spec must be x,y,z,radius_m,rate[,diffusivity]")
+    v = [float(x) for x in parts[:5]]
+    diff = float(parts[5]) if len(parts) == 6 else 1.0e-4
+    return make_species((v[0], v[1], v[2]), v[3], v[4], diff, True)
+
+def parse_species_cfg(raw: list[dict] | None) -> tuple[SpeciesSource, ...]:
+    if not raw: return ()
+    return tuple(make_species(
+        tuple(r["position"]), float(r["radius_m"]), float(r["rate"]), float(r.get("diffusivity", 1.0e-4)), bool(r.get("enabled", True))
+    ) for r in raw[:MAX_PRIMITIVES])
+
 @dataclass(frozen=True, slots=True)
 class Scene:
     name: str
@@ -286,6 +410,10 @@ class Scene:
     visuals: dict
     up_axis: str | None = None
     jets: tuple[Jet, ...] = ()
+    heat_sources: tuple[HeatSource, ...] = ()
+    outlets: tuple[PressureOutlet, ...] = ()
+    porous_zones: tuple[PorousZone, ...] = ()
+    species_sources: tuple[SpeciesSource, ...] = ()
 
 def _deep_merge(base: dict, over: dict) -> dict:
     out = copy.deepcopy(base)
@@ -393,7 +521,9 @@ def make_wind_keys(speed: float, angle_deg: float) -> tuple[XYZ, ...]:
     return ((0., float(speed), ang), (30., float(speed), ang))
 
 def bodies_scene(path: Path, world_cfg: dict, config: Config, material: str, celsius: float,
-                 wind_speed: float, wind_angle: float, jets: tuple[Jet, ...] = ()) -> Scene:
+                 wind_speed: float, wind_angle: float, jets: tuple[Jet, ...] = (),
+                 heat_sources: tuple[HeatSource, ...] = (), outlets: tuple[PressureOutlet, ...] = (),
+                 porous_zones: tuple[PorousZone, ...] = (), species_sources: tuple[SpeciesSource, ...] = ()) -> Scene:
     materials = build_materials(world_cfg["materials"])
     known = {row.name for row in materials}
     relative = path.resolve().relative_to(ROOT).as_posix()
@@ -416,12 +546,20 @@ def bodies_scene(path: Path, world_cfg: dict, config: Config, material: str, cel
     sun = tuple(float(v) for v in w["sun"])
     cfg_jets = parse_jets_cfg(w.get("jets"))
     all_jets = (cfg_jets + tuple(jets))[:MAX_JETS]
+    all_heat = (parse_heat_sources_cfg(w.get("heat_sources")) + tuple(heat_sources))[:MAX_PRIMITIVES]
+    all_outlets = (parse_outlets_cfg(w.get("outlets")) + tuple(outlets))[:MAX_PRIMITIVES]
+    all_porous = (parse_porous_cfg(w.get("porous_zones")) + tuple(porous_zones))[:MAX_PRIMITIVES]
+    all_species = (parse_species_cfg(w.get("species_sources")) + tuple(species_sources))[:MAX_PRIMITIVES]
     return Scene(
         path.stem, ground, materials, tuple(items), make_wind_keys(wind_speed, wind_angle),
         sun, float(w["sky_light"]), bool(g.get("enabled", True)),
         float(g["margin_m"]), float(g["depth_m"]), world_cfg["visuals"],
         up_axis=world_cfg.get("up_axis"),
         jets=all_jets,
+        heat_sources=all_heat,
+        outlets=all_outlets,
+        porous_zones=all_porous,
+        species_sources=all_species,
     )
 
 def basis(pose: np.ndarray) -> np.ndarray:
@@ -857,7 +995,9 @@ class Occupancy:
 
 def scene_physics_flags(scene: Scene, items: tuple[Item, ...], config: Config) -> tuple[bool, bool, float]:
     jet_temps = [j.temperature_c for j in getattr(scene, "jets", ()) if j.enabled and j.temperature_c is not None]
-    temps = [config.ambient_c, scene.environment.initial_c, *(item.initial_c for item in items), *jet_temps]
+    heat_srcs = [h for h in getattr(scene, "heat_sources", ()) if h.enabled and (abs(h.watts) > 1e-6 or h.target_c is not None)]
+    heat_temps = [h.target_c for h in heat_srcs if h.target_c is not None]
+    temps = [config.ambient_c, scene.environment.initial_c, *(item.initial_c for item in items), *jet_temps, *heat_temps]
     max_c, min_c = max(temps), min(temps)
     has_contrast = max(abs(max_c - config.ambient_c), abs(min_c - config.ambient_c)) > 1e-3
     used = {item.material for item in items}
@@ -865,7 +1005,7 @@ def scene_physics_flags(scene: Scene, items: tuple[Item, ...], config: Config) -
         used.add(scene.environment.material)
     combustibles = [m for m in scene.materials if m.name in used and m.rate > 0. and m.heating_value > 0.]
     self_igniting = any(max_c > m.ignition_c for m in combustibles)
-    thermal_active = has_contrast or self_igniting
+    thermal_active = has_contrast or self_igniting or bool(heat_srcs)
     combustion_active = thermal_active and bool(combustibles)
     return thermal_active, combustion_active, max_c
 

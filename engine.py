@@ -15,11 +15,12 @@ import numpy as np
 
 import domain as _domain
 from domain import (
-    Arrays, CAD_BREP_EXTS, Config, Grid, HALF, Item, Jet, K0, MESH_MARGIN_MM, MM, Profiler,
-    SEAT_CLEARANCE_MM, SUPPORTED_MESH_EXTS, Scene, XYZ, bodies_scene, domain_margins,
-    import_named_meshes, link, load_world, make_jet, make_wind_keys, parse_jet_cli, place,
-    plan_nested_grids, project, rest, scene_physics_flags, select,
-    subject_bounds, wind_at,
+    Arrays, CAD_BREP_EXTS, Config, Grid, HALF, HeatSource, Item, Jet, K0, MESH_MARGIN_MM, MM,
+    PorousZone, PressureOutlet, Profiler, SEAT_CLEARANCE_MM, SUPPORTED_MESH_EXTS, Scene,
+    SpeciesSource, XYZ, bodies_scene, domain_margins, import_named_meshes, link, load_world,
+    make_jet, make_wind_keys, parse_heat_source_cli, parse_jet_cli, parse_outlet_cli,
+    parse_porous_cli, parse_species_cli, place, plan_nested_grids, project, rest,
+    scene_physics_flags, select, subject_bounds, wind_at,
 )
 from viz import (
     EnvironmentHeat, ORBIT_DEG_S, ORBIT_HZ, SENSOR_HEIGHT_MM, SHOT_HEIGHT,
@@ -157,14 +158,28 @@ class Application:
             mat = args.material or world_cfg.get("material") or w["default_material"]
             temp = float(world_cfg.get("temperature", ambient_c)) if args.temperature is None else float(args.temperature)
             cli_jets = tuple(getattr(args, "jets", ()))
-            scene = bodies_scene(args.mesh, world_cfg, self.config, mat, temp, self.wind_speed, self.wind_angle, jets=cli_jets)
+            cli_heat = tuple(getattr(args, "heat_sources", ()))
+            cli_outlets = tuple(getattr(args, "outlets", ()))
+            cli_porous = tuple(getattr(args, "porous_zones", ()))
+            cli_species = tuple(getattr(args, "species_sources", ()))
+            scene = bodies_scene(
+                args.mesh, world_cfg, self.config, mat, temp, self.wind_speed, self.wind_angle,
+                jets=cli_jets, heat_sources=cli_heat, outlets=cli_outlets,
+                porous_zones=cli_porous, species_sources=cli_species,
+            )
             self.jets: list[Jet] = list(scene.jets)
+            self.heat_sources: list[HeatSource] = list(scene.heat_sources)
+            self.outlets: list[PressureOutlet] = list(scene.outlets)
+            self.porous_zones: list[PorousZone] = list(scene.porous_zones)
+            self.species_sources: list[SpeciesSource] = list(scene.species_sources)
             _sync_jet_props(self.jets, self.config.ambient_c)
             with self.view.context():
                 self.view.load(scene); self.choose(scene)
                 self.view.update_jets(tuple(self.jets))
+                self.view.update_primitives(self.heat_sources, self.outlets, self.porous_zones, self.species_sources)
         else:
             self.spec = None; self.items = (); self.jets = []
+            self.heat_sources = []; self.outlets = []; self.porous_zones = []; self.species_sources = []
 
     def reload(self, argv: list[str]) -> None:
         self._reload_t0 = time.perf_counter()
@@ -784,6 +799,10 @@ def arguments(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--wind-angle", type=float, default=None)
     p.add_argument("--wind-speed", type=float, default=None)
     p.add_argument("--jet", action="append", default=[], metavar="X,Y,Z,DX,DY,DZ,R,SPEED[,TEMP_C]")
+    p.add_argument("--heat-source", action="append", default=[], metavar="X,Y,Z,RX,RY,RZ,WATTS[,TARGET_C]")
+    p.add_argument("--outlet", action="append", default=[], metavar="X,Y,Z,DX,DY,DZ,R,DP_PA")
+    p.add_argument("--porous", action="append", default=[], metavar="X,Y,Z,RX,RY,RZ,DARCY,FORCHHEIMER")
+    p.add_argument("--species", action="append", default=[], metavar="X,Y,Z,R,RATE[,DIFFUSIVITY]")
     p.add_argument("--wind-smoke-color", default=None, metavar="R,G,B|#RRGGBB")
     p.add_argument("--wind-smoke-opacity", type=float, default=None, metavar="0..1")
     p.add_argument("--view-azimuth", type=float, default=None)
@@ -805,8 +824,8 @@ def arguments(argv: list[str] | None = None) -> argparse.Namespace:
     norm_raw = []
     i = 0
     while i < len(raw):
-        if raw[i] == "--jet" and i + 1 < len(raw):
-            norm_raw.append(f"--jet={raw[i + 1]}")
+        if raw[i] in ("--jet", "--heat-source", "--outlet", "--porous", "--species") and i + 1 < len(raw):
+            norm_raw.append(f"{raw[i]}={raw[i + 1]}")
             i += 2
         else:
             norm_raw.append(raw[i])
@@ -867,4 +886,17 @@ def arguments(argv: list[str] | None = None) -> argparse.Namespace:
         except ValueError as exc:
             p.error(f"--jet {raw_j!r}: {exc}")
     args.jets = tuple(parsed_jets)
+    for attr, raw_list, fn, flag in (
+        ("heat_sources", args.heat_source, parse_heat_source_cli, "--heat-source"),
+        ("outlets", args.outlet, parse_outlet_cli, "--outlet"),
+        ("porous_zones", args.porous, parse_porous_cli, "--porous"),
+        ("species_sources", args.species, parse_species_cli, "--species"),
+    ):
+        parsed = []
+        for item_str in raw_list:
+            try:
+                parsed.append(fn(item_str))
+            except ValueError as exc:
+                p.error(f"{flag} {item_str!r}: {exc}")
+        setattr(args, attr, tuple(parsed))
     return args

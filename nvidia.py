@@ -57,9 +57,9 @@ def auto_fine_budget(thermal_active: bool) -> int:
 
 import domain as _domain
 from domain import (
-    Arrays, Config, FACE_LINKS, GAS_OXYGEN, Grid, Item, Jet, K0,
-    LATTICE_DIRECTIONS, LATTICE_WEIGHTS, MAX_JETS, MM, Occupancy, Q,
-    SUBSTEPS_PER_BATCH, Scene, Tables, XYZ,
+    Arrays, Config, FACE_LINKS, GAS_OXYGEN, Grid, HeatSource, Item, Jet, K0,
+    LATTICE_DIRECTIONS, LATTICE_WEIGHTS, MAX_JETS, MAX_PRIMITIVES, MM, Occupancy,
+    PorousZone, PressureOutlet, Q, SUBSTEPS_PER_BATCH, Scene, SpeciesSource, Tables, XYZ,
     paces, prime_state, relocate_bodies, require_physical, scene_physics_flags,
     sample_environment, shift_stored, wind_at,
 )
@@ -632,6 +632,212 @@ def apply_jets_thermal(
     g_new = g_old * (1.0 - blend) + g_tgt * blend
     gas_dst[i] = g_new
     state.gas_props[i] = properties(0, g_new[0], db)
+
+
+@wp.kernel(enable_backward=False)
+def apply_outlets_and_porous(
+    d: Domain, geom: Geometry, state: Fields, low_m: wp.vec3, scale: float,
+    outlet_count: wp.array(dtype=int),
+    outlet_pos: wp.array(dtype=wp.vec3),
+    outlet_dir: wp.array(dtype=wp.vec3),
+    outlet_params: wp.array(dtype=wp.vec4),
+    porous_count: wp.array(dtype=int),
+    porous_pos: wp.array(dtype=wp.vec3),
+    porous_hs: wp.array(dtype=wp.vec3),
+    porous_params: wp.array(dtype=wp.vec4),
+    f_dst: wp.array(dtype=wp.float16),
+):
+    n_out = outlet_count[0]
+    n_por = porous_count[0]
+    if n_out <= 0 and n_por <= 0:
+        return
+    i = wp.tid()
+    if geom.material[i] != 0 or geom.porosity[i] <= 0.0:
+        return
+    nx = d.n[0]; ny = d.n[1]
+    x = i % nx; y = (i // nx) % ny; z = i // (nx * ny)
+    dx = d.dx
+    px = low_m[0] + (float(x) + 0.5) * dx
+    py = low_m[1] + (float(y) + 0.5) * dx
+    pz = low_m[2] + (float(z) + 0.5) * dx
+
+    u_cur = state.velocity[i]
+    u_new = u_cur
+    drho = wp.clamp(state.density[i] - 1.0, -0.08, 0.08)
+    modified = float(0.0)
+    blend = float(0.0)
+
+    # 1. PressureOutlet / FanZone (axial momentum source or suction sink)
+    if n_out > 0:
+        du_acc = wp.vec3(0.0, 0.0, 0.0)
+        best_w = float(0.0)
+        dp_eff = float(0.0)
+        for k in range(n_out):
+            pos = outlet_pos[k]
+            odir = outlet_dir[k]
+            prm = outlet_params[k]
+            rad = wp.max(prm[0], 0.85 * dx)
+            dp_pa = prm[1]
+            if wp.abs(dp_pa) < 1.0e-5:
+                continue
+            rx = px - pos[0]; ry = py - pos[1]; rz = pz - pos[2]
+            axial = rx * odir[0] + ry * odir[1] + rz * odir[2]
+            if axial >= -1.0 * dx and axial <= 1.5 * dx:
+                ox = rx - axial * odir[0]; oy = ry - axial * odir[1]; oz = rz - axial * odir[2]
+                r2 = ox * ox + oy * oy + oz * oz
+                if r2 <= rad * rad:
+                    rn = wp.sqrt(r2) / rad
+                    t = wp.clamp((rn - 0.5) / 0.5, 0.0, 1.0)
+                    w_rad = 1.0 - t * t * (3.0 - 2.0 * t)
+                    if w_rad > 0.0:
+                        thick = wp.max(2.5 * dx, 0.05)
+                        accel = dp_pa / (wp.max(d.air[0], 0.5) * thick)
+                        du_lat = wp.clamp((accel * d.dt) / wp.max(scale, 1.0e-6), -0.04, 0.04)
+                        du_acc = du_acc + odir * (du_lat * w_rad)
+                        dp_eff = dp_eff + dp_pa * w_rad
+                        if w_rad > best_w:
+                            best_w = w_rad
+        if best_w > 0.0:
+            u_new = u_new + du_acc
+            drho = wp.clamp(drho + wp.clamp(dp_eff / 101325.0, -0.02, 0.02) * best_w, -0.08, 0.08)
+            modified = 1.0
+            blend = wp.max(blend, 0.45 * best_w)
+
+    # 2. PorousZone (semi-implicit unconditionally stable Darcy-Forchheimer drag)
+    if n_por > 0:
+        drag_total = float(0.0)
+        u_phys_spd = wp.length(u_new) * scale
+        for k in range(n_por):
+            pos = porous_pos[k]
+            hs = porous_hs[k]
+            prm = porous_params[k]
+            if (wp.abs(px - pos[0]) <= hs[0] + 0.5 * dx and
+                wp.abs(py - pos[1]) <= hs[1] + 0.5 * dx and
+                wp.abs(pz - pos[2]) <= hs[2] + 0.5 * dx):
+                drag_total = drag_total + (prm[0] + prm[1] * u_phys_spd) * d.dt
+        if drag_total > 0.0:
+            damp = 1.0 / (1.0 + drag_total)
+            u_new = u_new * damp
+            modified = 1.0
+            blend = wp.max(blend, 1.0 - damp)
+
+    if modified <= 0.0:
+        return
+    spd = wp.length(u_new)
+    if spd > 0.16:
+        u_new = u_new * (0.16 / spd)
+    state.velocity[i] = u_new
+    rho = 1.0 + drho
+    state.density[i] = rho
+    count = geom.porosity.shape[0]
+    b = wp.clamp(blend, 0.05, 0.95)
+    for q in range(19):
+        e_i = d.directions[q]
+        e = wp.vec3(float(e_i[0]), float(e_i[1]), float(e_i[2]))
+        feq = _eq_dev_rho(e, rho, drho, u_new, d.weights[q])
+        f_old = float(f_dst[q * count + i])
+        f_dst[q * count + i] = wp.float16((1.0 - b) * f_old + b * feq)
+
+
+@wp.kernel(enable_backward=False)
+def apply_heat_sources(
+    d: Domain, geom: Geometry, db: Substance, state: Fields, low_m: wp.vec3,
+    heat_count: wp.array(dtype=int),
+    heat_pos: wp.array(dtype=wp.vec3),
+    heat_hs: wp.array(dtype=wp.vec3),
+    heat_params: wp.array(dtype=wp.vec4),
+    gas_dst: wp.array(dtype=wp.vec4),
+):
+    n_h = heat_count[0]
+    if n_h <= 0:
+        return
+    i = wp.tid()
+    nx = d.n[0]; ny = d.n[1]
+    x = i % nx; y = (i // nx) % ny; z = i // (nx * ny)
+    dx = d.dx
+    px = low_m[0] + (float(x) + 0.5) * dx
+    py = low_m[1] + (float(y) + 0.5) * dx
+    pz = low_m[2] + (float(z) + 0.5) * dx
+
+    for k in range(n_h):
+        pos = heat_pos[k]
+        hs = heat_hs[k]
+        prm = heat_params[k]
+        # prm: (q_vol_W_m3, has_target, h_gas_target, h_solid_target_unused_or_temp_k)
+        if (wp.abs(px - pos[0]) <= wp.max(hs[0], 0.6 * dx) and
+            wp.abs(py - pos[1]) <= wp.max(hs[1], 0.6 * dx) and
+            wp.abs(pz - pos[2]) <= wp.max(hs[2], 0.6 * dx)):
+            mat_id = geom.material[i]
+            if mat_id == 0 and geom.porosity[i] > 0.0:
+                g = gas_dst[i]
+                if prm[1] > 0.5:
+                    h_new = g[0] * 0.75 + prm[2] * 0.25
+                else:
+                    dh = wp.clamp(prm[0] * d.dt, -5.0e4, 5.0e4)
+                    h_new = wp.clamp(g[0] + dh, 0.0, 4.0e6)
+                gas_dst[i] = wp.vec4(h_new, g[1], g[2], g[3])
+            elif mat_id > 0:
+                if prm[1] > 0.5:
+                    # Target temperature mode on solid: approximate via solid cp * (T_tgt - T_amb)
+                    t_cur = state.solid_props[i][0]
+                    cp_vol = wp.max(state.solid_props[i][2], 1.0e4)
+                    dh = wp.clamp(cp_vol * (prm[3] - t_cur) * 0.15, -5.0e6, 5.0e6)
+                    state.solid[i] = wp.float64(wp.max(0.0, float(state.solid[i]) + dh))
+                else:
+                    dh = wp.clamp(prm[0] * d.dt, -5.0e6, 5.0e6)
+                    state.solid[i] = wp.float64(wp.max(0.0, float(state.solid[i]) + dh))
+
+
+@wp.kernel(enable_backward=False)
+def step_species_kernel(
+    d: Domain, geom: Geometry, vel: wp.array(dtype=wp.vec3), low_m: wp.vec3, scale: float,
+    src_count: wp.array(dtype=int),
+    src_pos: wp.array(dtype=wp.vec3),
+    src_params: wp.array(dtype=wp.vec4),
+    c_in: wp.array(dtype=float),
+    c_out: wp.array(dtype=float),
+):
+    i = wp.tid()
+    nx = d.n[0]; ny = d.n[1]; nz = d.n[2]
+    if geom.porosity[i] <= 0.0:
+        c_out[i] = 0.0
+        return
+    x = i % nx; y = (i // nx) % ny; z = i // (nx * ny)
+    # Outflow boundary zero-gradient / ambient 0 on inflow faces
+    if x == 0 or x == nx - 1 or y == 0 or y == ny - 1 or z == 0 or z == nz - 1:
+        c_out[i] = c_in[i] * 0.92
+        return
+    u = vel[i]
+    # Semi-Lagrangian backtrace in cell coordinates (u is already in dx/dt lattice units!)
+    bx = wp.clamp(float(x) - u[0], 0.5, float(nx) - 1.5)
+    by = wp.clamp(float(y) - u[1], 0.5, float(ny) - 1.5)
+    bz = wp.clamp(float(z) - u[2], 0.5, float(nz) - 1.5)
+    c_adv = _sample_scalar_trilinear(c_in, bx, by, bz, nx, ny, nz)
+    # Mild isotropic diffusion (stability-clamped)
+    c0 = c_in[i]
+    lap = (c_in[i - 1] + c_in[i + 1] + c_in[i - nx] + c_in[i + nx] +
+           c_in[i - nx * ny] + c_in[i + nx * ny] - 6.0 * c0)
+    n_src = src_count[0]
+    diff = float(1.0e-4)
+    if n_src > 0:
+        diff = src_params[0][2]
+    alpha = wp.clamp(diff * d.dt / wp.max(d.dx * d.dx, 1.0e-6), 0.0, 0.10)
+    c_val = c_adv + alpha * lap
+    # Source injection
+    dx = d.dx
+    px = low_m[0] + (float(x) + 0.5) * dx
+    py = low_m[1] + (float(y) + 0.5) * dx
+    pz = low_m[2] + (float(z) + 0.5) * dx
+    for k in range(n_src):
+        pos = src_pos[k]
+        prm = src_params[k]
+        rad = wp.max(prm[0], 1.1 * dx)
+        rx = px - pos[0]; ry = py - pos[1]; rz = pz - pos[2]
+        r2 = rx * rx + ry * ry + rz * rz
+        if r2 <= rad * rad:
+            w = 1.0 - wp.sqrt(r2) / rad
+            c_val = c_val + prm[1] * d.dt * (0.35 + 0.65 * w)
+    c_out[i] = wp.clamp(c_val * 0.9992, 0.0, 10.0)
 
 @wp.kernel(enable_backward=False)
 def coarse_to_fine(
@@ -1243,6 +1449,10 @@ class Solver:
         self.wind = () if calm else scene.wind
         self.thermal_active, self.combustion_active, _ = scene_physics_flags(scene, items, config)
         self.jets: tuple[Jet, ...] = tuple(getattr(scene, "jets", ()))
+        self.heat_sources: tuple[HeatSource, ...] = tuple(getattr(scene, "heat_sources", ()))
+        self.outlets: tuple[PressureOutlet, ...] = tuple(getattr(scene, "outlets", ()))
+        self.porous_zones: tuple[PorousZone, ...] = tuple(getattr(scene, "porous_zones", ()))
+        self.species_sources: tuple[SpeciesSource, ...] = tuple(getattr(scene, "species_sources", ()))
         self.d, self.steps = lattice(config, grid, self.wind, items,
                                      thermal_active=self.thermal_active,
                                      ground_enabled=scene.ground_enabled,
@@ -1365,6 +1575,31 @@ class Solver:
         if self._jets_in_graph:
             active_n = sum(1 for j in self.jets if j.enabled and j.speed_ms > 0.0)
             print(f"Forced-air jets active: {active_n}", flush=True)
+        # Stage 2 composable physics primitives GPU buffers
+        self.heat_count = wp.zeros(1, dtype=int)
+        self.heat_pos = wp.zeros(MAX_PRIMITIVES, dtype=wp.vec3)
+        self.heat_hs = wp.zeros(MAX_PRIMITIVES, dtype=wp.vec3)
+        self.heat_params = wp.zeros(MAX_PRIMITIVES, dtype=wp.vec4)
+        self.outlet_count = wp.zeros(1, dtype=int)
+        self.outlet_pos = wp.zeros(MAX_PRIMITIVES, dtype=wp.vec3)
+        self.outlet_dir = wp.zeros(MAX_PRIMITIVES, dtype=wp.vec3)
+        self.outlet_params = wp.zeros(MAX_PRIMITIVES, dtype=wp.vec4)
+        self.porous_count = wp.zeros(1, dtype=int)
+        self.porous_pos = wp.zeros(MAX_PRIMITIVES, dtype=wp.vec3)
+        self.porous_hs = wp.zeros(MAX_PRIMITIVES, dtype=wp.vec3)
+        self.porous_params = wp.zeros(MAX_PRIMITIVES, dtype=wp.vec4)
+        self.species_count = wp.zeros(1, dtype=int)
+        self.species_pos = wp.zeros(MAX_PRIMITIVES, dtype=wp.vec3)
+        self.species_params = wp.zeros(MAX_PRIMITIVES, dtype=wp.vec4)
+        self._heat_in_graph = any(h.enabled and (abs(h.watts) > 1e-6 or h.target_c is not None) for h in self.heat_sources)
+        self._outlets_in_graph = any(o.enabled and abs(o.dp_pa) > 1e-6 for o in self.outlets)
+        self._porous_in_graph = any(p.enabled and (p.darcy > 0.0 or p.forchheimer > 0.0) for p in self.porous_zones)
+        self._species_in_graph = any(sp.enabled and sp.rate > 0.0 for sp in self.species_sources)
+        self.species = wp.zeros(n, dtype=float) if self._species_in_graph else None
+        self.next_species = wp.zeros(n, dtype=float) if self._species_in_graph else None
+        self._upload_primitives()
+        if any((self._heat_in_graph, self._outlets_in_graph, self._porous_in_graph, self._species_in_graph)):
+            print(f"Primitives active: heat={len(self.heat_sources)} outlet={len(self.outlets)} porous={len(self.porous_zones)} species={len(self.species_sources)}", flush=True)
         self._posed = None
         if _p is not None:
             wp.synchronize()
@@ -1398,6 +1633,64 @@ class Solver:
         if not self._jets_in_graph and any(j.enabled and j.speed_ms > 0.0 for j in self.jets):
             wp.synchronize()
             self._jets_in_graph = True
+            self._record()
+
+    def _upload_primitives(self) -> None:
+        # Heat sources
+        h_act = [h for h in self.heat_sources if h.enabled and (abs(h.watts) > 1e-6 or h.target_c is not None)][:MAX_PRIMITIVES]
+        hp = np.zeros((MAX_PRIMITIVES, 3), np.float32); hh = np.zeros((MAX_PRIMITIVES, 3), np.float32); hr = np.zeros((MAX_PRIMITIVES, 4), np.float32)
+        for k, h in enumerate(h_act):
+            hp[k] = h.position; hh[k] = h.half_size
+            vol = max(8.0 * h.half_size[0] * h.half_size[1] * h.half_size[2], self.d.dx ** 3)
+            q_vol = float(h.watts) / vol
+            has_t = 1.0 if h.target_c is not None else 0.0
+            h_gas = float(self.tables.enthalpy(0, h.target_c)) if h.target_c is not None else 0.0
+            t_k = float(h.target_c + K0) if h.target_c is not None else 0.0
+            hr[k] = (q_vol, has_t, h_gas, t_k)
+        wp.copy(self.heat_count, wp.array(np.array([len(h_act)], np.int32), dtype=int))
+        wp.copy(self.heat_pos, wp.array(hp, dtype=wp.vec3)); wp.copy(self.heat_hs, wp.array(hh, dtype=wp.vec3)); wp.copy(self.heat_params, wp.array(hr, dtype=wp.vec4))
+        # Pressure outlets / fans
+        o_act = [o for o in self.outlets if o.enabled and abs(o.dp_pa) > 1e-6][:MAX_PRIMITIVES]
+        op = np.zeros((MAX_PRIMITIVES, 3), np.float32); od = np.zeros((MAX_PRIMITIVES, 3), np.float32); orp = np.zeros((MAX_PRIMITIVES, 4), np.float32)
+        for k, o in enumerate(o_act):
+            op[k] = o.position; od[k] = o.direction; orp[k] = (float(o.radius_m), float(o.dp_pa), 0.0, 0.0)
+        wp.copy(self.outlet_count, wp.array(np.array([len(o_act)], np.int32), dtype=int))
+        wp.copy(self.outlet_pos, wp.array(op, dtype=wp.vec3)); wp.copy(self.outlet_dir, wp.array(od, dtype=wp.vec3)); wp.copy(self.outlet_params, wp.array(orp, dtype=wp.vec4))
+        # Porous zones
+        p_act = [p for p in self.porous_zones if p.enabled and (p.darcy > 0.0 or p.forchheimer > 0.0)][:MAX_PRIMITIVES]
+        pp = np.zeros((MAX_PRIMITIVES, 3), np.float32); ph = np.zeros((MAX_PRIMITIVES, 3), np.float32); pr = np.zeros((MAX_PRIMITIVES, 4), np.float32)
+        for k, pz in enumerate(p_act):
+            pp[k] = pz.position; ph[k] = pz.half_size; pr[k] = (float(pz.darcy), float(pz.forchheimer), 0.0, 0.0)
+        wp.copy(self.porous_count, wp.array(np.array([len(p_act)], np.int32), dtype=int))
+        wp.copy(self.porous_pos, wp.array(pp, dtype=wp.vec3)); wp.copy(self.porous_hs, wp.array(ph, dtype=wp.vec3)); wp.copy(self.porous_params, wp.array(pr, dtype=wp.vec4))
+        # Species sources
+        s_act = [sp for sp in self.species_sources if sp.enabled and sp.rate > 0.0][:MAX_PRIMITIVES]
+        sp_p = np.zeros((MAX_PRIMITIVES, 3), np.float32); sp_r = np.zeros((MAX_PRIMITIVES, 4), np.float32)
+        for k, sp in enumerate(s_act):
+            sp_p[k] = sp.position; sp_r[k] = (float(sp.radius_m), float(sp.rate), float(sp.diffusivity), 0.0)
+        wp.copy(self.species_count, wp.array(np.array([len(s_act)], np.int32), dtype=int))
+        wp.copy(self.species_pos, wp.array(sp_p, dtype=wp.vec3)); wp.copy(self.species_params, wp.array(sp_r, dtype=wp.vec4))
+
+    def set_primitives(self, heat_sources=None, outlets=None, porous_zones=None, species_sources=None) -> None:
+        if heat_sources is not None: self.heat_sources = tuple(heat_sources)
+        if outlets is not None: self.outlets = tuple(outlets)
+        if porous_zones is not None: self.porous_zones = tuple(porous_zones)
+        if species_sources is not None: self.species_sources = tuple(species_sources)
+        self._upload_primitives()
+        need_rec = False
+        if not self._heat_in_graph and any(h.enabled and (abs(h.watts) > 1e-6 or h.target_c is not None) for h in self.heat_sources):
+            self._heat_in_graph = True; need_rec = True
+        if not self._outlets_in_graph and any(o.enabled and abs(o.dp_pa) > 1e-6 for o in self.outlets):
+            self._outlets_in_graph = True; need_rec = True
+        if not self._porous_in_graph and any(p.enabled and (p.darcy > 0.0 or p.forchheimer > 0.0) for p in self.porous_zones):
+            self._porous_in_graph = True; need_rec = True
+        if not self._species_in_graph and any(sp.enabled and sp.rate > 0.0 for sp in self.species_sources):
+            self._species_in_graph = True
+            self.species = wp.zeros(self.grid.count, dtype=float)
+            self.next_species = wp.zeros(self.grid.count, dtype=float)
+            need_rec = True
+        if need_rec:
+            wp.synchronize()
             self._record()
 
     def carry_fields(self, shift: tuple[int, int, int]):
@@ -1554,6 +1847,12 @@ class Solver:
                         if self._jets_in_graph:
                             wp.launch(apply_jets_flow, n, [self.d, g, s, self._coarse_low_m, self.jet_count, self.jet_pos, self.jet_dir, self.jet_params, pop[dst]],
                                       device="cuda:0", block_dim=256)
+                        if self._outlets_in_graph or self._porous_in_graph:
+                            wp.launch(apply_outlets_and_porous, n, [self.d, g, s, self._coarse_low_m, self.scale, self.outlet_count, self.outlet_pos, self.outlet_dir, self.outlet_params, self.porous_count, self.porous_pos, self.porous_hs, self.porous_params, pop[dst]],
+                                      device="cuda:0", block_dim=256)
+                        if self._species_in_graph:
+                            wp.launch(step_species_kernel, n, [self.d, g, s.velocity, self._coarse_low_m, self.scale, self.species_count, self.species_pos, self.species_params, self.species if (step % 2 == 0) else self.next_species, self.next_species if (step % 2 == 0) else self.species],
+                                      device="cuda:0", block_dim=256)
                         for fsub, alpha in ((0, 0.0), (1, 0.5)):
                             fsrc, fdst = fsub, 1 - fsub
                             if self.n_fine_ghost > 0:
@@ -1571,6 +1870,9 @@ class Solver:
                                           device="cuda:0", block_dim=block[flow_boundary])
                             if self._jets_in_graph:
                                 wp.launch(apply_jets_flow, self.fine_grid.count, [self.fine_d, fg_dev, fs, self._fine_low_m, self.jet_count, self.jet_pos, self.jet_dir, self.jet_params, f_pop[fdst]],
+                                          device="cuda:0", block_dim=256)
+                            if self._outlets_in_graph or self._porous_in_graph:
+                                wp.launch(apply_outlets_and_porous, self.fine_grid.count, [self.fine_d, fg_dev, fs, self._fine_low_m, self.scale, self.outlet_count, self.outlet_pos, self.outlet_dir, self.outlet_params, self.porous_count, self.porous_pos, self.porous_hs, self.porous_params, f_pop[fdst]],
                                           device="cuda:0", block_dim=256)
                         # 4. Restrict fine -> interior coarse at t + dt_c
                         if self.n_restrict_coarse > 0:
@@ -1603,8 +1905,15 @@ class Solver:
                         if self._jets_in_graph:
                             wp.launch(apply_jets_flow, n, [self.d, g, s, self._coarse_low_m, self.jet_count, self.jet_pos, self.jet_dir, self.jet_params, pop[dst]],
                                       device="cuda:0", block_dim=256)
+                        if self._outlets_in_graph or self._porous_in_graph:
+                            wp.launch(apply_outlets_and_porous, n, [self.d, g, s, self._coarse_low_m, self.scale, self.outlet_count, self.outlet_pos, self.outlet_dir, self.outlet_params, self.porous_count, self.porous_pos, self.porous_hs, self.porous_params, pop[dst]],
+                                      device="cuda:0", block_dim=256)
+                        if self._species_in_graph:
+                            wp.launch(step_species_kernel, n, [self.d, g, s.velocity, self._coarse_low_m, self.scale, self.species_count, self.species_pos, self.species_params, self.species if (step % 2 == 0) else self.next_species, self.next_species if (step % 2 == 0) else self.species],
+                                      device="cuda:0", block_dim=256)
                     if self.steps % 2:
                         wp.copy(pop[0], pop[1]); wp.copy(vel[0], vel[1])
+                        if self._species_in_graph: wp.copy(self.species, self.next_species)
                 elif self.fine_grid is not None:
                     rhos = (s.density, self.old_rho)
                     fg_dev, fs, nf = self.fine_geo.device, self.fine_s, self.fine_grid.count
@@ -1632,11 +1941,20 @@ class Solver:
                             if self._jets_in_graph:
                                 wp.launch(apply_jets_flow, n, [self.d, g, s, self._coarse_low_m, self.jet_count, self.jet_pos, self.jet_dir, self.jet_params, pop[dst]],
                                           device="cuda:0", block_dim=256)
+                            if self._outlets_in_graph or self._porous_in_graph:
+                                wp.launch(apply_outlets_and_porous, n, [self.d, g, s, self._coarse_low_m, self.scale, self.outlet_count, self.outlet_pos, self.outlet_dir, self.outlet_params, self.porous_count, self.porous_pos, self.porous_hs, self.porous_params, pop[dst]],
+                                          device="cuda:0", block_dim=256)
+                            if self._species_in_graph:
+                                wp.launch(step_species_kernel, n, [self.d, g, s.velocity, self._coarse_low_m, self.scale, self.species_count, self.species_pos, self.species_params, self.species if (step % 2 == 0) else self.next_species, self.next_species if (step % 2 == 0) else self.species],
+                                          device="cuda:0", block_dim=256)
                             if self.combustion_active:
                                 wp.launch(devolatilize, n, [self.d, g, db, s], device="cuda:0", block_dim=block[devolatilize])
                             wp.launch(exchange, n, [self.d, g, db, s, gas[dst]], device="cuda:0", block_dim=block[exchange])
                             if self._jets_in_graph:
                                 wp.launch(apply_jets_thermal, n, [self.d, g, db, s, self._coarse_low_m, self.jet_count, self.jet_pos, self.jet_dir, self.jet_params, gas[dst]],
+                                          device="cuda:0", block_dim=256)
+                            if self._heat_in_graph:
+                                wp.launch(apply_heat_sources, n, [self.d, g, db, s, self._coarse_low_m, self.heat_count, self.heat_pos, self.heat_hs, self.heat_params, gas[dst]],
                                           device="cuda:0", block_dim=256)
                             s.gas = gas[dst]
                             # 2. Advance fine 2 substeps
@@ -1702,16 +2020,26 @@ class Solver:
                             if self._jets_in_graph:
                                 wp.launch(apply_jets_flow, n, [self.d, g, s, self._coarse_low_m, self.jet_count, self.jet_pos, self.jet_dir, self.jet_params, pop[dst]],
                                           device="cuda:0", block_dim=256)
+                            if self._outlets_in_graph or self._porous_in_graph:
+                                wp.launch(apply_outlets_and_porous, n, [self.d, g, s, self._coarse_low_m, self.scale, self.outlet_count, self.outlet_pos, self.outlet_dir, self.outlet_params, self.porous_count, self.porous_pos, self.porous_hs, self.porous_params, pop[dst]],
+                                          device="cuda:0", block_dim=256)
+                            if self._species_in_graph:
+                                wp.launch(step_species_kernel, n, [self.d, g, s.velocity, self._coarse_low_m, self.scale, self.species_count, self.species_pos, self.species_params, self.species if (step % 2 == 0) else self.next_species, self.next_species if (step % 2 == 0) else self.species],
+                                          device="cuda:0", block_dim=256)
                             if self.combustion_active:
                                 wp.launch(devolatilize, n, [self.d, g, db, s], device="cuda:0", block_dim=block[devolatilize])
                             wp.launch(exchange, n, [self.d, g, db, s, gas[dst]], device="cuda:0", block_dim=block[exchange])
                             if self._jets_in_graph:
                                 wp.launch(apply_jets_thermal, n, [self.d, g, db, s, self._coarse_low_m, self.jet_count, self.jet_pos, self.jet_dir, self.jet_params, gas[dst]],
                                           device="cuda:0", block_dim=256)
+                            if self._heat_in_graph:
+                                wp.launch(apply_heat_sources, n, [self.d, g, db, s, self._coarse_low_m, self.heat_count, self.heat_pos, self.heat_hs, self.heat_params, gas[dst]],
+                                          device="cuda:0", block_dim=256)
                             s.gas = gas[dst]
                             step += 1
                     if self.steps % 2:
                         wp.copy(pop[0], pop[1]); wp.copy(vel[0], vel[1]); wp.copy(gas[0], gas[1])
+                        if self._species_in_graph: wp.copy(self.species, self.next_species)
             self.graphs.append(capture.graph)
         s.velocity, s.gas = vel[0], gas[0]
         self.f, self.next_f, self.old_u, self.next_gas = *pop, vel[1], gas[1]
@@ -1747,6 +2075,7 @@ class Solver:
                     wp.launch(apply_jets_flow, n, [self.d, g, s, self._coarse_low_m, self.jet_count, self.jet_pos, self.jet_dir, self.jet_params, pop[dst]], device=self.device)
             if self.steps % 2:
                 wp.copy(pop[0], pop[1]); wp.copy(vel[0], vel[1])
+                if self._species_in_graph: wp.copy(self.species, self.next_species)
         else:
             for step in range(self.steps):
                 src, dst = step % 2, 1 - (step % 2)
@@ -1767,6 +2096,7 @@ class Solver:
                 s.gas = gas[dst]
             if self.steps % 2:
                 wp.copy(pop[0], pop[1]); wp.copy(vel[0], vel[1]); wp.copy(gas[0], gas[1])
+                if self._species_in_graph: wp.copy(self.species, self.next_species)
         s.velocity, s.gas = vel[0], gas[0]
 
     def _queue(self, slot: int, frame: int):
@@ -1818,7 +2148,8 @@ class Solver:
                     gas=raw["gas"], temperature=raw["temperature"], rho=raw["rho"],
                     surface=raw["surface"], flame=raw["flame"], power=raw["power"],
                     fuel=raw["fuel"], oxygen_used=raw["burned"], radiation=raw["radiation"],
-                    wind=wind)
+                    wind=wind,
+                    species=(self.species.numpy() if self.species is not None else None))
         if bad or not (np.isfinite(self.geo.poses).all() and np.isfinite(wind).all()):
             return require_physical(frame, data)
         return data

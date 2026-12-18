@@ -1478,64 +1478,6 @@ def _into_solids_step(val: wp.array(dtype=float), known: wp.array(dtype=float),
 
 _INTO_SOLIDS_CACHE: dict[str, object] = {}
 
-def into_solids_gpu(field: np.ndarray, air: np.ndarray, reach: int) -> np.ndarray:
-    nz, ny, nx = field.shape
-    n = nx * ny * nz
-    if _INTO_SOLIDS_CACHE.get("n") != n:
-        wp.init()
-        _INTO_SOLIDS_CACHE.update(
-            n=n,
-            src=wp.empty(n, dtype=float, device="cuda:0"),
-            air=wp.empty(n, dtype=wp.int8, device="cuda:0"),
-            v0=wp.empty(n, dtype=float, device="cuda:0"),
-            k0=wp.empty(n, dtype=float, device="cuda:0"),
-            v1=wp.empty(n, dtype=float, device="cuda:0"),
-            k1=wp.empty(n, dtype=float, device="cuda:0"),
-        )
-    c = _INTO_SOLIDS_CACHE
-    c["src"].assign(np.ascontiguousarray(field, dtype=np.float32).ravel())
-    c["air"].assign(np.ascontiguousarray(air, dtype=np.int8).ravel())
-    v0, k0, v1, k1 = c["v0"], c["k0"], c["v1"], c["k1"]
-    wp.launch(_into_solids_init, n, [c["src"], c["air"], v0, k0], device="cuda:0")
-    for _ in range(reach):
-        wp.launch(_into_solids_step, n, [v0, k0, v1, k1, nx, ny, nz], device="cuda:0")
-        v0, v1 = v1, v0
-        k0, k1 = k1, k0
-    return v0.numpy().reshape(field.shape)
-
-@wp.kernel(enable_backward=False)
-def _upsample_trilinear_kernel(src: wp.array(dtype=float), snx: int, sny: int, snz: int,
-                               dst: wp.array(dtype=float), dnx: int, dny: int, dnz: int,
-                               inv_factor: float):
-    i = wp.tid()
-    dx = i % dnx
-    dy = (i // dnx) % dny
-    dz = i // (dnx * dny)
-    sx = (float(dx) + 0.5) * inv_factor - 0.5
-    sy = (float(dy) + 0.5) * inv_factor - 0.5
-    sz = (float(dz) + 0.5) * inv_factor - 0.5
-    dst[i] = _sample_scalar_trilinear(src, sx, sy, sz, snx, sny, snz)
-
-_UPSAMPLE_CACHE: dict[str, object] = {}
-
-def upsample_trilinear_gpu(field: np.ndarray, factor: int) -> np.ndarray:
-    if factor <= 1:
-        return np.ascontiguousarray(field, dtype=np.float32)
-    snz, sny, snx = field.shape
-    dnz, dny, dnx = snz * factor, sny * factor, snx * factor
-    sn, dn = snx * sny * snz, dnx * dny * dnz
-    if _UPSAMPLE_CACHE.get("sn") != sn or _UPSAMPLE_CACHE.get("dn") != dn:
-        wp.init()
-        _UPSAMPLE_CACHE.update(
-            sn=sn, dn=dn,
-            src=wp.empty(sn, dtype=float, device="cuda:0"),
-            dst=wp.empty(dn, dtype=float, device="cuda:0"),
-        )
-    c = _UPSAMPLE_CACHE
-    c["src"].assign(np.ascontiguousarray(field, dtype=np.float32).ravel())
-    wp.launch(_upsample_trilinear_kernel, dn, [c["src"], snx, sny, snz, c["dst"], dnx, dny, dnz, 1.0 / float(factor)], device="cuda:0")
-    return c["dst"].numpy().reshape((dnz, dny, dnx))
-
 @wp.kernel(enable_backward=False)
 def _tracer_sample_domain_uniform(
     vel: wp.array(dtype=wp.vec3), mat: wp.array(dtype=int), vel_scale: float,
@@ -1706,14 +1648,17 @@ class TracerGPU:
         self.k0, self.k1 = wp.empty(self.n, dtype=float, device="cuda:0"), wp.empty(self.n, dtype=float, device="cuda:0")
         self.vel = wp.empty(self.n, dtype=wp.vec3, device="cuda:0")
         self.air = wp.empty(self.n, dtype=wp.int8, device="cuda:0")
+        self.out_gpu = None
         self._emitter_key = None
 
     def reset(self):
         self.f.zero_()
+        self.out_gpu = None
         self._emitter_key = None
 
     def step(self, solver, lo_g: np.ndarray, t_step_m: float,
-             emitter_params: tuple, emitter_key, n_sub: int, scale: float, reach: int) -> np.ndarray:
+             emitter_params: tuple, emitter_key, n_sub: int, scale: float, reach: int,
+             return_numpy: bool = False):
         tnz, tny, tnx = self.shape
         _p = _domain.ACTIVE_PROFILER
         _t0 = time.perf_counter() if _p is not None else 0.0
@@ -1776,25 +1721,306 @@ class TracerGPU:
             wp.launch(_into_solids_step, self.n, [v0, k0, v1, k1, tnx, tny, tnz], device="cuda:0")
             v0, v1 = v1, v0
             k0, k1 = k1, k0
+        self.out_gpu = v0
         if _p is not None:
             wp.synchronize()
             _p.add_stage("tracer_gpu_kernels", time.perf_counter() - _t0)
             _t0 = time.perf_counter()
+        if not return_numpy:
+            return v0
         out = v0.numpy().reshape(self.shape)
         if _p is not None:
             _p.add_stage("tracer_d2h_download", time.perf_counter() - _t0)
         return out
 
+@wp.func
+def _interp_color_ramp(val: float, stops: wp.array(dtype=float), colors: wp.array(dtype=wp.vec3), n_stops: int) -> wp.vec3:
+    if val <= stops[0]:
+        return colors[0]
+    if val >= stops[n_stops - 1]:
+        return colors[n_stops - 1]
+    for i in range(n_stops - 1):
+        s0 = stops[i]
+        s1 = stops[i + 1]
+        if val <= s1:
+            t = (val - s0) / wp.max(s1 - s0, 1e-6)
+            return colors[i] * (1.0 - t) + colors[i + 1] * t
+    return colors[n_stops - 1]
+
+@wp.kernel(enable_backward=False)
+def _air_look_kernel(
+    ox: int, oy: int, oz: int, pad: int, factor: int,
+    cnx: int, cny: int, cnz: int, tnx: int, tny: int, tnz: int,
+    ground_enabled: int, air_floor: float,
+    has_heat: int, has_spent: int, has_vapor: int, has_fuel: int, has_flame: int,
+    has_comb: int, has_tracer: int, write_glow: int,
+    opacity: float, tf: float, smoke_rgb: wp.vec3,
+    heat_arr: wp.array(dtype=float), spent_arr: wp.array(dtype=float),
+    vapor_arr: wp.array(dtype=float), fuel_arr: wp.array(dtype=float),
+    flame_arr: wp.array(dtype=float), tracer_arr: wp.array(dtype=float),
+    heat_stops: wp.array(dtype=float), heat_colors: wp.array(dtype=wp.vec3), n_hstops: int,
+    out_density: wp.array(dtype=float),
+    out_color: wp.array(dtype=wp.vec3),
+    out_glow: wp.array(dtype=wp.vec3),
+    out_active: wp.array(dtype=int),
+):
+    idx = wp.tid()
+    iz = idx % oz
+    iy = (idx // oz) % oy
+    ix = idx // (oy * oz)
+
+    ux = ix - pad
+    uy = iy - pad
+    uz = iz - pad
+    if ux < 0 or ux >= tnx or uy < 0 or uy >= tny or uz < 0 or uz >= tnz:
+        out_density[idx] = 0.0
+        out_color[idx] = wp.vec3(0.0, 0.0, 0.0)
+        if write_glow != 0:
+            out_glow[idx] = wp.vec3(0.0, 0.0, 0.0)
+        return
+
+    fx = (float(ix) + 0.5) / float(ox)
+    fy = (float(iy) + 0.5) / float(oy)
+    fz = (float(iz) + 0.5) / float(oz)
+    ex = _smoothstep(0.0, 0.10, fx) * (1.0 - _smoothstep(0.90, 1.0, fx))
+    ey = _smoothstep(0.0, 0.10, fy) * (1.0 - _smoothstep(0.90, 1.0, fy))
+    ez = 1.0 - _smoothstep(0.86, 1.0, fz)
+    if ground_enabled == 0:
+        ez = ez * _smoothstep(0.0, 0.10, fz)
+    env = ex * ey * ez
+
+    inv_f = 1.0 / float(factor)
+    cx = (float(ux) + 0.5) * inv_f - 0.5
+    cy = (float(uy) + 0.5) * inv_f - 0.5
+    cz = (float(uz) + 0.5) * inv_f - 0.5
+
+    heat_v = float(0.0)
+    incand = float(0.0)
+    fire_v = float(0.0)
+    comb_d = float(0.0)
+    col_acc = wp.vec3(0.0, 0.0, 0.0)
+
+    if has_comb != 0:
+        if has_heat != 0:
+            heat_v = _sample_scalar_trilinear(heat_arr, cx, cy, cz, cnx, cny, cnz)
+            incand = wp.clamp((heat_v - 380.0) / 720.0, 0.0, 1.0)
+        if has_flame != 0:
+            fl_v = _sample_scalar_trilinear(flame_arr, cx, cy, cz, cnx, cny, cnz)
+            fire_v = 1.0 - wp.exp(-fl_v / 1.8e4)
+        if has_spent != 0:
+            sp_v = wp.clamp(_sample_scalar_trilinear(spent_arr, cx, cy, cz, cnx, cny, cnz), 0.0, 1.0)
+            p_soot = 6.5 * (1.0 - wp.exp(-sp_v / 0.12))
+            comb_d = comb_d + p_soot
+            col_acc = col_acc + wp.vec3(0.09, 0.09, 0.10) * p_soot
+        if has_vapor != 0:
+            vp_v = _sample_scalar_trilinear(vapor_arr, cx, cy, cz, cnx, cny, cnz)
+            p_vap = 2.6 * (1.0 - wp.exp(-vp_v / 0.004))
+            comb_d = comb_d + p_vap
+            col_acc = col_acc + wp.vec3(0.92, 0.94, 0.96) * p_vap
+        if has_fuel != 0:
+            fu_v = _sample_scalar_trilinear(fuel_arr, cx, cy, cz, cnx, cny, cnz)
+            p_fuel = 1.6 * (1.0 - wp.exp(-fu_v / 0.004))
+            comb_d = comb_d + p_fuel
+            col_acc = col_acc + wp.vec3(0.26, 0.20, 0.14) * p_fuel
+        if has_flame != 0 or has_heat != 0:
+            inc_p = wp.pow(incand, 1.35) if (has_heat != 0 and incand > 0.0) else 0.0
+            flame_d = wp.max(fire_v, inc_p) if (has_flame != 0 and has_heat != 0) else (fire_v if has_flame != 0 else inc_p)
+            p_fl = 0.65 * flame_d
+            comb_d = comb_d + p_fl
+            col_acc = col_acc + wp.vec3(1.00, 0.60, 0.16) * p_fl
+
+    t_d = float(0.0)
+    if has_tracer != 0:
+        t_val = tracer_arr[(uz * tny + uy) * tnx + ux]
+        t_norm = wp.clamp((t_val - tf) / wp.max(0.55 - tf, 0.05), 0.0, 1.0)
+        t_d = (1.10 * opacity) * (t_norm * t_norm * (3.0 - 2.0 * t_norm))
+        if has_comb != 0:
+            t_d = t_d * wp.exp(-3.8 * comb_d)
+        col_acc = col_acc + smoke_rgb * t_d
+
+    d_raw = comb_d + t_d
+    d = d_raw * env
+    if d >= air_floor:
+        out_density[idx] = d
+        out_color[idx] = col_acc / wp.max(d_raw, 1e-6)
+        if write_glow != 0:
+            lit = wp.vec3(0.0, 0.0, 0.0)
+            if has_heat != 0 and incand > 0.0:
+                ramp = _interp_color_ramp(heat_v, heat_stops, heat_colors, n_hstops)
+                lit = lit + ramp * (45.0 * wp.pow(incand, 1.6))
+            if has_flame != 0 and fire_v > 0.0:
+                lit = lit + wp.vec3(1.00, 0.76, 0.28) * (28.0 * fire_v)
+            out_glow[idx] = lit * env
+        wp.atomic_add(out_active, 0, 1)
+    else:
+        out_density[idx] = 0.0
+        out_color[idx] = wp.vec3(0.0, 0.0, 0.0)
+        if write_glow != 0:
+            out_glow[idx] = wp.vec3(0.0, 0.0, 0.0)
+
+
+class AirLookGPU:
+    # Fused GPU voxel builder for OpenVDB density/color/glow (replaces CPU air_signals + air_look).
+    def __init__(self):
+        self._out_n = 0
+        self._coarse_n = 0
+        self._dummy = wp.zeros(1, dtype=float, device="cuda:0")
+        self._active = wp.zeros(1, dtype=int, device="cuda:0")
+        self._density = self._color = self._glow = None
+        self._air = self._c_buf0 = self._c_buf1 = self._c_k0 = self._c_k1 = None
+        self._sig_bufs: dict[str, wp.array] = {}
+        self._hstops_key = None
+        self._hstops = self._hcolors = None
+
+    def _ensure_out(self, n: int, need_glow: bool):
+        if n > self._out_n:
+            self._out_n = n
+            self._density = wp.empty(n, dtype=float, device="cuda:0")
+            self._color = wp.empty(n, dtype=wp.vec3, device="cuda:0")
+            self._glow = wp.empty(n, dtype=wp.vec3, device="cuda:0") if need_glow else None
+        elif need_glow and (self._glow is None or len(self._glow) < self._out_n):
+            self._glow = wp.empty(self._out_n, dtype=wp.vec3, device="cuda:0")
+
+    def _ensure_coarse(self, n: int):
+        if n != self._coarse_n:
+            self._coarse_n = n
+            self._air = wp.empty(n, dtype=wp.int8, device="cuda:0")
+            self._c_buf0 = wp.empty(n, dtype=float, device="cuda:0")
+            self._c_buf1 = wp.empty(n, dtype=float, device="cuda:0")
+            self._c_k0 = wp.empty(n, dtype=float, device="cuda:0")
+            self._c_k1 = wp.empty(n, dtype=float, device="cuda:0")
+            self._sig_bufs = {k: wp.empty(n, dtype=float, device="cuda:0") for k in ("heat", "spent", "vapor", "fuel", "flame")}
+
+    def _into_solids_device(self, key: str, arr_np: np.ndarray, nx: int, ny: int, nz: int, reach: int) -> wp.array:
+        n = nx * ny * nz
+        src = wp.array(np.ascontiguousarray(arr_np, dtype=np.float32).ravel(), dtype=float, device="cuda:0")
+        v0, k0, v1, k1 = self._c_buf0, self._c_k0, self._c_buf1, self._c_k1
+        wp.launch(_into_solids_init, n, [src, self._air, v0, k0], device="cuda:0")
+        for _ in range(reach):
+            wp.launch(_into_solids_step, n, [v0, k0, v1, k1, nx, ny, nz], device="cuda:0")
+            v0, v1 = v1, v0
+            k0, k1 = k1, k0
+        dst = self._sig_bufs[key]
+        wp.copy(dst, v0)
+        return dst
+
+    def compute(self, grid: Grid, data: dict, ambient_c: float, vis: dict, factor: int,
+                tracer_gpu=None, tracer_np: np.ndarray | None = None,
+                ground_enabled: bool = True, solver=None):
+        pad, reach = int(vis["air_pad"]), int(vis["air_reach"])
+        cnx, cny, cnz = (int(v) for v in grid.shape)
+        tnx, tny, tnz = cnx * factor, cny * factor, cnz * factor
+        ox, oy, oz = tnx + 2 * pad, tny + 2 * pad, tnz + 2 * pad
+        shape = (ox, oy, oz)
+        n_out = ox * oy * oz
+
+        thermal_on = (solver is None) or bool(getattr(solver, "thermal_active", True))
+        has_heat = has_spent = has_vapor = has_fuel = has_flame = 0
+        heat_arr = spent_arr = vapor_arr = fuel_arr = flame_arr = self._dummy
+
+        if thermal_on:
+            cshape = (cnz, cny, cnx)
+            cn = cnx * cny * cnz
+            air_np = (np.asarray(data["material"]).reshape(cshape) == 0)
+            gas = np.asarray(data["gas"], np.float32)
+            t_arr = np.asarray(data["temperature"], np.float32)
+            t_amb = np.float32(ambient_c + K0)
+            raw_sigs: dict[str, np.ndarray] = {}
+            if float(t_arr.max()) > float(t_amb):
+                h = np.maximum(t_arr.reshape(cshape) - t_amb, 0.0)
+                if h.any(): raw_sigs["heat"] = h
+            ox_g = gas[:, _domain.GAS_OXYGEN]
+            if float(ox_g.max()) - float(ox_g.min()) > 1e-6:
+                ox3 = ox_g.reshape(cshape)
+                sp = np.clip(1.0 - ox3 / max(float(np.median(ox3[air_np])), 1e-4), 0.0, 1.0)
+                if sp.any(): raw_sigs["spent"] = sp
+            vap_g = gas[:, _domain.GAS_VAPOR]
+            if float(vap_g.max()) > 0.0:
+                vap3 = vap_g.reshape(cshape)
+                vp = np.maximum(vap3 - float(np.median(vap3[air_np])), 0.0)
+                if vp.any(): raw_sigs["vapor"] = vp
+            fuel_g = gas[:, _domain.GAS_FUEL]
+            if float(fuel_g.max()) > 0.0:
+                fu = np.maximum(fuel_g.reshape(cshape), 0.0)
+                if fu.any(): raw_sigs["fuel"] = fu
+            fl_g = np.asarray(data["flame"], np.float32)
+            if float(fl_g.max()) > 0.0:
+                fl = np.maximum(fl_g.reshape(cshape), 0.0)
+                if fl.any(): raw_sigs["flame"] = fl
+            if raw_sigs:
+                self._ensure_coarse(cn)
+                self._air.assign(air_np.astype(np.int8).ravel())
+                if "heat" in raw_sigs:
+                    heat_arr = self._into_solids_device("heat", raw_sigs["heat"], cnx, cny, cnz, reach); has_heat = 1
+                if "spent" in raw_sigs:
+                    spent_arr = self._into_solids_device("spent", raw_sigs["spent"], cnx, cny, cnz, reach); has_spent = 1
+                if "vapor" in raw_sigs:
+                    vapor_arr = self._into_solids_device("vapor", raw_sigs["vapor"], cnx, cny, cnz, reach); has_vapor = 1
+                if "fuel" in raw_sigs:
+                    fuel_arr = self._into_solids_device("fuel", raw_sigs["fuel"], cnx, cny, cnz, reach); has_fuel = 1
+                if "flame" in raw_sigs:
+                    flame_arr = self._into_solids_device("flame", raw_sigs["flame"], cnx, cny, cnz, reach); has_flame = 1
+
+        has_comb = 1 if (has_heat or has_spent or has_vapor or has_fuel or has_flame) else 0
+        write_glow = 1 if (has_heat or has_flame) else 0
+
+        opacity = float(np.clip(vis.get("wind_smoke_opacity", 0.22), 0.0, 1.0))
+        has_tracer = 0
+        tracer_arr = self._dummy
+        if opacity > 1e-4:
+            if tracer_gpu is not None:
+                tracer_arr = tracer_gpu
+                has_tracer = 1
+            elif tracer_np is not None and tracer_np.any():
+                tracer_arr = wp.array(np.ascontiguousarray(tracer_np, dtype=np.float32).ravel(), dtype=float, device="cuda:0")
+                has_tracer = 1
+
+        if not has_comb and not has_tracer:
+            return None, None, None, factor, 0, 0.0
+
+        hkey = (tuple(vis["heat_stops"]), tuple(tuple(c) for c in vis["heat_colors"]))
+        if self._hstops_key != hkey:
+            self._hstops_key = hkey
+            self._hstops = wp.array(np.asarray(vis["heat_stops"], dtype=np.float32), dtype=float, device="cuda:0")
+            self._hcolors = wp.array(np.asarray(vis["heat_colors"], dtype=np.float32), dtype=wp.vec3, device="cuda:0")
+
+        self._ensure_out(n_out, bool(write_glow))
+        self._active.zero_()
+        smoke_rgb = tuple(float(np.clip(c, 0.0, 1.0)) for c in vis.get("wind_smoke_color", (0.58, 0.78, 0.96)))
+        glow_arg = self._glow if write_glow else self._color  # unused when write_glow==0
+        wp.launch(
+            _air_look_kernel, n_out,
+            [ox, oy, oz, pad, factor, cnx, cny, cnz, tnx, tny, tnz,
+             1 if ground_enabled else 0, float(vis["air_floor"]),
+             has_heat, has_spent, has_vapor, has_fuel, has_flame,
+             has_comb, has_tracer, write_glow,
+             opacity, float(vis.get("tracer_floor", 0.015)), wp.vec3(*smoke_rgb),
+             heat_arr, spent_arr, vapor_arr, fuel_arr, flame_arr, tracer_arr,
+             self._hstops, self._hcolors, len(vis["heat_stops"]),
+             self._density, self._color, glow_arg, self._active],
+            device="cuda:0",
+        )
+        n_active = int(self._active.numpy()[0])
+        if n_active == 0:
+            return None, None, None, factor, 0, 0.0
+        density = self._density.numpy()[:n_out].reshape(shape)
+        color = self._color.numpy()[:n_out].reshape(shape + (3,))
+        glow = self._glow.numpy()[:n_out].reshape(shape + (3,)) if write_glow else None
+        peak = float(density.max())
+        return density, color, glow, factor, n_active, peak
+
+
 @wp.kernel(enable_backward=False)
 def _streamline_integrate_kernel(
     seeds: wp.array(dtype=wp.vec3),
+    signs: wp.array(dtype=float),
+    step_limits: wp.array(dtype=int),
     vel: wp.array(dtype=wp.vec3),
     mat: wp.array(dtype=int),
     vel_scale: float,
     lo_g: wp.vec3,
     hi_g: wp.vec3,
     step_m: float,
-    sign: float,
     min_speed: float,
     nx: int, ny: int, nz: int,
     max_steps: int,
@@ -1804,6 +2030,8 @@ def _streamline_integrate_kernel(
 ):
     sid = wp.tid()
     p = seeds[sid]
+    sign = signs[sid]
+    n_lim = step_limits[sid]
     inv_step = 1.0 / step_m
     ix = wp.clamp(int(wp.floor((p[0] - lo_g[0]) * inv_step)), 0, nx - 1)
     iy = wp.clamp(int(wp.floor((p[1] - lo_g[1]) * inv_step)), 0, ny - 1)
@@ -1816,7 +2044,7 @@ def _streamline_integrate_kernel(
     hi_box = hi_g - wp.vec3(0.5 * step_m)
     base = sid * max_steps
     cnt = int(0)
-    for step_i in range(max_steps):
+    for step_i in range(n_lim):
         v1 = _sample_vel_trilinear(
             vel, mat, vel_scale,
             (p[0] - lo_g[0]) * inv_step - 0.5,
@@ -1857,15 +2085,19 @@ def _streamline_integrate_kernel(
 @wp.kernel(enable_backward=False)
 def _streamline_integrate_nested_kernel(
     seeds: wp.array(dtype=wp.vec3),
+    signs: wp.array(dtype=float),
+    step_limits: wp.array(dtype=int),
     vel: wp.array(dtype=wp.vec3), mat: wp.array(dtype=int), vel_scale: float,
     lo_g: wp.vec3, hi_g: wp.vec3, step_m: float, nx: int, ny: int, nz: int,
     f_vel: wp.array(dtype=wp.vec3), f_mat: wp.array(dtype=int),
     f_lo: wp.vec3, f_hi: wp.vec3, f_step_m: float, fnx: int, fny: int, fnz: int,
-    sign: float, min_speed: float, max_steps: int,
+    min_speed: float, max_steps: int,
     out_pts: wp.array(dtype=wp.vec3), out_spd: wp.array(dtype=float), counts: wp.array(dtype=int),
 ):
     sid = wp.tid()
     p = seeds[sid]
+    sign = signs[sid]
+    n_lim = step_limits[sid]
     inv_step = 1.0 / step_m
     f_inv_step = 1.0 / f_step_m
     if _is_solid_nested(p, mat, lo_g, inv_step, nx, ny, nz, f_mat, f_lo, f_hi, f_inv_step, fnx, fny, fnz) != 0:
@@ -1875,7 +2107,7 @@ def _streamline_integrate_nested_kernel(
     hi_box = hi_g - wp.vec3(0.5 * step_m)
     base = sid * max_steps
     cnt = int(0)
-    for step_i in range(max_steps):
+    for step_i in range(n_lim):
         v1 = _sample_vel_nested(p, vel, mat, vel_scale, lo_g, inv_step, nx, ny, nz,
                                 f_vel, f_mat, f_lo, f_hi, f_step_m, f_inv_step, fnx, fny, fnz)
         s1 = wp.length(v1)
@@ -1904,59 +2136,138 @@ def _streamline_integrate_nested_kernel(
         p = pn
     counts[sid] = cnt
 
+@wp.kernel(enable_backward=False)
+def _streamlines_build_tubes_kernel(
+    pts: wp.array(dtype=wp.vec3),
+    spd: wp.array(dtype=float),
+    rad: wp.array(dtype=float),
+    lengths: wp.array(dtype=int),
+    ref_idx: wp.array(dtype=int),
+    m_cap: int, sides: int, inv_w_ref: float,
+    stops: wp.array(dtype=float), rgb: wp.array(dtype=wp.vec3), n_stops: int,
+    cos_a: wp.array(dtype=float), sin_a: wp.array(dtype=float),
+    out_verts: wp.array(dtype=wp.vec3),
+    out_colors: wp.array(dtype=wp.vec4),
+):
+    tid = wp.tid()
+    li = tid // m_cap
+    pi = tid % m_cap
+    line_len = lengths[li]
+    base = li * m_cap
+    vbase = tid * sides
+
+    if line_len < 2:
+        p0 = pts[base]
+        c0 = wp.vec4(0.0, 0.0, 0.0, 1.0)
+        for k in range(sides):
+            out_verts[vbase + k] = p0
+            out_colors[vbase + k] = c0
+        return
+
+    clamped_i = wp.min(pi, line_len - 1)
+    p = pts[base + clamped_i]
+    r = rad[base + pi] if pi < line_len else 0.0
+    col3 = _interp_color_ramp(spd[base + clamped_i] * inv_w_ref, stops, rgb, n_stops)
+    col4 = wp.vec4(col3[0], col3[1], col3[2], 1.0)
+
+    if r <= 0.0:
+        for k in range(sides):
+            out_verts[vbase + k] = p
+            out_colors[vbase + k] = col4
+        return
+
+    i0 = wp.max(0, clamped_i - 1)
+    i1 = wp.min(line_len - 1, clamped_i + 1)
+    T = pts[base + i1] - pts[base + i0]
+    tlen = wp.length(T)
+    T = (T / tlen) if tlen > 1e-6 else wp.vec3(1.0, 0.0, 0.0)
+
+    ri = ref_idx[li]
+    ref = wp.vec3(1.0, 0.0, 0.0) if ri == 0 else (wp.vec3(0.0, 1.0, 0.0) if ri == 1 else wp.vec3(0.0, 0.0, 1.0))
+    N = wp.cross(T, ref)
+    nl = wp.length(N)
+    if nl < 1e-4:
+        ri2 = (ri + 1) % 3
+        ref2 = wp.vec3(1.0, 0.0, 0.0) if ri2 == 0 else (wp.vec3(0.0, 1.0, 0.0) if ri2 == 1 else wp.vec3(0.0, 0.0, 1.0))
+        N = wp.cross(T, ref2)
+        nl = wp.length(N)
+    N = N / wp.max(nl, 1e-6)
+    B = wp.cross(T, N)
+
+    for k in range(sides):
+        out_verts[vbase + k] = p + (N * cos_a[k] + B * sin_a[k]) * r
+        out_colors[vbase + k] = col4
+
+
 class StreamlinesGPU:
     def __init__(self):
         self._cap_pts = 0
         self._cap_seeds = 0
         self._seeds = self._pts = self._spd = self._counts = None
+        self._tube_cap_lines = 0
+        self._tube_cap_pts = 0
+        self._tube_cap_verts = 0
+        self._t_pts = self._t_spd = self._t_rad = self._t_len = self._t_ref = None
+        self._t_verts = self._t_colors = None
+        self._ramp_key = None
+        self._stops = self._rgb = None
+        self._sides_key = None
+        self._cos_a = self._sin_a = None
 
-    def _ensure(self, n_seeds: int, max_steps: int):
-        need_pts = n_seeds * max_steps
+    def _ensure(self, n_seeds: int, max_out: int):
+        need_pts = n_seeds * max_out
         if n_seeds > self._cap_seeds:
             self._cap_seeds = n_seeds
             self._seeds = wp.empty(n_seeds, dtype=wp.vec3, device="cuda:0")
+            self._signs = wp.empty(n_seeds, dtype=float, device="cuda:0")
+            self._lims = wp.empty(n_seeds, dtype=int, device="cuda:0")
             self._counts = wp.empty(n_seeds, dtype=int, device="cuda:0")
         if need_pts > self._cap_pts:
             self._cap_pts = need_pts
             self._pts = wp.empty(need_pts, dtype=wp.vec3, device="cuda:0")
             self._spd = wp.empty(need_pts, dtype=float, device="cuda:0")
 
-    def integrate(self, seeds: np.ndarray, shape: tuple[int, int, int],
-                  lo_g: np.ndarray, hi_g: np.ndarray, step_m: float,
-                  sign: float, min_speed: float, max_steps: int,
-                  gpu_vel, gpu_mat, vel_scale: float = 1.0,
-                  fine_vel=None, fine_mat=None, fine_lo: np.ndarray | None = None,
-                  fine_hi: np.ndarray | None = None, fine_step_m: float = 0.0,
-                  fine_shape: tuple[int, int, int] | None = None):
+    def integrate_batch(self, seeds: np.ndarray, signs: np.ndarray, step_limits: np.ndarray,
+                        shape: tuple[int, int, int],
+                        lo_g: np.ndarray, hi_g: np.ndarray, step_m: float,
+                        min_speed: float, max_steps: int,
+                        gpu_vel, gpu_mat, vel_scale: float = 1.0,
+                        fine_vel=None, fine_mat=None, fine_lo: np.ndarray | None = None,
+                        fine_hi: np.ndarray | None = None, fine_step_m: float = 0.0,
+                        fine_shape: tuple[int, int, int] | None = None):
         n_seeds = int(len(seeds))
         if n_seeds == 0:
             return [], []
         nz, ny, nx = shape
         self._ensure(n_seeds, max_steps)
         s_arr = np.ascontiguousarray(seeds, dtype=np.float32)
+        sg_arr = np.ascontiguousarray(signs, dtype=np.float32)
+        lm_arr = np.ascontiguousarray(step_limits, dtype=np.int32)
         if n_seeds == self._cap_seeds:
-            self._seeds.assign(s_arr)
-            seeds_arg = self._seeds
+            self._seeds.assign(s_arr); self._signs.assign(sg_arr); self._lims.assign(lm_arr)
+            seeds_arg, signs_arg, lims_arg = self._seeds, self._signs, self._lims
         else:
             seeds_arg = wp.array(s_arr, dtype=wp.vec3, device="cuda:0")
+            signs_arg = wp.array(sg_arr, dtype=float, device="cuda:0")
+            lims_arg = wp.array(lm_arr, dtype=int, device="cuda:0")
         if fine_vel is not None and fine_mat is not None and fine_shape is not None:
             fnz, fny, fnx = fine_shape
             wp.launch(
                 _streamline_integrate_nested_kernel, n_seeds,
-                [seeds_arg, gpu_vel, gpu_mat, float(vel_scale),
+                [seeds_arg, signs_arg, lims_arg, gpu_vel, gpu_mat, float(vel_scale),
                  wp.vec3(*lo_g.tolist()), wp.vec3(*hi_g.tolist()), float(step_m), int(nx), int(ny), int(nz),
                  fine_vel, fine_mat, wp.vec3(*fine_lo.tolist()), wp.vec3(*fine_hi.tolist()),
                  float(fine_step_m), int(fnx), int(fny), int(fnz),
-                 float(sign), float(min_speed), int(max_steps),
+                 float(min_speed), int(max_steps),
                  self._pts, self._spd, self._counts],
                 device="cuda:0",
             )
         else:
             wp.launch(
                 _streamline_integrate_kernel, n_seeds,
-                [seeds_arg, gpu_vel, gpu_mat, float(vel_scale),
+                [seeds_arg, signs_arg, lims_arg, gpu_vel, gpu_mat, float(vel_scale),
                  wp.vec3(*lo_g.tolist()), wp.vec3(*hi_g.tolist()), float(step_m),
-                 float(sign), float(min_speed), int(nx), int(ny), int(nz), int(max_steps),
+                 float(min_speed), int(nx), int(ny), int(nz), int(max_steps),
                  self._pts, self._spd, self._counts],
                 device="cuda:0",
             )
@@ -1967,3 +2278,58 @@ class StreamlinesGPU:
         traces = [pts_np[j, :int(c)].copy() for j, c in enumerate(cnt_np)]
         speeds = [spd_np[j, :int(c)].copy() for j, c in enumerate(cnt_np)]
         return traces, speeds
+
+    def build_tubes(self, p_pad: np.ndarray, s_pad: np.ndarray, r_pad: np.ndarray,
+                    lengths: np.ndarray, ref_idx: np.ndarray,
+                    w_ref: float, sides: int, stops, rgb) -> tuple[np.ndarray, np.ndarray]:
+        n_lines, m_cap = int(p_pad.shape[0]), int(p_pad.shape[1])
+        n_pts = n_lines * m_cap
+        n_verts = n_pts * sides
+        if n_lines > self._tube_cap_lines:
+            self._tube_cap_lines = n_lines
+            self._t_len = wp.empty(n_lines, dtype=int, device="cuda:0")
+            self._t_ref = wp.empty(n_lines, dtype=int, device="cuda:0")
+        if n_pts > self._tube_cap_pts:
+            self._tube_cap_pts = n_pts
+            self._t_pts = wp.empty(n_pts, dtype=wp.vec3, device="cuda:0")
+            self._t_spd = wp.empty(n_pts, dtype=float, device="cuda:0")
+            self._t_rad = wp.empty(n_pts, dtype=float, device="cuda:0")
+        if n_verts > self._tube_cap_verts:
+            self._tube_cap_verts = n_verts
+            self._t_verts = wp.empty(n_verts, dtype=wp.vec3, device="cuda:0")
+            self._t_colors = wp.empty(n_verts, dtype=wp.vec4, device="cuda:0")
+
+        rkey = (tuple(stops), tuple(tuple(c) for c in rgb))
+        if self._ramp_key != rkey:
+            self._ramp_key = rkey
+            self._stops = wp.array(np.asarray(stops, dtype=np.float32), dtype=float, device="cuda:0")
+            self._rgb = wp.array(np.asarray(rgb, dtype=np.float32), dtype=wp.vec3, device="cuda:0")
+        if self._sides_key != sides:
+            self._sides_key = sides
+            ang = np.linspace(0.0, 2.0 * np.pi, sides, endpoint=False, dtype=np.float32)
+            self._cos_a = wp.array(np.cos(ang), dtype=float, device="cuda:0")
+            self._sin_a = wp.array(np.sin(ang), dtype=float, device="cuda:0")
+
+        p_arg = wp.array(np.ascontiguousarray(p_pad, dtype=np.float32).reshape(-1, 3), dtype=wp.vec3, device="cuda:0") if n_pts != self._tube_cap_pts else self._t_pts
+        s_arg = wp.array(np.ascontiguousarray(s_pad, dtype=np.float32).ravel(), dtype=float, device="cuda:0") if n_pts != self._tube_cap_pts else self._t_spd
+        r_arg = wp.array(np.ascontiguousarray(r_pad, dtype=np.float32).ravel(), dtype=float, device="cuda:0") if n_pts != self._tube_cap_pts else self._t_rad
+        l_arg = wp.array(np.ascontiguousarray(lengths, dtype=np.int32).ravel(), dtype=int, device="cuda:0") if n_lines != self._tube_cap_lines else self._t_len
+        rf_arg = wp.array(np.ascontiguousarray(ref_idx, dtype=np.int32).ravel(), dtype=int, device="cuda:0") if n_lines != self._tube_cap_lines else self._t_ref
+        if n_pts == self._tube_cap_pts:
+            self._t_pts.assign(np.ascontiguousarray(p_pad, dtype=np.float32).reshape(-1, 3))
+            self._t_spd.assign(np.ascontiguousarray(s_pad, dtype=np.float32).ravel())
+            self._t_rad.assign(np.ascontiguousarray(r_pad, dtype=np.float32).ravel())
+        if n_lines == self._tube_cap_lines:
+            self._t_len.assign(np.ascontiguousarray(lengths, dtype=np.int32).ravel())
+            self._t_ref.assign(np.ascontiguousarray(ref_idx, dtype=np.int32).ravel())
+
+        wp.launch(
+            _streamlines_build_tubes_kernel, n_pts,
+            [p_arg, s_arg, r_arg, l_arg, rf_arg, m_cap, sides, 1.0 / max(float(w_ref), 1e-6),
+             self._stops, self._rgb, len(stops), self._cos_a, self._sin_a,
+             self._t_verts, self._t_colors],
+            device="cuda:0",
+        )
+        verts = self._t_verts.numpy()[:n_verts].reshape(n_verts, 3)
+        colors = self._t_colors.numpy()[:n_verts].reshape(n_verts, 4)
+        return verts, colors

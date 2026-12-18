@@ -296,6 +296,9 @@ class Application:
             self.view.set_orbit(True, self.orbit_deg_s)
             self.ensure_orbit_timer()
         self.view.environment_heat = EnvironmentHeat(self.view.environment, self.grid, self.view.materials[self.spec.environment.material], self.config.ambient_c + K0, self.spec.visuals)
+        self._poses = self.motion.advance(self.frame)
+        self.solver.move(self._poses)
+        self.solver._posed = np.array(self._poses, copy=True)
         if _p is not None:
             _p.add_startup("env_heat_init_s", time.perf_counter() - _t0)
             _p.add_startup("total_to_start_done_s", time.perf_counter() - _p.t_app_start)

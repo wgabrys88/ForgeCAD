@@ -2,6 +2,7 @@ import atexit
 import math
 import os
 import shutil
+import threading
 import time
 from dataclasses import replace
 from pathlib import Path
@@ -283,134 +284,11 @@ def lighting(spec: Scene):
     if hasattr(scene.world, "use_sun_shadow"): scene.world.use_sun_shadow = False
     if hasattr(scene.world, "sun_threshold"): scene.world.sun_threshold = 1e4
 
-def _upsample(field: np.ndarray, factor: int) -> np.ndarray:
-    if factor <= 1:
-        return field
-    from nvidia import upsample_trilinear_gpu
-    return upsample_trilinear_gpu(field, factor)
-
-def _into_solids(field: np.ndarray, air: np.ndarray, reach: int) -> np.ndarray:
-    from nvidia import into_solids_gpu
-    return into_solids_gpu(field, air, reach)
-
-_VOLUME_FADE_CACHE: dict[tuple[tuple[int, int, int], bool], np.ndarray] = {}
-
-def _volume_fade_envelope(shape: tuple[int, int, int], ground_enabled: bool = True) -> np.ndarray:
-    key = (shape, bool(ground_enabled))
-    cached = _VOLUME_FADE_CACHE.get(key)
-    if cached is not None:
-        return cached
-    def _sstep(e0: float, e1: float, x: np.ndarray) -> np.ndarray:
-        t = np.clip((x - e0) / max(e1 - e0, 1e-6), 0., 1.)
-        return (t * t * (3. - 2. * t)).astype(np.float32)
-    nx, ny, nz = shape
-    fx = (np.arange(nx, dtype=np.float32) + 0.5) / float(nx)
-    fy = (np.arange(ny, dtype=np.float32) + 0.5) / float(ny)
-    fz = (np.arange(nz, dtype=np.float32) + 0.5) / float(nz)
-    ex = _sstep(0.0, 0.10, fx) * (1. - _sstep(0.90, 1.0, fx))
-    ey = _sstep(0.0, 0.10, fy) * (1. - _sstep(0.90, 1.0, fy))
-    ez = 1. - _sstep(0.86, 1.0, fz)
-    if not ground_enabled:
-        ez = ez * _sstep(0.0, 0.10, fz)
-    env = (ex[:, None, None] * ey[None, :, None] * ez[None, None, :]).astype(np.float32)
-    if len(_VOLUME_FADE_CACHE) > 8:
-        _VOLUME_FADE_CACHE.clear()
-    _VOLUME_FADE_CACHE[key] = env
-    return env
-
-def air_signals(grid: Grid, data: Arrays, ambient_c: float, reach: int) -> dict[str, np.ndarray | np.float32]:
-    nx, ny, nz = (int(v) for v in grid.shape); shape = (nz, ny, nx)
-    gas = np.asarray(data["gas"], np.float32)
-    air = np.asarray(data["material"]).reshape(shape) == 0
-    zero = np.float32(0.)
-    t_arr = np.asarray(data["temperature"], np.float32)
-    t_amb = np.float32(ambient_c + K0)
-    heat = np.maximum(t_arr.reshape(shape) - t_amb, 0.) if float(t_arr.max()) > float(t_amb) else zero
-    ox = gas[:, GAS_OXYGEN]
-    if float(ox.max()) - float(ox.min()) > 1e-6:
-        ox3 = ox.reshape(shape)
-        spent = np.clip(1. - ox3 / max(float(np.median(ox3[air])), 1e-4), 0., 1.)
-    else:
-        spent = zero
-    vap = gas[:, GAS_VAPOR]
-    if float(vap.max()) > 0.:
-        vap3 = vap.reshape(shape)
-        vapor = np.maximum(vap3 - float(np.median(vap3[air])), 0.)
-    else:
-        vapor = zero
-    fuel_raw = gas[:, GAS_FUEL]
-    fuel = np.maximum(fuel_raw.reshape(shape), 0.) if float(fuel_raw.max()) > 0. else zero
-    flame_raw = np.asarray(data["flame"], np.float32)
-    flame = np.maximum(flame_raw.reshape(shape), 0.) if float(flame_raw.max()) > 0. else zero
-    raw = {"heat": heat, "spent": spent, "vapor": vapor, "fuel": fuel, "flame": flame}
-    return {k: (_into_solids(v, air, reach) if isinstance(v, np.ndarray) and v.any() else zero) for k, v in raw.items()}
-
 def _air_factor(grid: Grid, vis: dict) -> int:
     factor = max(1, round(float(grid.step) / float(vis["air_voxel_mm"])))
     while factor > 1 and grid.count * (factor ** 3) > AIR_MAX_VOXELS:
         factor -= 1
     return factor
-
-def air_look(grid: Grid, data: Arrays, ambient_c: float, vis: dict, tracer: np.ndarray | None = None, ground_enabled: bool = True):
-    pad, reach = int(vis["air_pad"]), int(vis["air_reach"])
-    factor = _air_factor(grid, vis)
-    shape = tuple(int(v) * factor + 2 * pad for v in grid.shape)
-    zero = np.float32(0.)
-    signals = air_signals(grid, data, ambient_c, reach)
-    s = {k: (np.pad(_upsample(v, factor), pad).transpose(2, 1, 0) if isinstance(v, np.ndarray) and v.any() else zero) for k, v in signals.items()}
-    heat = s["heat"]
-    has_heat = isinstance(heat, np.ndarray)
-    incand = np.clip((heat - 380.) / 720., 0., 1.).astype(np.float32) if has_heat else zero
-    has_flame = isinstance(s["flame"], np.ndarray)
-    fire = (1. - np.exp(-s["flame"] / 1.8e4)).astype(np.float32) if has_flame else zero
-    comb_parts = []
-    if isinstance(s["spent"], np.ndarray):
-        soot = np.clip(s["spent"], 0., 1.).astype(np.float32)
-        comb_parts.append((6.5 * (1. - np.exp(-soot / 0.12)), (0.09, 0.09, 0.10)))
-    if isinstance(s["vapor"], np.ndarray):
-        comb_parts.append((2.6 * (1. - np.exp(-s["vapor"] / 0.004)), (0.92, 0.94, 0.96)))
-    if isinstance(s["fuel"], np.ndarray):
-        comb_parts.append((1.6 * (1. - np.exp(-s["fuel"] / 0.004)), (0.26, 0.20, 0.14)))
-    if has_flame or has_heat:
-        flame_d = np.maximum(fire, np.power(incand, 1.35)) if (has_flame and has_heat) else (fire if has_flame else np.power(incand, 1.35))
-        if isinstance(flame_d, np.ndarray) and flame_d.any():
-            comb_parts.append((0.65 * flame_d, (1.00, 0.60, 0.16)))
-    parts = list(comb_parts)
-    opacity = float(np.clip(vis.get("wind_smoke_opacity", 0.22), 0., 1.))
-    if tracer is not None and opacity > 1e-4 and tracer.any():
-        t_grid = np.pad(tracer, pad).transpose(2, 1, 0)
-        tf = float(vis.get("tracer_floor", 0.015))
-        t_norm = np.clip((t_grid - tf) / max(0.55 - tf, 0.05), 0., 1.)
-        t_d = (1.10 * opacity) * (t_norm * t_norm * (3.0 - 2.0 * t_norm))
-        if comb_parts:
-            comb_d = np.zeros(shape, np.float32)
-            for p, _ in comb_parts: comb_d += p
-            t_d = (t_d * np.exp(-3.8 * comb_d)).astype(np.float32)
-        smoke_rgb = tuple(float(np.clip(c, 0., 1.)) for c in vis.get("wind_smoke_color", (0.58, 0.78, 0.96)))
-        parts.append((t_d, smoke_rgb))
-    env = _volume_fade_envelope(shape, ground_enabled)
-    density = np.zeros(shape, np.float32)
-    for part, _ in parts: density += part
-    density *= env
-    active = density >= float(vis["air_floor"]); density[~active] = 0.
-    color, glow = np.zeros(shape + (3,), np.float32), np.zeros(shape + (3,), np.float32)
-    if active.any():
-        d_raw = np.maximum(density[active] / np.maximum(env[active], 1e-4), 1e-6)[..., None]
-        col_acc = np.zeros((int(active.sum()), 3), np.float32)
-        for p, t in parts:
-            col_acc += p[active][..., None] * np.array(t, np.float32)
-        color[active] = col_acc / d_raw
-        if has_heat or has_flame:
-            lit = np.zeros((int(active.sum()), 3), np.float32)
-            if has_heat:
-                shine = heat[active]
-                hs, hc = vis["heat_stops"], vis["heat_colors"]
-                ramp = np.stack([np.interp(shine, hs, [c[k] for c in hc]).astype(np.float32) for k in range(3)], -1)
-                lit += ramp * (45. * np.power(incand[active], 1.6))[..., None]
-            if has_flame:
-                lit += np.array((1.00, 0.76, 0.28), np.float32) * (28. * fire[active])[..., None]
-            glow[active] = lit * env[active][..., None]
-    return density, color, glow, factor
 
 def _air_material() -> bpy.types.Material:
     mat = bpy.data.materials.new("Air volume"); mat.use_nodes = True
@@ -431,48 +309,77 @@ class AirVolume:
         bpy.context.preferences.system.memory_cache_limit = int(vis["air_cache_mb"])
         bpy.context.preferences.is_dirty = False
         self.obj, self.serial, self.files = None, 0, []
+        self._gpu = None
+        self._lock = threading.Lock()
+        self._cond = threading.Condition(self._lock)
+        self._pending = None
+        self._ready = None
+        self._busy = False
+        self._stop = False
+        self._worker = threading.Thread(target=self._writer_loop, name="ForgeCAD-VDB-Writer", daemon=True)
+        self._worker.start()
         atexit.register(self.cleanup)
-
-    def cleanup(self) -> None:
-        for p in list(self.files):
-            try: p.unlink(missing_ok=True)
-            except OSError: pass
-        self.files.clear()
-        shutil.rmtree(self.folder, ignore_errors=True)
 
     def _grid(self, kind, name: str, values: np.ndarray, voxel: float):
         g = kind(); g.copyFromArray(values); g.name = name
         g.transform = self.vdb.createLinearTransform(voxelSize=voxel)
         return g
 
-    def update(self, grid: Grid, data: Arrays, ambient_c: float, tracer: np.ndarray | None = None, ground_enabled: bool = True) -> None:
-        clock = time.perf_counter()
+    def _writer_loop(self) -> None:
+        while True:
+            with self._cond:
+                while self._pending is None and not self._stop:
+                    self._cond.wait()
+                if self._stop and self._pending is None:
+                    return
+                job = self._pending
+                self._pending = None
+                self._busy = True
+            serial, voxel, loc_tuple, density, color, glow, n_active, peak = job
+            t0 = time.perf_counter()
+            self.folder.mkdir(parents=True, exist_ok=True)
+            path = self.folder / f"air-{serial:06d}.vdb"
+            tmp_path = self.folder / f".air-{serial:06d}.vdb.tmp"
+            try:
+                grids = [
+                    self._grid(self.vdb.FloatGrid, "density", density, voxel),
+                    self._grid(self.vdb.Vec3SGrid, "color", color, voxel),
+                ]
+                if glow is not None:
+                    grids.append(self._grid(self.vdb.Vec3SGrid, "glow", glow, voxel))
+                self.vdb.write(str(tmp_path), grids=grids)
+                os.replace(str(tmp_path), str(path))
+                dt = time.perf_counter() - t0
+                stale = None
+                with self._cond:
+                    stale = self._ready[1] if self._ready is not None else None
+                    self._ready = (serial, path, loc_tuple, n_active, density.shape, voxel, peak, dt)
+                    self._busy = False
+                    self._cond.notify_all()
+                if stale is not None and stale != path:
+                    try: stale.unlink(missing_ok=True)
+                    except OSError: pass
+            except Exception as exc:
+                try: tmp_path.unlink(missing_ok=True)
+                except OSError: pass
+                with self._cond:
+                    self._busy = False
+                    self._cond.notify_all()
+                print(f"AirVolume async write error: {exc}", flush=True)
+
+    def _apply_ready(self) -> None:
+        with self._lock:
+            ready = self._ready
+            self._ready = None
+        if ready is None:
+            return
+        _serial, path, loc_tuple, n_active, shape, voxel, peak, dt = ready
         _p = _domain.ACTIVE_PROFILER
         _t0 = time.perf_counter() if _p is not None else 0.0
-        density, color, glow, factor = air_look(grid, data, ambient_c, self.vis, tracer, ground_enabled)
         if _p is not None:
-            _p.add_stage("air_look_cpu", time.perf_counter() - _t0)
-            _t0 = time.perf_counter()
-        n_active = int(np.count_nonzero(density))
-        if n_active == 0:
-            if self.obj is not None:
-                self.obj.hide_viewport = self.obj.hide_render = True
-            return
-        voxel = float(grid.step) * MM / factor
-        self.serial += 1
-        self.folder.mkdir(parents=True, exist_ok=True)
-        path = self.folder / f"air-{self.serial:06d}.vdb"
-        self.vdb.write(str(path), grids=[
-            self._grid(self.vdb.FloatGrid, "density", density, voxel),
-            self._grid(self.vdb.Vec3SGrid, "color", color, voxel),
-            self._grid(self.vdb.Vec3SGrid, "glow", glow, voxel),
-        ])
-        if _p is not None:
-            _p.add_stage("vdb_build_write_disk", time.perf_counter() - _t0)
             try: _p.vdb_bytes.append(path.stat().st_size)
             except OSError: pass
-            _t0 = time.perf_counter()
-        loc = Vector((np.asarray(grid.low, float) * MM + (HALF - int(self.vis["air_pad"])) * voxel).tolist())
+        loc = Vector(loc_tuple)
         if self.obj is None:
             vol = bpy.data.volumes.new("Air"); vol.filepath = str(path); vol.materials.append(_air_material())
             self.obj = link("Air", vol)
@@ -486,7 +393,60 @@ class AirVolume:
             except OSError: pass
         if _p is not None:
             _p.add_stage("vdb_blender_reload", time.perf_counter() - _t0)
-        print(f"Air volume {density.shape[0]}x{density.shape[1]}x{density.shape[2]} voxels of {voxel / MM:.0f} mm, {n_active} active, peak density {float(density.max()):.2f}, written in {time.perf_counter() - clock:.3f} s", flush=True)
+        print(f"Air volume {shape[0]}x{shape[1]}x{shape[2]} voxels of {voxel / MM:.0f} mm, {n_active} active, peak density {peak:.2f}, written async in {dt:.3f} s", flush=True)
+
+    def flush(self) -> None:
+        with self._cond:
+            while self._pending is not None or self._busy:
+                self._cond.wait(timeout=0.05)
+        self._apply_ready()
+
+    def cleanup(self) -> None:
+        with self._cond:
+            self._stop = True
+            self._pending = None
+            self._cond.notify_all()
+        if self._worker.is_alive():
+            self._worker.join(timeout=5.0)
+        for p in list(self.files):
+            try: p.unlink(missing_ok=True)
+            except OSError: pass
+        self.files.clear()
+        shutil.rmtree(self.folder, ignore_errors=True)
+
+    def update(self, grid: Grid, data: Arrays, ambient_c: float, tracer=None, ground_enabled: bool = True, solver=None, tracer_gpu=None) -> None:
+        self._apply_ready()
+        _p = _domain.ACTIVE_PROFILER
+        _t0 = time.perf_counter() if _p is not None else 0.0
+        if self._gpu is None:
+            from nvidia import AirLookGPU
+            self._gpu = AirLookGPU()
+        factor = _air_factor(grid, self.vis)
+        density, color, glow, factor, n_active, peak = self._gpu.compute(
+            grid, data, ambient_c, self.vis, factor,
+            tracer_gpu=tracer_gpu, tracer_np=tracer,
+            ground_enabled=ground_enabled, solver=solver,
+        )
+        if _p is not None:
+            _p.add_stage("air_look_cpu", time.perf_counter() - _t0)
+            _t0 = time.perf_counter()
+        if n_active == 0 or density is None:
+            with self._cond:
+                self._pending = None
+            if self.obj is not None:
+                self.obj.hide_viewport = self.obj.hide_render = True
+            if _p is not None:
+                _p.add_stage("vdb_build_write_disk", time.perf_counter() - _t0)
+            return
+        voxel = float(grid.step) * MM / factor
+        loc_tuple = (np.asarray(grid.low, float) * MM + (HALF - int(self.vis["air_pad"])) * voxel).tolist()
+        self.serial += 1
+        job = (self.serial, voxel, loc_tuple, density, color, glow, n_active, peak)
+        with self._cond:
+            self._pending = job
+            self._cond.notify()
+        if _p is not None:
+            _p.add_stage("vdb_build_write_disk", time.perf_counter() - _t0)
 def _wind_basis(wind: np.ndarray) -> tuple[np.ndarray, np.ndarray, float]:
     w = np.asarray(wind, np.float32).reshape(3)
     horiz = np.array((float(w[0]), float(w[1]), 0.), np.float32)
@@ -511,12 +471,6 @@ def _stream_material() -> bpy.types.Material:
     nodes.wire(col, "Color", bsdf, "Base Color"); nodes.wire(col, "Color", bsdf, "Emission Color")
     nodes.wire(bsdf, "BSDF", nodes.node("ShaderNodeOutputMaterial"), "Surface")
     return mat
-
-def _speed_rgba(ratio: np.ndarray, vis: dict) -> np.ndarray:
-    stops = np.array(vis["stream_stops"], np.float32)
-    rgb = vis["stream_rgb"]
-    ch = [np.interp(ratio, stops, [c[k] for c in rgb]).astype(np.float32) for k in range(3)]
-    return np.stack((*ch, np.ones_like(ch[0])), axis=-1)
 
 def _rake_seeds(lo_g, hi_g, w_dir, w_perp, step_m, u_pos, v0, v1, n_v, z0, z1, n_z) -> np.ndarray:
     vs = np.linspace(v0, v1, n_v, dtype=np.float32)
@@ -568,6 +522,7 @@ def _sample_cavity_seeds(grid: Grid, cavity_mask: np.ndarray, target: int) -> np
 class WindStreamlines:
     def __init__(self, vis: dict):
         self.obj, self.vis, self._gpu = None, vis, None
+        self._mesh_key = None
 
     def hide(self) -> None:
         if self.obj is not None:
@@ -613,16 +568,6 @@ class WindStreamlines:
                 fine_shape=(fnz, fny, fnx),
             )
 
-        _t_int = time.perf_counter() if _p is not None else 0.0
-        rake_steps = max(48, min(720, int(math.ceil(1.55 * span / ds))))
-        traces, speeds = self._gpu.integrate(
-            rake_pts, shape, lo_g, hi_g, step_m, 1.0, STREAM_MIN_SPEED, rake_steps,
-            gpu_vel=gpu_vel, gpu_mat=gpu_mat, vel_scale=vel_scale,
-            **fine_kw,
-        )
-        _dt_int = (time.perf_counter() - _t_int) if _p is not None else 0.0
-        is_cavity = [False] * len(traces)
-
         _t_cav = time.perf_counter() if _p is not None else 0.0
         cgrid = cavity_grid if cavity_grid is not None else grid
         if cavity_mask is None:
@@ -634,20 +579,38 @@ class WindStreamlines:
         cavity_pts = _sample_cavity_seeds(cgrid, cmask, STREAM_CAVITY_TARGET)
         if _p is not None: _p.add_stage("streamlines_cavity_mask", time.perf_counter() - _t_cav)
 
-        n_cav = 0
-        if len(cavity_pts):
-            _t_int2 = time.perf_counter() if _p is not None else 0.0
+        _t_int = time.perf_counter() if _p is not None else 0.0
+        rake_steps = max(48, min(720, int(math.ceil(1.55 * span / ds))))
+        n_rake, n_cpts = len(rake_pts), len(cavity_pts)
+        if n_cpts:
             c_steps = max(40, min(460, int(math.ceil(span / ds))))
-            ft_l, fs_l = self._gpu.integrate(
-                cavity_pts, shape, lo_g, hi_g, step_m, 1.0, STREAM_MIN_SPEED, c_steps,
-                gpu_vel=gpu_vel, gpu_mat=gpu_mat, vel_scale=vel_scale,
-                **fine_kw,
-            )
-            bt_l, bs_l = self._gpu.integrate(
-                cavity_pts, shape, lo_g, hi_g, step_m, -1.0, STREAM_MIN_SPEED, c_steps,
-                gpu_vel=gpu_vel, gpu_mat=gpu_mat, vel_scale=vel_scale,
-                **fine_kw,
-            )
+            all_seeds = np.concatenate((rake_pts, cavity_pts, cavity_pts), axis=0)
+            all_signs = np.concatenate((
+                np.ones(n_rake, dtype=np.float32),
+                np.ones(n_cpts, dtype=np.float32),
+                -np.ones(n_cpts, dtype=np.float32),
+            ))
+            all_lims = np.concatenate((
+                np.full(n_rake, rake_steps, dtype=np.int32),
+                np.full(2 * n_cpts, c_steps, dtype=np.int32),
+            ))
+            max_st = max(rake_steps, c_steps)
+        else:
+            all_seeds = rake_pts
+            all_signs = np.ones(n_rake, dtype=np.float32)
+            all_lims = np.full(n_rake, rake_steps, dtype=np.int32)
+            max_st = rake_steps
+        all_t, all_s = self._gpu.integrate_batch(
+            all_seeds, all_signs, all_lims, shape, lo_g, hi_g, step_m, STREAM_MIN_SPEED, max_st,
+            gpu_vel=gpu_vel, gpu_mat=gpu_mat, vel_scale=vel_scale,
+            **fine_kw,
+        )
+        traces, speeds = all_t[:n_rake], all_s[:n_rake]
+        is_cavity = [False] * n_rake
+        n_cav = 0
+        if n_cpts:
+            ft_l, fs_l = all_t[n_rake:n_rake + n_cpts], all_s[n_rake:n_rake + n_cpts]
+            bt_l, bs_l = all_t[n_rake + n_cpts:], all_s[n_rake + n_cpts:]
             for ft, fs, bt, bs in zip(ft_l, fs_l, bt_l, bs_l):
                 if len(bt) > 1 and len(ft):
                     ct, cs = np.concatenate((bt[:0:-1], ft)), np.concatenate((bs[:0:-1], fs))
@@ -657,9 +620,8 @@ class WindStreamlines:
                     ct, cs = bt[::-1], bs[::-1]
                 if len(ct) >= 4:
                     n_cav += 1; traces.append(ct); speeds.append(cs); is_cavity.append(True)
-            if _p is not None: _dt_int += time.perf_counter() - _t_int2
         if _p is not None:
-            _p.add_stage("streamlines_integrate_gpu", _dt_int)
+            _p.add_stage("streamlines_integrate_gpu", time.perf_counter() - _t_int)
             _t_mesh = time.perf_counter()
 
         # Zero-cost analytic far-field continuation beyond active physics domain (steady u_inf)
@@ -754,88 +716,113 @@ class WindStreamlines:
         if not ext_valid:
             self.hide(); return
         kept = len(ext_valid)
-        lengths = np.array([len(P) for P, _, _ in ext_valid], dtype=np.int32)
-        starts = np.empty(kept, dtype=np.int32)
-        starts[0] = 0
-        if kept > 1:
-            np.cumsum(lengths[:-1], out=starts[1:])
-        ends = starts + lengths - 1
-        P_all = np.concatenate([P for P, _, _ in ext_valid], axis=0)
-        S_all = np.concatenate([S for _, S, _ in ext_valid], axis=0)
-        rad_all = np.concatenate([R for _, _, R in ext_valid], axis=0)
+        m_cap = 88
+        prev_k = self._mesh_key[0] if self._mesh_key is not None else 0
+        k_cap = max(prev_k, ((kept + 31) // 32) * 32)
 
-        m_pts = len(P_all)
-        T = np.empty_like(P_all)
-        T[1:-1] = P_all[2:] - P_all[:-2]
-        T[starts] = P_all[starts + 1] - P_all[starts]
-        T[ends] = P_all[ends] - P_all[ends - 1]
-        T /= np.maximum(np.linalg.norm(T, axis=-1, keepdims=True), 1e-6)
+        p_pad = np.zeros((k_cap, m_cap, 3), dtype=np.float32)
+        s_pad = np.zeros((k_cap, m_cap), dtype=np.float32)
+        r_pad = np.zeros((k_cap, m_cap), dtype=np.float32)
+        lengths = np.zeros(k_cap, dtype=np.int32)
+        ref_idx = np.zeros(k_cap, dtype=np.int32)
+        p0_default = ext_valid[0][0][0]
+        p_pad[kept:, :, :] = p0_default
+        for li, (P, S, R) in enumerate(ext_valid):
+            if len(P) > m_cap:
+                idx = np.linspace(0, len(P) - 1, m_cap, dtype=np.intp)
+                P, S, R = P[idx], S[idx], R[idx]
+            ln = len(P)
+            lengths[li] = ln
+            p_pad[li, :ln] = P
+            s_pad[li, :ln] = S
+            r_pad[li, :ln] = R
+            if ln < m_cap:
+                p_pad[li, ln:] = P[-1]
+                s_pad[li, ln:] = S[-1]
+            # Stable per-line reference axis
+            dP = P[1:] - P[:-1]
+            dn = np.maximum(np.linalg.norm(dP, axis=-1, keepdims=True), 1e-6)
+            ref_idx[li] = int(np.argmin(np.abs(dP / dn).max(axis=0)))
 
-        # Per-line stable reference axis to avoid twist discontinuities
-        axes = np.eye(3, dtype=np.float32)
-        abs_T = np.abs(T)
-        ref_idx = np.empty(kept, dtype=np.int32)
-        for li in range(kept):
-            ref_idx[li] = int(np.argmin(abs_T[starts[li]:ends[li] + 1].max(axis=0)))
-        ref_per_pt = axes[np.repeat(ref_idx, lengths)]
-        N = np.cross(T, ref_per_pt)
-        nl = np.linalg.norm(N, axis=-1, keepdims=True)
-        bad = nl[:, 0] < 1e-4
-        if bad.any():
-            alt_idx = (np.repeat(ref_idx, lengths)[bad] + 1) % 3
-            N[bad] = np.cross(T[bad], axes[alt_idx])
-            nl[bad] = np.linalg.norm(N[bad], axis=-1, keepdims=True)
-        N /= np.maximum(nl, 1e-6)
-        B = np.cross(T, N)
-
-        ang = np.linspace(0., math.tau, STREAM_SIDES, endpoint=False, dtype=np.float32)
-        cos_b = np.cos(ang)[None, :, None]
-        sin_b = np.sin(ang)[None, :, None]
-        rings = P_all[:, None, :] + rad_all[:, None, None] * (cos_b * N[:, None, :] + sin_b * B[:, None, :])
-        verts = np.ascontiguousarray(rings.reshape(-1, 3), dtype=np.float32)
-        colors = np.ascontiguousarray(np.repeat(_speed_rgba(S_all / w_ref, self.vis), STREAM_SIDES, axis=0), dtype=np.float32)
-
-        # Build quad indices in one vectorized pass (skip line-end rings)
-        is_seg = np.ones(m_pts, dtype=bool)
-        is_seg[ends] = False
-        seg_base = (np.flatnonzero(is_seg).astype(np.int32) * STREAM_SIDES)[:, None]
-        k_idx = np.arange(STREAM_SIDES, dtype=np.int32)[None, :]
-        k_next = (k_idx + 1) % STREAM_SIDES
-        v00 = seg_base + k_idx
-        v01 = seg_base + k_next
-        faces = np.ascontiguousarray(
-            np.stack((v00, v01, v01 + STREAM_SIDES, v00 + STREAM_SIDES), axis=-1).reshape(-1, 4),
-            dtype=np.int32,
+        verts, colors = self._gpu.build_tubes(
+            p_pad, s_pad, r_pad, lengths, ref_idx,
+            w_ref, STREAM_SIDES, self.vis["stream_stops"], self.vis["stream_rgb"],
         )
 
-        n_verts, n_polys = len(verts), len(faces)
-        n_loops = n_polys * 4
-        mesh = bpy.data.meshes.new("Wind Streamlines")
-        mesh.vertices.add(n_verts)
-        mesh.vertices.foreach_set("co", verts.ravel())
-        mesh.loops.add(n_loops)
-        mesh.loops.foreach_set("vertex_index", faces.ravel())
-        mesh.polygons.add(n_polys)
-        mesh.polygons.foreach_set("loop_start", np.arange(0, n_loops, 4, dtype=np.int32))
-        mesh.polygons.foreach_set("loop_total", np.full(n_polys, 4, dtype=np.int32))
-        mesh.polygons.foreach_set("use_smooth", np.ones(n_polys, dtype=bool))
-        mesh.color_attributes.new("stream_color", "FLOAT_COLOR", "POINT").data.foreach_set("color", colors.ravel())
-        mesh.materials.append(_stream_material()); mesh.update(calc_edges=True)
-        if self.obj is None: self.obj = link("Wind Streamlines", mesh)
+        mesh_key = (k_cap, m_cap)
+        if self.obj is not None and self._mesh_key == mesh_key:
+            mesh = self.obj.data
+            mesh.vertices.foreach_set("co", verts.ravel())
+            mesh.color_attributes["stream_color"].data.foreach_set("color", colors.ravel())
+            mesh.update()
         else:
-            old, self.obj.data = self.obj.data, mesh
-            if old.users == 0: bpy.data.meshes.remove(old)
+            S = STREAM_SIDES
+            n_verts = k_cap * m_cap * S
+            n_seg = k_cap * (m_cap - 1)
+            n_polys = n_seg * S
+            n_loops = n_polys * 4
+
+            # Build disconnected tube faces + explicit edges (no calc_edges hash!)
+            li_base = (np.arange(k_cap, dtype=np.int32) * (m_cap * S))[:, None, None]
+            pt_base = (np.arange(m_cap - 1, dtype=np.int32) * S)[None, :, None]
+            k_i = np.arange(S, dtype=np.int32)[None, None, :]
+            k_n = (k_i + 1) % S
+            v00 = li_base + pt_base + k_i
+            v01 = li_base + pt_base + k_n
+            v11 = v01 + S
+            v10 = v00 + S
+            faces = np.ascontiguousarray(np.stack((v00, v01, v11, v10), axis=-1).reshape(-1, 4), dtype=np.int32)
+
+            # Ring edges: k_cap * m_cap * S; Axial edges: k_cap * (m_cap - 1) * S
+            pt_all = (np.arange(m_cap, dtype=np.int32) * S)[None, :, None]
+            e_ring_0 = li_base + pt_all + k_i
+            e_ring_1 = li_base + pt_all + k_n
+            e_ring = np.stack((e_ring_0, e_ring_1), axis=-1).reshape(-1, 2)
+            e_ax = np.stack((v00, v10), axis=-1).reshape(-1, 2)
+            edges = np.ascontiguousarray(np.concatenate((e_ring, e_ax), axis=0), dtype=np.int32)
+
+            n_ring_edges = k_cap * m_cap * S
+            r_li = (np.arange(k_cap, dtype=np.int32) * (m_cap * S))[:, None, None]
+            r_pt = (np.arange(m_cap - 1, dtype=np.int32) * S)[None, :, None]
+            a_li = (np.arange(k_cap, dtype=np.int32) * ((m_cap - 1) * S))[:, None, None]
+            e0 = r_li + r_pt + k_i                    # v00 -> v01 (ring at pt)
+            e1 = n_ring_edges + a_li + r_pt + k_n     # v01 -> v11 (axial at k_next)
+            e2 = r_li + r_pt + S + k_i                # v11 -> v10 (ring at pt+1)
+            e3 = n_ring_edges + a_li + r_pt + k_i     # v10 -> v00 (axial at k)
+            loop_edges = np.ascontiguousarray(np.stack((e0, e1, e2, e3), axis=-1).reshape(-1), dtype=np.int32)
+
+            mesh = bpy.data.meshes.new("Wind Streamlines")
+            mesh.vertices.add(n_verts)
+            mesh.vertices.foreach_set("co", verts.ravel())
+            mesh.edges.add(len(edges))
+            mesh.edges.foreach_set("vertices", edges.ravel())
+            mesh.loops.add(n_loops)
+            mesh.loops.foreach_set("vertex_index", faces.ravel())
+            mesh.loops.foreach_set("edge_index", loop_edges)
+            mesh.polygons.add(n_polys)
+            mesh.polygons.foreach_set("loop_start", np.arange(0, n_loops, 4, dtype=np.int32))
+            mesh.polygons.foreach_set("loop_total", np.full(n_polys, 4, dtype=np.int32))
+            mesh.polygons.foreach_set("use_smooth", np.ones(n_polys, dtype=bool))
+            mesh.color_attributes.new("stream_color", "FLOAT_COLOR", "POINT").data.foreach_set("color", colors.ravel())
+            mesh.materials.append(_stream_material())
+            mesh.update(calc_edges=False)
+            if self.obj is None:
+                self.obj = link("Wind Streamlines", mesh)
+            else:
+                old, self.obj.data = self.obj.data, mesh
+                if old.users == 0: bpy.data.meshes.remove(old)
+            self._mesh_key = mesh_key
         self.obj.hide_viewport = self.obj.hide_render = False
         if _p is not None: _p.add_stage("streamlines_mesh_build", time.perf_counter() - _t_mesh)
         print(f"Wind streamlines: {kept} lines ({n_cav} cavity), {len(verts)} verts in {time.perf_counter() - clock:.3f} s", flush=True)
 
 class WindSmokeTracer:
     def __init__(self):
-        self.field = self.last_frame = self._shape = self._emitter_key = self._gpu = None
+        self.field = self.field_gpu = self.last_frame = self._shape = self._emitter_key = self._gpu = None
         self._u_min = self._u_max = 0.0
 
     def reset(self) -> None:
-        self.field = self.last_frame = self._emitter_key = None
+        self.field = self.field_gpu = self.last_frame = self._emitter_key = None
         if self._gpu is not None: self._gpu.reset()
 
     def step(self, grid: Grid, data: Arrays, frame: int, fps: float, subject_box,
@@ -883,12 +870,13 @@ class WindSmokeTracer:
         from nvidia import TracerGPU
         if self._gpu is None or self._gpu.shape != shape: self._gpu = TracerGPU(shape)
         emitter_params = (w_dir, w_perp, u_emit, sigma_u, v0, v1, feather_v, z0, z1, feather_z, u_dom_min, u_dom_max)
-        self.field = self._gpu.step(
+        self.field_gpu = self._gpu.step(
             solver, lo_g, t_step_m, emitter_params, key, n_sub,
             float(dt_sim / (n_sub * t_step_m)), int(vis["air_reach"]),
+            return_numpy=False,
         )
-        print(f"Wind smoke volume (GPU {t_step_m / MM:.0f} mm): {n_sub} substeps ({dt_sim:.2f} s sim), peak {float(self.field.max()):.2f} in {time.perf_counter() - clock:.3f} s", flush=True)
-        return self.field
+        print(f"Wind smoke volume (GPU {t_step_m / MM:.0f} mm): {n_sub} substeps ({dt_sim:.2f} s sim) in {time.perf_counter() - clock:.3f} s", flush=True)
+        return self.field_gpu
 class View:
     def __init__(self, config: Config, view_azimuth: float = VIEW_AZIMUTH, view_elevation: float = VIEW_ELEVATION, orbit_deg_s: float = ORBIT_DEG_S, view_distance_scale: float = 1.0):
         self.window = bpy.context.window_manager.windows[0]
@@ -1073,12 +1061,15 @@ class View:
         if _p is not None:
             _p.add_stage("present_env_heat", time.perf_counter() - _t0)
             _t0 = time.perf_counter()
+        thermal_on = (solver is None) or bool(getattr(solver, "thermal_active", True))
         for index, (obj, coords, pose) in enumerate(zip(self.bodies, self.vertices, data["pose"])):
             last_pose = self._body_pose_cache[index]
             pose_changed = last_pose is None or not np.allclose(pose, last_pose, rtol=0., atol=1e-6)
             if pose_changed:
                 place(obj, pose)
                 self._body_pose_cache[index] = np.array(pose, float, copy=True)
+            if not thermal_on:
+                continue
             cached = self._body_ids_cache[index]
             if cached is not None and not pose_changed and cached[0] == geo_rev and geo_rev >= 0:
                 ids = cached[1]
@@ -1090,8 +1081,11 @@ class View:
                     samples = np.flatnonzero(data["owner"] == index)
                     if not samples.size: continue
                     centres = grid.centres(samples)
-                    for k in np.flatnonzero(missed):
-                        ids[k] = samples[np.argmin(np.sum((centres - world[k]) ** 2, axis=1))]
+                    miss_idx = np.flatnonzero(missed)
+                    for b0 in range(0, len(miss_idx), 512):
+                        blk = miss_idx[b0:b0 + 512]
+                        d2 = np.sum((world[blk, None, :] - centres[None, :, :]) ** 2, axis=2)
+                        ids[blk] = samples[np.argmin(d2, axis=1)]
                 self._body_ids_cache[index] = (geo_rev, ids)
             new_k = data["surface"][ids]
             last_k = self._body_kelvin_cache[index]
@@ -1102,17 +1096,17 @@ class View:
         if _p is not None:
             _p.add_stage("present_bodies_kelvin", time.perf_counter() - _t0)
         cmask, cgrid = self._get_cavity_mask(grid, data, geo_rev, solver=solver) if wind_streamlines else (None, grid)
-        tracer = None
+        tracer_gpu = None
         if wind_smoke:
             if self.smoke_tracer is None: self.smoke_tracer = WindSmokeTracer()
-            if reuse_tracer and self.smoke_tracer.field is not None:
-                tracer = self.smoke_tracer.field
+            if reuse_tracer and self.smoke_tracer.field_gpu is not None:
+                tracer_gpu = self.smoke_tracer.field_gpu
             else:
-                tracer = self.smoke_tracer.step(grid, data, frame, self.config.fps, self.subject_box, self.vis, geo_rev, solver=solver)
+                tracer_gpu = self.smoke_tracer.step(grid, data, frame, self.config.fps, self.subject_box, self.vis, geo_rev, solver=solver)
         elif self.smoke_tracer is not None:
             self.smoke_tracer.reset()
         if self.fields is None: self.fields = AirVolume(self.vis)
-        self.fields.update(grid, data, self.config.ambient_c, tracer, ground_enabled=getattr(self, 'ground_enabled', True))
+        self.fields.update(grid, data, self.config.ambient_c, ground_enabled=getattr(self, 'ground_enabled', True), solver=solver, tracer_gpu=tracer_gpu)
         if wind_streamlines:
             if self.streamlines is None: self.streamlines = WindStreamlines(self.vis)
             self.streamlines.update(grid, data, self.subject_box, cmask, solver=solver, cavity_grid=cgrid)
@@ -1121,6 +1115,8 @@ class View:
         self.area.tag_redraw()
 
     def screenshot(self, path: Path):
+        if self.fields is not None:
+            self.fields.flush()
         self.step_orbit()
         dest = project(path); dest.parent.mkdir(exist_ok=True, parents=True)
         print(f"Screenshot {dest.name} (orbit {self._orbit_angle_deg:+.1f} deg)", flush=True)

@@ -13,3 +13,5 @@
 !/docs/*.png
 !/docs/showcase.gif
 !/docs/showcase-phase3.gif
+!/minimal/
+!/minimal/*.py

@@ -75,10 +75,28 @@ def publish_state(velocity: wp.array(dtype=wp.vec3), gas: wp.array(dtype=wp.vec4
                   solid: wp.array(dtype=wp.vec3), emission: wp.array(dtype=float),
                   power: wp.array(dtype=float), fuel: wp.array(dtype=wp.float64),
                   burned: wp.array(dtype=wp.float64), radiation: wp.array(dtype=float),
-                  out: wp.array(dtype=Published)):
+                  out: wp.array(dtype=Published), bad: wp.array(dtype=int)):
     i = wp.tid()
-    out[i] = Published(velocity[i], gas[i], props[i][0], density[i], solid[i][0],
-                       emission[i], power[i], fuel[i], burned[i], radiation[i])
+    v = velocity[i]
+    g = gas[i]
+    t = props[i][0]
+    r = density[i]
+    sf = solid[i][0]
+    em = emission[i]
+    pw = power[i]
+    fu = fuel[i]
+    bn = burned[i]
+    rd = radiation[i]
+    out[i] = Published(v, g, t, r, sf, em, pw, fu, bn, rd)
+    ok = (wp.isfinite(v[0]) and wp.isfinite(v[1]) and wp.isfinite(v[2])
+          and wp.isfinite(g[0]) and wp.isfinite(g[1]) and wp.isfinite(g[2]) and wp.isfinite(g[3])
+          and wp.isfinite(t) and wp.isfinite(r) and wp.isfinite(sf)
+          and wp.isfinite(em) and wp.isfinite(pw)
+          and wp.isfinite(float(fu)) and wp.isfinite(float(bn)) and wp.isfinite(rd)
+          and t > 0.0 and sf > 0.0 and r > 0.0
+          and g[1] >= -1.0e-6 and g[2] >= -1.0e-6 and g[3] >= -1.0e-6)
+    if not ok:
+        bad[0] = 1
 
 @wp.func
 def coord(i: int, n: wp.vec3i):
@@ -483,10 +501,11 @@ class Solver:
         self.gusts = (wp.zeros(self.steps, dtype=wp.vec3), wp.zeros(self.steps, dtype=wp.vec3))
         self._wind_buf = (np.empty((self.steps, 3), np.float32), np.empty((self.steps, 3), np.float32))
         self.published = wp.empty(n, dtype=Published)
+        self._bad = wp.zeros(1, dtype=int)
         self.stream = wp.Stream("cuda:0", priority=-1)
         self.ready = (wp.Event(), wp.Event())
         wp.launch(publish_state, n, [s.velocity, s.gas, s.gas_props, s.density, s.solid_props,
-                  s.emission, s.power, s.fuel, s.burned, s.radiation, self.published])
+                  s.emission, s.power, s.fuel, s.burned, s.radiation, self.published, self._bad])
         self._posed = None
         if _p is not None:
             wp.synchronize()
@@ -585,32 +604,38 @@ class Solver:
             wp.synchronize_event(self.done)
         return done
 
-    def _readout(self, raw, frame: int) -> Arrays:
+    def _readout(self, raw, frame: int, bad: int = 0) -> Arrays:
+        wind = wind_at(self.wind, (frame - 1) / self.config.fps)
         data = dict(pose=self.geo.poses, void=self.geo.p, owner=self.geo.owner,
                     material=self.geo.mid, velocity=raw["velocity"] * self.scale,
                     gas=raw["gas"], temperature=raw["temperature"], rho=raw["rho"],
                     surface=raw["surface"], flame=raw["flame"], power=raw["power"],
                     fuel=raw["fuel"], oxygen_used=raw["burned"], radiation=raw["radiation"],
-                    wind=wind_at(self.wind, (frame - 1) / self.config.fps))
-        return require_physical(frame, data)
+                    wind=wind)
+        if bad or not (np.isfinite(self.geo.poses).all() and np.isfinite(wind).all()):
+            return require_physical(frame, data)
+        return data
 
     def snapshot(self, frame: int) -> Arrays:
         s = self.s
         _p = _engine.ACTIVE_PROFILER
         if _p is None:
+            self._bad.zero_()
             wp.launch(publish_state, self.grid.count, [s.velocity, s.gas, s.gas_props, s.density, s.solid_props,
-                      s.emission, s.power, s.fuel, s.burned, s.radiation, self.published])
-            return self._readout(self.published.numpy(), frame)
+                      s.emission, s.power, s.fuel, s.burned, s.radiation, self.published, self._bad])
+            return self._readout(self.published.numpy(), frame, int(self._bad.numpy()[0]))
         _t0 = time.perf_counter()
+        self._bad.zero_()
         wp.launch(publish_state, self.grid.count, [s.velocity, s.gas, s.gas_props, s.density, s.solid_props,
-                  s.emission, s.power, s.fuel, s.burned, s.radiation, self.published])
+                  s.emission, s.power, s.fuel, s.burned, s.radiation, self.published, self._bad])
         wp.synchronize()
         _p.add_stage("snapshot_publish_gpu", time.perf_counter() - _t0)
         _t0 = time.perf_counter()
         raw = self.published.numpy()
+        bad = int(self._bad.numpy()[0])
         _p.add_stage("snapshot_d2h_numpy", time.perf_counter() - _t0)
         _t0 = time.perf_counter()
-        out = self._readout(raw, frame)
+        out = self._readout(raw, frame, bad)
         _p.add_stage("snapshot_require_physical", time.perf_counter() - _t0)
         return out
 
@@ -813,3 +838,88 @@ class TracerGPU:
         if _p is not None:
             _p.add_stage("tracer_d2h_download", time.perf_counter() - _t0)
         return out
+
+
+@wp.kernel(enable_backward=False)
+def _into_solids_init(src: wp.array(dtype=float), air: wp.array(dtype=wp.int8),
+                      val: wp.array(dtype=float), known: wp.array(dtype=float)):
+    i = wp.tid()
+    if air[i] != wp.int8(0):
+        val[i] = src[i]
+        known[i] = 1.0
+    else:
+        val[i] = 0.0
+        known[i] = 0.0
+
+@wp.kernel(enable_backward=False)
+def _into_solids_step(val: wp.array(dtype=float), known: wp.array(dtype=float),
+                      dst_val: wp.array(dtype=float), dst_known: wp.array(dtype=float),
+                      nx: int, ny: int, nz: int):
+    i = wp.tid()
+    if known[i] > 0.0:
+        dst_val[i] = val[i]
+        dst_known[i] = 1.0
+        return
+    x = i % nx
+    y = (i // nx) % ny
+    z = i // (nx * ny)
+    tot = float(0.0)
+    wt = float(0.0)
+    xy = nx * ny
+    if x > 0:
+        j = i - 1
+        k = known[j]
+        tot += val[j] * k; wt += k
+    if x + 1 < nx:
+        j = i + 1
+        k = known[j]
+        tot += val[j] * k; wt += k
+    if y > 0:
+        j = i - nx
+        k = known[j]
+        tot += val[j] * k; wt += k
+    if y + 1 < ny:
+        j = i + nx
+        k = known[j]
+        tot += val[j] * k; wt += k
+    if z > 0:
+        j = i - xy
+        k = known[j]
+        tot += val[j] * k; wt += k
+    if z + 1 < nz:
+        j = i + xy
+        k = known[j]
+        tot += val[j] * k; wt += k
+    if wt > 0.0:
+        dst_val[i] = tot / wt
+        dst_known[i] = 1.0
+    else:
+        dst_val[i] = val[i]
+        dst_known[i] = 0.0
+
+_INTO_SOLIDS_CACHE: dict[str, object] = {}
+
+def into_solids_gpu(field: np.ndarray, air: np.ndarray, reach: int) -> np.ndarray:
+    nz, ny, nx = field.shape
+    n = nx * ny * nz
+    if _INTO_SOLIDS_CACHE.get("n") != n:
+        wp.init()
+        _INTO_SOLIDS_CACHE.update(
+            n=n,
+            src=wp.empty(n, dtype=float, device="cuda:0"),
+            air=wp.empty(n, dtype=wp.int8, device="cuda:0"),
+            v0=wp.empty(n, dtype=float, device="cuda:0"),
+            k0=wp.empty(n, dtype=float, device="cuda:0"),
+            v1=wp.empty(n, dtype=float, device="cuda:0"),
+            k1=wp.empty(n, dtype=float, device="cuda:0"),
+        )
+    c = _INTO_SOLIDS_CACHE
+    c["src"].assign(np.ascontiguousarray(field, dtype=np.float32).ravel())
+    c["air"].assign(np.ascontiguousarray(air, dtype=np.int8).ravel())
+    v0, k0, v1, k1 = c["v0"], c["k0"], c["v1"], c["k1"]
+    wp.launch(_into_solids_init, n, [c["src"], c["air"], v0, k0], device="cuda:0")
+    for _ in range(reach):
+        wp.launch(_into_solids_step, n, [v0, k0, v1, k1, nx, ny, nz], device="cuda:0")
+        v0, v1 = v1, v0
+        k0, k1 = k1, k0
+    return v0.numpy().reshape(field.shape)

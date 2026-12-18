@@ -403,6 +403,48 @@ class Grid:
         x, y, z = (np.arange(a, b) for a, b in zip(begin, end))
         return (x + self.shape[0] * (y[:, None] + self.shape[1] * z[:, None, None])).ravel()
 
+def plan_nested_grids(
+    items: tuple[Item, ...], config: Config, local_bounds,
+    margin: XYZ, full_depth_mm: float, ground_enabled: bool,
+    thermal_active: bool, allow_refine: bool = True,
+) -> tuple[Grid, Grid | None, tuple[int, int, int] | None]:
+    depth_u = (full_depth_mm if thermal_active else min(full_depth_mm, 2. * config.cell_mm)) if ground_enabled else 0.
+    uniform = Grid.around(items, config, local_bounds, margin, depth_u)
+    if thermal_active or not allow_refine or not items:
+        return uniform, None, None
+    dx_f = float(config.cell_mm)
+    dx_c = 2.0 * dx_f
+    coarse_cfg = replace(config, cell_mm=dx_c)
+    depth_c = min(full_depth_mm, 2.0 * dx_c) if ground_enabled else 0.0
+    coarse = Grid.around(items, coarse_cfg, local_bounds, margin, depth_c)
+    cnx, cny, cnz = (int(v) for v in coarse.shape)
+    b_lo, b_hi = subject_bounds(items, local_bounds)
+    span = b_hi - b_lo
+    pad_xy = max(2.0 * dx_c, 0.08 * float(min(span[0], span[1])))
+    pad_top = max(2.0 * dx_c, 0.15 * float(span[2]))
+    pad_bot = dx_c
+
+    i0 = max(1, int(math.floor((float(b_lo[0]) - pad_xy - float(coarse.low[0])) / dx_c)))
+    i1 = min(cnx - 1, int(math.ceil((float(b_hi[0]) + pad_xy - float(coarse.low[0])) / dx_c)))
+    j0 = max(1, int(math.floor((float(b_lo[1]) - pad_xy - float(coarse.low[1])) / dx_c)))
+    j1 = min(cny - 1, int(math.ceil((float(b_hi[1]) + pad_xy - float(coarse.low[1])) / dx_c)))
+    k0_raw = int(math.floor((float(b_lo[2]) - pad_bot - float(coarse.low[2])) / dx_c))
+    k0 = 0 if k0_raw <= 0 else max(1, k0_raw)
+    k1 = min(cnz - 1, int(math.ceil((float(b_hi[2]) + pad_top - float(coarse.low[2])) / dx_c)))
+
+    if (i1 - i0) < 4 or (j1 - j0) < 4 or (k1 - k0) < 3:
+        return uniform, None, None
+    fine_low = coarse.low + np.array([i0, j0, k0], float) * dx_c
+    fine_shape = np.array([(i1 - i0) * 2, (j1 - j0) * 2, (k1 - k0) * 2], dtype=int)
+    fine = Grid(fine_low, fine_shape, dx_f)
+
+    n_u, n_c, n_f = uniform.count, coarse.count, fine.count
+    fine_vol_frac = n_f / max(n_u, 1)
+    work_ratio = (n_c + 2 * n_f) / max(2 * n_u, 1)
+    if (fine_vol_frac < 0.60 and work_ratio < 0.68) or (n_u > 1_800_000 and fine_vol_frac < 0.75):
+        return coarse, fine, (i0, j0, k0)
+    return uniform, None, None
+
 def wind_at(keys: tuple[XYZ, ...], seconds: float) -> np.ndarray:
     if not keys:
         return np.zeros(3)
@@ -1244,7 +1286,7 @@ class WindStreamlines:
             self.obj.hide_viewport = self.obj.hide_render = True
 
     def update(self, grid: Grid, data: Arrays, subject_box: tuple[np.ndarray, np.ndarray] | None,
-               cavity_mask: np.ndarray | None = None, solver=None) -> None:
+               cavity_mask: np.ndarray | None = None, solver=None, cavity_grid: Grid | None = None) -> None:
         clock = time.perf_counter()
         nx, ny, nz = (int(v) for v in grid.shape); shape, step_m = (nz, ny, nx), float(grid.step) * MM
         w_dir, w_perp, w_ref = _wind_basis(data["wind"])
@@ -1253,7 +1295,9 @@ class WindStreamlines:
                                STREAM_ACROSS, max(float(lo_s[2]) + 0.03, float(lo_g[2]) + 1.1 * step_m, 0.03),
                                min(float(hi_s[2]) + 0.03, float(hi_g[2]) - 1.5 * step_m), STREAM_HEIGHT)
         _p = ACTIVE_PROFILER
-        ds, span = 0.45 * step_m, float(np.linalg.norm(hi_g - lo_g))
+        fg = solver.fine_grid if (solver is not None and getattr(solver, "fine_grid", None) is not None) else None
+        fine_step_m = float(fg.step) * MM if fg is not None else step_m
+        ds, span = 0.45 * fine_step_m, float(np.linalg.norm(hi_g - lo_g))
         if self._gpu is None:
             from nvidia import StreamlinesGPU
             self._gpu = StreamlinesGPU()
@@ -1262,36 +1306,52 @@ class WindStreamlines:
         vel_scale = float(solver.scale) if solver is not None else 1.0
         vel_cpu = None if gpu_vel is not None else np.asarray(data["velocity"], np.float32)
         mat_cpu = None if gpu_mat is not None else np.asarray(data["material"], np.int32)
+        fine_kw = {}
+        if fg is not None:
+            fnx, fny, fnz = (int(v) for v in fg.shape)
+            fine_kw = dict(
+                fine_vel=solver.fine_s.velocity,
+                fine_mat=solver.fine_geo.device.material,
+                fine_lo=fg.low * MM,
+                fine_hi=fg.high * MM,
+                fine_step_m=fine_step_m,
+                fine_shape=(fnz, fny, fnx),
+            )
 
         _t_int = time.perf_counter() if _p is not None else 0.0
-        rake_steps = max(48, min(320, int(math.ceil(1.55 * span / ds))))
+        rake_steps = max(48, min(380, int(math.ceil(1.55 * span / ds))))
         traces, speeds = self._gpu.integrate(
             rake_pts, shape, lo_g, hi_g, step_m, 1.0, STREAM_MIN_SPEED, rake_steps,
             gpu_vel=gpu_vel, gpu_mat=gpu_mat, vel_scale=vel_scale, vel_cpu=vel_cpu, mat_cpu=mat_cpu,
+            **fine_kw,
         )
         _dt_int = (time.perf_counter() - _t_int) if _p is not None else 0.0
         is_cavity = [False] * len(traces)
 
         _t_cav = time.perf_counter() if _p is not None else 0.0
+        cgrid = cavity_grid if cavity_grid is not None else grid
         if cavity_mask is None:
             air = np.asarray(data["material"]).reshape(shape) == 0
             cmask = _interior_cavity_mask(grid, air, subject_box)
+            cgrid = grid
         else:
             cmask = cavity_mask
-        cavity_pts = _sample_cavity_seeds(grid, cmask, STREAM_CAVITY_TARGET)
+        cavity_pts = _sample_cavity_seeds(cgrid, cmask, STREAM_CAVITY_TARGET)
         if _p is not None: _p.add_stage("streamlines_cavity_mask", time.perf_counter() - _t_cav)
 
         n_cav = 0
         if len(cavity_pts):
             _t_int2 = time.perf_counter() if _p is not None else 0.0
-            c_steps = max(40, min(220, int(math.ceil(span / ds))))
+            c_steps = max(40, min(260, int(math.ceil(span / ds))))
             ft_l, fs_l = self._gpu.integrate(
                 cavity_pts, shape, lo_g, hi_g, step_m, 1.0, STREAM_MIN_SPEED, c_steps,
                 gpu_vel=gpu_vel, gpu_mat=gpu_mat, vel_scale=vel_scale, vel_cpu=vel_cpu, mat_cpu=mat_cpu,
+                **fine_kw,
             )
             bt_l, bs_l = self._gpu.integrate(
                 cavity_pts, shape, lo_g, hi_g, step_m, -1.0, STREAM_MIN_SPEED, c_steps,
                 gpu_vel=gpu_vel, gpu_mat=gpu_mat, vel_scale=vel_scale, vel_cpu=vel_cpu, mat_cpu=mat_cpu,
+                **fine_kw,
             )
             for ft, fs, bt, bs in zip(ft_l, fs_l, bt_l, bs_l):
                 if len(bt) > 1 and len(ft):
@@ -1397,15 +1457,16 @@ class WindSmokeTracer:
         if self._gpu is not None: self._gpu.reset()
 
     def _build_emitter(self, grid: Grid, air: np.ndarray, subject_box, w_dir: np.ndarray, w_perp: np.ndarray,
-                       cavity_mask: np.ndarray | None = None):
+                       cavity_mask: np.ndarray | None = None, cavity_grid: Grid | None = None):
         nz, ny, nx = air.shape; step_m = float(grid.step) * MM
         lo_g, hi_g, lo_s, hi_s, u_min, u_max, v_min, v_max = _rake_bounds(grid, subject_box, w_dir, w_perp)
         rake = _rake_seeds(lo_g, hi_g, w_dir, w_perp, step_m, u_min - max(0.18, 2.8 * step_m),
                            v_min - 0.06, v_max + 0.06, TRACER_ACROSS,
                            max(float(lo_s[2]) + 0.04, float(lo_g[2]) + 1.1 * step_m, 0.04),
                            min(float(hi_s[2]) - 0.03, float(hi_g[2]) - 1.5 * step_m), TRACER_HEIGHT)
+        cgrid = cavity_grid if cavity_grid is not None else grid
         cmask = _interior_cavity_mask(grid, air, subject_box) if cavity_mask is None else cavity_mask
-        cav = _sample_cavity_seeds(grid, cmask, TRACER_CAVITY_TARGET)
+        cav = _sample_cavity_seeds(cgrid if cavity_mask is not None else grid, cmask, TRACER_CAVITY_TARGET)
         r2 = max(0.023, 0.95 * step_m) ** 2
         rad = max(2, int(math.ceil(math.sqrt(r2 * 3.) / step_m)))
         emitter = np.zeros((nz, ny, nx), np.float32)
@@ -1423,7 +1484,7 @@ class WindSmokeTracer:
         return np.where((emitter > 0.10) & air, emitter, 0.).astype(np.float32), u_min, u_max, len(cav)
 
     def step(self, grid: Grid, data: Arrays, frame: int, fps: float, subject_box,
-             cavity_mask: np.ndarray | None = None, geo_rev: int = -1) -> np.ndarray:
+             cavity_mask: np.ndarray | None = None, geo_rev: int = -1, cavity_grid: Grid | None = None) -> np.ndarray:
         clock = time.perf_counter()
         nx, ny, nz = (int(v) for v in grid.shape); shape, step_m = (nz, ny, nx), float(grid.step) * MM
         air = np.asarray(data["material"]).reshape(shape) == 0
@@ -1434,7 +1495,7 @@ class WindSmokeTracer:
         w_dir, w_perp, w_ref = _wind_basis(data["wind"])
         key = (shape, geo_rev, round(float(w_dir[0]), 3), round(float(w_dir[1]), 3))
         if self._emitter is None or self._emitter_key != key:
-            self._emitter, self._u_min, self._u_max, self._n_cav = self._build_emitter(grid, air, subject_box, w_dir, w_perp, cavity_mask)
+            self._emitter, self._u_min, self._u_max, self._n_cav = self._build_emitter(grid, air, subject_box, w_dir, w_perp, cavity_mask, cavity_grid)
             self._emitter_key, self.last_frame = key, None
             if self.field is not None: self.field.fill(0.)
             if self._gpu is not None: self._gpu.reset()
@@ -1569,17 +1630,22 @@ class View:
         self.environment.append(link("Ground", mesh))
         bpy.context.view_layer.update()
 
-    def _get_cavity_mask(self, grid: Grid, data: Arrays, geo_rev: int) -> np.ndarray:
-        nx, ny, nz = (int(v) for v in grid.shape); shape = (nz, ny, nx)
+    def _get_cavity_mask(self, grid: Grid, data: Arrays, geo_rev: int, solver=None) -> tuple[np.ndarray, Grid]:
+        fg = solver.fine_grid if (solver is not None and getattr(solver, "fine_grid", None) is not None) else None
+        cgrid = fg if fg is not None else grid
+        nx, ny, nz = (int(v) for v in cgrid.shape); shape = (nz, ny, nx)
         sbox_key = None if self.subject_box is None else (tuple(np.asarray(self.subject_box[0], float).tolist()),
                                                           tuple(np.asarray(self.subject_box[1], float).tolist()))
-        key = (geo_rev, shape, sbox_key)
+        key = (geo_rev, shape, sbox_key, fg is not None)
         if self._cavity_cache is not None and self._cavity_cache[0] == key:
-            return self._cavity_cache[1]
-        air = np.asarray(data["material"]).reshape(shape) == 0
-        mask = _interior_cavity_mask(grid, air, self.subject_box)
+            return self._cavity_cache[1], cgrid
+        if fg is not None:
+            air = np.asarray(solver.fine_geo.mid).reshape(shape) == 0
+        else:
+            air = np.asarray(data["material"]).reshape(shape) == 0
+        mask = _interior_cavity_mask(cgrid, air, self.subject_box)
         self._cavity_cache = (key, mask)
-        return mask
+        return mask, cgrid
 
     def present(self, grid: Grid, data: Arrays, frame: int = 1, wind_streamlines: bool = False, wind_smoke: bool = False, geo_rev: int = -1, solver=None):
         _p = ACTIVE_PROFILER
@@ -1616,18 +1682,21 @@ class View:
                 self._body_kelvin_cache[index] = np.array(new_k, np.float32, copy=True)
         if _p is not None:
             _p.add_stage("present_bodies_kelvin", time.perf_counter() - _t0)
-        cmask = self._get_cavity_mask(grid, data, geo_rev) if (wind_smoke or wind_streamlines) else None
+        if wind_smoke or wind_streamlines:
+            cmask, cgrid = self._get_cavity_mask(grid, data, geo_rev, solver=solver)
+        else:
+            cmask, cgrid = None, grid
         tracer = None
         if wind_smoke:
             if self.smoke_tracer is None: self.smoke_tracer = WindSmokeTracer()
-            tracer = self.smoke_tracer.step(grid, data, frame, self.config.fps, self.subject_box, cmask, geo_rev)
+            tracer = self.smoke_tracer.step(grid, data, frame, self.config.fps, self.subject_box, cmask, geo_rev, cavity_grid=cgrid)
         elif self.smoke_tracer is not None:
             self.smoke_tracer.reset()
         if self.fields is None: self.fields = AirVolume(self.vis)
         self.fields.update(grid, data, self.config.ambient_c, tracer)
         if wind_streamlines:
             if self.streamlines is None: self.streamlines = WindStreamlines(self.vis)
-            self.streamlines.update(grid, data, self.subject_box, cmask, solver=solver)
+            self.streamlines.update(grid, data, self.subject_box, cmask, solver=solver, cavity_grid=cgrid)
         elif self.streamlines is not None:
             self.streamlines.hide()
         self.area.tag_redraw()
@@ -1801,13 +1870,16 @@ class Application:
     def start(self):
         self.phase, self.frame, self.clock, self._poses, self._continued = Phase.RUNNING, 1, time.perf_counter(), None, False
         thermal_active, _, _ = scene_physics_flags(self.spec, self.items, self.config)
-        if self.spec.ground_enabled:
-            full_depth_mm = self.spec.ground_depth_m / MM
-            depth_mm = full_depth_mm if thermal_active else min(full_depth_mm, 2. * self.config.cell_mm)
+        full_depth_mm = (self.spec.ground_depth_m / MM) if self.spec.ground_enabled else 0.0
+        allow_refine = not bool(getattr(self.args, "no_refine", False))
+        self.grid, self.fine_grid, self.fine_offset = plan_nested_grids(
+            self.items, self.config, self.view.local_bounds, MESH_MARGIN_MM,
+            full_depth_mm, self.spec.ground_enabled, thermal_active, allow_refine,
+        )
+        if self.fine_grid is not None:
+            print(f"Nested grid: coarse {'x'.join(str(int(v)) for v in self.grid.shape)} at {self.grid.step:g} mm + fine {'x'.join(str(int(v)) for v in self.fine_grid.shape)} at {self.fine_grid.step:g} mm (offset {self.fine_offset})", flush=True)
         else:
-            depth_mm = 0.
-        self.grid = Grid.around(self.items, self.config, self.view.local_bounds, MESH_MARGIN_MM, depth_mm)
-        print(f"Grid {'x'.join(str(int(v)) for v in self.grid.shape)} at {self.grid.step:g} mm", flush=True)
+            print(f"Grid {'x'.join(str(int(v)) for v in self.grid.shape)} at {self.grid.step:g} mm", flush=True)
         _p = ACTIVE_PROFILER
         _t0 = time.perf_counter() if _p is not None else 0.0
         self.motion = Dynamics(self.view, self.items, self.config)
@@ -1815,7 +1887,10 @@ class Application:
             _p.add_startup("dynamics_init_s", time.perf_counter() - _t0)
             _t0 = time.perf_counter()
         from nvidia import Solver
-        self.solver = Solver(self.spec, self.items, self.grid, self.config, self.view.environment, self.calm, self.view.bodies)
+        self.solver = Solver(
+            self.spec, self.items, self.grid, self.config, self.view.environment,
+            self.calm, self.view.bodies, fine_grid=self.fine_grid, fine_offset=self.fine_offset,
+        )
         if _p is not None:
             _p.add_startup("solver_init_total_s", time.perf_counter() - _t0)
             _t0 = time.perf_counter()
@@ -1937,6 +2012,21 @@ class Application:
                     "far_field_air_gt100mm_cells": far_air, "far_field_air_pct": round(100.0 * far_air / n_tot, 2),
                 },
                 "published_bytes_per_slice": int(solver.published.numpy().nbytes),
+                "nested_refinement": None if solver.fine_grid is None else {
+                    "coarse_shape": [int(v) for v in solver.grid.shape],
+                    "coarse_cells": int(solver.grid.count),
+                    "coarse_cell_mm": float(solver.grid.step),
+                    "fine_shape": [int(v) for v in solver.fine_grid.shape],
+                    "fine_cells": int(solver.fine_grid.count),
+                    "fine_cell_mm": float(solver.fine_grid.step),
+                    "fine_offset": list(solver.fine_offset),
+                    "fine_steps_per_frame": int(solver.fine_steps),
+                    "n_fine_interior": int(solver.n_fine_interior),
+                    "n_fine_boundary": int(solver.n_fine_boundary),
+                    "n_fine_ghost": int(solver.n_fine_ghost),
+                    "n_restrict_coarse": int(solver.n_restrict_coarse),
+                    "total_nested_cells": int(solver.grid.count + solver.fine_grid.count),
+                },
                 "kernel_calibration": solver.profile_kernels(),
             })
             _p.save(elapsed)
@@ -2076,7 +2166,7 @@ def arguments(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--cell", type=float, default=Config().cell_mm)
     p.add_argument("--material", default=None)
     p.add_argument("--temperature", type=float, default=None)
-    for flag in ("calm", "start", "wind-streamlines", "wind-smoke", "panel"):
+    for flag in ("calm", "start", "wind-streamlines", "wind-smoke", "panel", "no-refine"):
         p.add_argument(f"--{flag}", action="store_true")
     p.add_argument("--wind-angle", type=float, default=None)
     p.add_argument("--wind-speed", type=float, default=None)

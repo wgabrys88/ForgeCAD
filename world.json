@@ -5,7 +5,8 @@
     "ground": { "enabled": true, "material": "Soil", "margin_m": 12.0, "depth_m": 2.0 },
     "sun": [38.0, 196.0, 5.0],
     "sky_light": 0.85,
-    "wind": { "speed": 2.4, "angle": 0.0 }
+    "wind": { "speed": 2.4, "angle": 0.0 },
+    "orbit_deg_s": 6.0
   },
   "materials": [
     {

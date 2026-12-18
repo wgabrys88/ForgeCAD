@@ -37,7 +37,7 @@ def main():
     prefs.filepaths.save_version = 0
     prefs.is_dirty = False
     app = engine.APP = engine.Application(engine.arguments())
-    for cls in (engine.Playback, engine.ToggleWindViz, engine.SetWindDirection, engine.Sidebar):
+    for cls in (engine.Playback, engine.ToggleWindViz, engine.SetWindDirection, engine.ToggleOrbit, engine.Sidebar):
         bpy.utils.register_class(cls)
     if not bpy.app.background:
         bpy.app.timers.register(lambda: engine.setup_ui(app.view, app.args.panel), first_interval=0.)

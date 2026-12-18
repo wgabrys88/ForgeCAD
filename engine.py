@@ -14,8 +14,6 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
 
-from contextlib import contextmanager
-
 ACTIVE_PROFILER = None
 
 class Profiler:
@@ -34,22 +32,6 @@ class Profiler:
 
     def add_stage(self, name: str, dt: float) -> None:
         self.stages.setdefault(name, []).append(dt)
-
-    @contextmanager
-    def startup_span(self, name: str):
-        t0 = time.perf_counter()
-        try:
-            yield
-        finally:
-            self.add_startup(name, time.perf_counter() - t0)
-
-    @contextmanager
-    def stage_span(self, name: str):
-        t0 = time.perf_counter()
-        try:
-            yield
-        finally:
-            self.add_stage(name, time.perf_counter() - t0)
 
     def summarize(self, wall_elapsed_s: float) -> dict:
         stage_stats = {}
@@ -94,6 +76,57 @@ class Profiler:
         for k, st in sorted(report["stages"].items(), key=lambda kv: kv[1]["total_s"], reverse=True):
             print(f"  stage.{k:28s}: {st['total_s']:7.3f} s ({st['pct_wall']:5.1f}%) | n={st['count']:3d} | mean={st['mean_ms']:7.2f} ms | p50={st['p50_ms']:7.2f} ms | p95={st['p95_ms']:7.2f} ms", flush=True)
 
+    def record_run(self, app, solver, elapsed: float) -> None:
+        nx, ny, nz = (int(v) for v in app.grid.shape)
+        por, own, n_tot = solver.geo.p, solver.geo.owner, int(app.grid.count)
+        n_solid = int(np.count_nonzero(por == 0.0))
+        n_porous = int(np.count_nonzero((por > 0.0) & (por < 1.0)))
+        n_air = int(np.count_nonzero(por == 1.0))
+        n_ground = int(np.count_nonzero((own < 0) & (por < 1.0)))
+        n_subj = int(np.count_nonzero(own >= 0))
+        far_air = 0
+        if app.view.subject_box is not None:
+            lo_s, hi_s = np.asarray(app.view.subject_box[0], float) / MM - 100.0, np.asarray(app.view.subject_box[1], float) / MM + 100.0
+            cx = app.grid.low[0] + (np.arange(nx) + 0.5) * app.grid.step
+            cy = app.grid.low[1] + (np.arange(ny) + 0.5) * app.grid.step
+            cz = app.grid.low[2] + (np.arange(nz) + 0.5) * app.grid.step
+            in_near = ((cz[:, None, None] >= lo_s[2]) & (cz[:, None, None] <= hi_s[2]) &
+                       (cy[None, :, None] >= lo_s[1]) & (cy[None, :, None] <= hi_s[1]) &
+                       (cx[None, None, :] >= lo_s[0]) & (cx[None, None, :] <= hi_s[0])).ravel()
+            far_air = int(np.count_nonzero((por == 1.0) & (~in_near)))
+        total_substeps = int(app.frame) * int(solver.steps)
+        burst_s = sum(self.stages.get("solver_burst_gpu", []))
+        self.meta.update({
+            "grid_shape": [nx, ny, nz], "total_cells": n_tot, "cell_mm": float(app.grid.step),
+            "dx_m": float(solver.d.dx), "dt_s": float(solver.d.dt), "steps_per_frame": int(solver.steps),
+            "fps": int(app.config.fps), "total_frames": int(app.frame), "total_substeps": total_substeps,
+            "sim_seconds": round(float(app.frame) / float(app.config.fps), 3),
+            "sim_s_per_wall_s": round((float(app.frame) / float(app.config.fps)) / max(elapsed, 1e-9), 4),
+            "mlups_wall": round((n_tot * total_substeps) / max(elapsed, 1e-9) / 1e6, 2),
+            "mlups_burst": round((n_tot * total_substeps) / max(burst_s, 1e-9) / 1e6, 2),
+            "mlups_active_fluid_burst": round(((n_air + n_porous) * total_substeps) / max(burst_s, 1e-9) / 1e6, 2),
+            "cell_breakdown": {
+                "solid_cells": n_solid, "solid_pct": round(100.0 * n_solid / n_tot, 2),
+                "porous_partial_cells": n_porous, "porous_pct": round(100.0 * n_porous / n_tot, 2),
+                "air_cells": n_air, "air_pct": round(100.0 * n_air / n_tot, 2),
+                "ground_cells": n_ground, "ground_pct": round(100.0 * n_ground / n_tot, 2),
+                "subject_cells": n_subj, "subject_pct": round(100.0 * n_subj / n_tot, 2),
+                "far_field_air_gt100mm_cells": far_air, "far_field_air_pct": round(100.0 * far_air / n_tot, 2),
+            },
+            "published_bytes_per_slice": int(solver.published.numpy().nbytes),
+            "nested_refinement": None if solver.fine_grid is None else {
+                "coarse_shape": [int(v) for v in solver.grid.shape], "coarse_cells": int(solver.grid.count),
+                "coarse_cell_mm": float(solver.grid.step), "fine_shape": [int(v) for v in solver.fine_grid.shape],
+                "fine_cells": int(solver.fine_grid.count), "fine_cell_mm": float(solver.fine_grid.step),
+                "fine_offset": list(solver.fine_offset), "fine_steps_per_frame": int(solver.fine_steps),
+                "n_fine_interior": int(solver.n_fine_interior), "n_fine_boundary": int(solver.n_fine_boundary),
+                "n_fine_ghost": int(solver.n_fine_ghost), "n_restrict_coarse": int(solver.n_restrict_coarse),
+                "total_nested_cells": int(solver.grid.count + solver.fine_grid.count),
+            },
+            "kernel_calibration": solver.profile_kernels(),
+        })
+        self.save(elapsed)
+
 
 import bmesh
 import bpy
@@ -119,6 +152,7 @@ EEVEE_VOLUME_TILE, EEVEE_VOLUME_SAMPLES, EEVEE_VOLUME_END_M = "2", 128, 40.
 SHOT_WIDTH, SHOT_HEIGHT, SENSOR_HEIGHT_MM, VIEW_EXPOSURE, SHOT_SETTLE_S = 1600, 900, 24., 0., 0.35
 SOLVE_SLICE_S, DRAW_YIELD_S = 1., 0.01
 VIEW_ELEVATION, VIEW_AZIMUTH = 64., -36.
+ORBIT_HZ, ORBIT_DEG_S = 30., 6.
 SUBJECT_LENS_MM, SUBJECT_SENSOR_MM, SUBJECT_FILL, SUBJECT_AIM, SUBJECT_HEADROOM, SUBJECT_MIN_DISTANCE_M = 50., 72., 0.76, 0.42, 0.22, 0.8
 CLIP_START, CLIP_END = 0.01, 1000.
 AIR_FOLDER = "forgecad-air"
@@ -789,9 +823,12 @@ class Dynamics:
 
     @staticmethod
     def attach(obj: bpy.types.Object, kind: str, shape: str):
+        was_hidden = obj.hide_viewport
+        if was_hidden: obj.hide_viewport = False
         bpy.context.view_layer.update(); select(obj); bpy.ops.rigidbody.object_add(type=kind)
         b = obj.rigid_body
         b.collision_shape, b.mesh_source, b.use_margin, b.collision_margin, b.friction, b.restitution = shape, "BASE", True, .0001, .75, 0.
+        if was_hidden: obj.hide_viewport = True
 
     def advance(self, frame: int) -> np.ndarray:
         bpy.context.scene.frame_set(frame)
@@ -902,6 +939,7 @@ def _noise_surface(nodes: Nodes, data: Material, output, scale: float, detail: f
     relief = nodes.node("ShaderNodeBump", Strength=bump, Distance=distance)
     nodes.wire(tex, "Fac", relief, "Height")
     nodes.wire(relief, "Normal", bsdf, "Normal")
+    return bsdf
 
 def coursed_surface(nodes: Nodes, data: Material, output, vis: dict) -> None:
     br, ti = vis["brick"], vis["tile"]
@@ -919,7 +957,25 @@ def coursed_surface(nodes: Nodes, data: Material, output, vis: dict) -> None:
     nodes.wire(patterned_bsdf(nodes, data, tile, ti["bump"], vis), "BSDF", mix, 2)
     nodes.wire(mix, "Shader", output, "Surface")
 
-def surface_material(data: Material, vis: dict) -> bpy.types.Material:
+def _apply_radial_fade(nodes: Nodes, material: bpy.types.Material, bsdf, fade: tuple[float, float, float, float]) -> None:
+    cx, cy, r_in, r_out = fade
+    pos = nodes.node("ShaderNodeSeparateXYZ")
+    nodes.wire(nodes.node("ShaderNodeNewGeometry"), "Position", pos, "Vector")
+    xy = nodes.node("ShaderNodeCombineXYZ")
+    nodes.wire(pos, "X", xy, "X"); nodes.wire(pos, "Y", xy, "Y")
+    dist = nodes.node("ShaderNodeVectorMath"); dist.operation = "DISTANCE"
+    nodes.wire(xy, "Vector", dist, 0); dist.inputs[1].default_value = (cx, cy, 0.)
+    ramp = nodes.node("ShaderNodeMapRange")
+    ramp.interpolation_type, ramp.clamp = "SMOOTHERSTEP", True
+    ramp.inputs["From Min"].default_value, ramp.inputs["From Max"].default_value = r_in, r_out
+    ramp.inputs["To Min"].default_value, ramp.inputs["To Max"].default_value = 1., 0.
+    nodes.wire(dist, "Value", ramp, "Value")
+    alpha = nodes.scalar("POWER", ramp, "Result", 1.5)
+    nodes.wire(alpha, "Value", bsdf, "Alpha")
+    if hasattr(material, "surface_render_method"): material.surface_render_method = "BLENDED"
+    if hasattr(material, "use_transparency_overlap"): material.use_transparency_overlap = False
+
+def surface_material(data: Material, vis: dict, ground_fade: tuple[float, float, float, float] | None = None) -> bpy.types.Material:
     material = bpy.data.materials.new(data.name)
     material.use_nodes = True
     nodes = Nodes(material.node_tree); nodes.tree.nodes.clear()
@@ -928,8 +984,10 @@ def surface_material(data: Material, vis: dict) -> bpy.types.Material:
         coursed_surface(nodes, data, output, vis)
     elif data.finish == SOIL:
         so = vis["soil"]
-        _noise_surface(nodes, data, output, so["scale"], so["detail"],
-                       (rgba(so["dark"]), rgba(so["light"])), so["bump"], vis["brick"]["bump_m"], vis)
+        bsdf = _noise_surface(nodes, data, output, so["scale"], so["detail"],
+                              (rgba(so["dark"]), rgba(so["light"])), so["bump"], vis["brick"]["bump_m"], vis)
+        if ground_fade is not None:
+            _apply_radial_fade(nodes, material, bsdf, ground_fade)
     elif data.finish == METAL:
         bsdf = _glow_bsdf(nodes, data, vis)
         bsdf.inputs["Base Color"].default_value = rgba(data.color)
@@ -998,7 +1056,25 @@ def lighting(spec: Scene):
     sky.sky_type, sky.sun_elevation, sky.sun_rotation, sky.sun_disc = "MULTIPLE_SCATTERING", math.radians(alt), math.radians(az), False
     dome = nodes.node("ShaderNodeBackground", Strength=spec.sky_light)
     nodes.wire(sky, "Color", dome, "Color")
-    nodes.wire(dome, "Background", nodes.node("ShaderNodeOutputWorld"), "Surface")
+    # Soft studio/sky horizon gradient for camera rays (eliminates harsh dark sky-hemisphere band)
+    neg = nodes.node("ShaderNodeVectorMath"); neg.operation = "SCALE"
+    nodes.wire(nodes.node("ShaderNodeNewGeometry"), "Incoming", neg, 0); neg.inputs["Scale"].default_value = -1.
+    sep = nodes.node("ShaderNodeSeparateXYZ"); nodes.wire(neg, "Vector", sep, "Vector")
+    elev = nodes.node("ShaderNodeMapRange"); elev.clamp = True
+    elev.inputs["From Min"].default_value, elev.inputs["From Max"].default_value = -0.25, 0.55
+    nodes.wire(sep, "Z", elev, "Value")
+    grad = nodes.node("ShaderNodeValToRGB"); grad.color_ramp.interpolation = "B_SPLINE"
+    e0, e1 = grad.color_ramp.elements[0], grad.color_ramp.elements[1]
+    e0.position, e0.color = 0.0, (0.13, 0.15, 0.19, 1.0)
+    e1.position, e1.color = 1.0, (0.34, 0.43, 0.56, 1.0)
+    em = grad.color_ramp.elements.new(0.34); em.color = (0.22, 0.26, 0.32, 1.0)
+    nodes.wire(elev, "Result", grad, "Fac")
+    backdrop = nodes.node("ShaderNodeBackground", Strength=1.0)
+    nodes.wire(grad, "Color", backdrop, "Color")
+    mix = nodes.node("ShaderNodeMixShader")
+    nodes.wire(nodes.node("ShaderNodeLightPath"), "Is Camera Ray", mix, "Fac")
+    nodes.wire(dome, "Background", mix, 1); nodes.wire(backdrop, "Background", mix, 2)
+    nodes.wire(mix, "Shader", nodes.node("ShaderNodeOutputWorld"), "Surface")
     if hasattr(scene.world, "use_sun_shadow"): scene.world.use_sun_shadow = False
     if hasattr(scene.world, "sun_threshold"): scene.world.sun_threshold = 1e4
 
@@ -1031,7 +1107,6 @@ def _into_solids(field: np.ndarray, air: np.ndarray, reach: int) -> np.ndarray:
 
 def air_signals(grid: Grid, data: Arrays, ambient_c: float, reach: int) -> dict[str, np.ndarray | np.float32]:
     nx, ny, nz = (int(v) for v in grid.shape); shape = (nz, ny, nx)
-    cube = lambda a: np.asarray(a, np.float32).reshape(shape)
     gas = np.asarray(data["gas"], np.float32)
     air = np.asarray(data["material"]).reshape(shape) == 0
     zero = np.float32(0.)
@@ -1202,17 +1277,6 @@ def _rake_bounds(grid: Grid, subject_box: tuple[np.ndarray, np.ndarray] | None, 
     corners = np.array([(x, y, z) for x in (lo_s[0], hi_s[0]) for y in (lo_s[1], hi_s[1]) for z in (lo_s[2], hi_s[2])], np.float32)
     u_vals, v_vals = corners @ w_dir, corners @ w_perp
     return lo_g, hi_g, lo_s, hi_s, float(u_vals.min()), float(u_vals.max()), float(v_vals.min()), float(v_vals.max())
-
-def _sample_trilinear(field: np.ndarray, ix: np.ndarray, iy: np.ndarray, iz: np.ndarray) -> np.ndarray:
-    nz, ny, nx = field.shape[:3]
-    x, y, z = np.clip(ix, 0., nx - 1.0001), np.clip(iy, 0., ny - 1.0001), np.clip(iz, 0., nz - 1.0001)
-    x0, y0, z0 = np.floor(x).astype(np.intp), np.floor(y).astype(np.intp), np.floor(z).astype(np.intp)
-    x1, y1, z1 = np.minimum(x0 + 1, nx - 1), np.minimum(y0 + 1, ny - 1), np.minimum(z0 + 1, nz - 1)
-    fx, fy, fz = (x - x0).astype(np.float32), (y - y0).astype(np.float32), (z - z0).astype(np.float32)
-    if field.ndim == 4: fx, fy, fz = fx[..., None], fy[..., None], fz[..., None]
-    c0 = (field[z0, y0, x0] * (1. - fx) + field[z0, y0, x1] * fx) * (1. - fy) + (field[z0, y1, x0] * (1. - fx) + field[z0, y1, x1] * fx) * fy
-    c1 = (field[z1, y0, x0] * (1. - fx) + field[z1, y0, x1] * fx) * (1. - fy) + (field[z1, y1, x0] * (1. - fx) + field[z1, y1, x1] * fx) * fy
-    return c0 * (1. - fz) + c1 * fz
 
 def _stream_material() -> bpy.types.Material:
     if (existing := bpy.data.materials.get("Wind streamlines")) is not None: return existing
@@ -1464,9 +1528,9 @@ class WindSmokeTracer:
                            v_min - 0.06, v_max + 0.06, TRACER_ACROSS,
                            max(float(lo_s[2]) + 0.04, float(lo_g[2]) + 1.1 * step_m, 0.04),
                            min(float(hi_s[2]) - 0.03, float(hi_g[2]) - 1.5 * step_m), TRACER_HEIGHT)
-        cgrid = cavity_grid if cavity_grid is not None else grid
+        cgrid = (cavity_grid or grid) if cavity_mask is not None else grid
         cmask = _interior_cavity_mask(grid, air, subject_box) if cavity_mask is None else cavity_mask
-        cav = _sample_cavity_seeds(cgrid if cavity_mask is not None else grid, cmask, TRACER_CAVITY_TARGET)
+        cav = _sample_cavity_seeds(cgrid, cmask, TRACER_CAVITY_TARGET)
         r2 = max(0.023, 0.95 * step_m) ** 2
         rad = max(2, int(math.ceil(math.sqrt(r2 * 3.) / step_m)))
         emitter = np.zeros((nz, ny, nx), np.float32)
@@ -1514,7 +1578,7 @@ class WindSmokeTracer:
         return self.field
 
 class View:
-    def __init__(self, config: Config, view_azimuth: float = VIEW_AZIMUTH, view_elevation: float = VIEW_ELEVATION):
+    def __init__(self, config: Config, view_azimuth: float = VIEW_AZIMUTH, view_elevation: float = VIEW_ELEVATION, orbit_deg_s: float = ORBIT_DEG_S):
         self.window = bpy.context.window_manager.windows[0]
         self.area = next(a for a in self.window.screen.areas if a.type == "VIEW_3D")
         self.region = next(r for r in self.area.regions if r.type == "WINDOW")
@@ -1523,6 +1587,9 @@ class View:
         self.space.overlay.show_overlays = self.space.show_gizmo = False
         self.config, self.bodies, self.environment, self.glowing = config, [], [], set()
         self.view_azimuth, self.view_elevation = float(view_azimuth), float(view_elevation)
+        self.orbit_deg_s, self.orbit_active, self._orbit_angle_deg = float(orbit_deg_s), False, 0.0
+        self._orbit_last_t = self._orbit_last_rot = None
+        self._shot_warm = False
         self.subject_box = self.streamlines = self.smoke_tracer = self.fields = self.vis = None
         self._cavity_cache = None
         self._body_ids_cache, self._body_kelvin_cache, self._body_pose_cache = [], [], []
@@ -1602,8 +1669,40 @@ class View:
         distance = max(float(dx), float(dy), SUBJECT_MIN_DISTANCE_M)
         self.space.lens = SUBJECT_LENS_MM; reg = self.space.region_3d
         reg.view_perspective, reg.view_location, reg.view_distance, reg.view_rotation = "PERSP", Vector(center_m.tolist()), distance, rot_e.to_quaternion()
+        self._orbit_last_rot, self._orbit_last_t, self._orbit_angle_deg = reg.view_rotation.copy(), time.perf_counter(), 0.0
         self.area.tag_redraw()
         print(f"Camera {distance:.2f} m  lens {SUBJECT_LENS_MM:.0f} mm  subject {span[0]:.2f}x{span[1]:.2f}x{span[2]:.2f} m", flush=True)
+
+    def set_orbit(self, active: bool, deg_s: float | None = None) -> None:
+        if deg_s is not None:
+            self.orbit_deg_s = float(deg_s)
+        self.orbit_active = bool(active) and abs(self.orbit_deg_s) > 1e-6
+        if self.orbit_active:
+            self._orbit_last_rot = self.space.region_3d.view_rotation.copy()
+            self._orbit_last_t = time.perf_counter()
+        else:
+            self._orbit_last_rot = self._orbit_last_t = None
+        self.ui.tag_redraw()
+
+    def step_orbit(self) -> bool:
+        if not self.orbit_active or abs(self.orbit_deg_s) <= 1e-6:
+            return False
+        reg = self.space.region_3d
+        cur = reg.view_rotation.copy()
+        if self._orbit_last_rot is not None and abs(cur.dot(self._orbit_last_rot)) < 0.99999:
+            self.orbit_active = False
+            self._orbit_last_rot = self._orbit_last_t = None
+            self.ui.tag_redraw()
+            return False
+        now = time.perf_counter()
+        dt = 0.0 if self._orbit_last_t is None else min(max(now - self._orbit_last_t, 0.0), 2.0)
+        if dt > 1e-5:
+            d_deg = self.orbit_deg_s * dt
+            reg.view_rotation = (Quaternion((0., 0., 1.), math.radians(d_deg)) @ cur).normalized()
+            self._orbit_angle_deg += d_deg
+            self.area.tag_redraw()
+        self._orbit_last_rot, self._orbit_last_t = reg.view_rotation.copy(), now
+        return True
 
     def clear_earth(self) -> None:
         kept = []
@@ -1626,8 +1725,15 @@ class View:
         for f in bm.faces: f.smooth = False
         bm.to_mesh(mesh); bm.free(); mesh.update()
         mesh.attributes.new("kelvin", "FLOAT", "POINT").data.foreach_set("value", np.full(len(mesh.vertices), self.config.ambient_c + K0, np.float32))
-        mesh.materials.append(surface_material(replace(self.materials[self.ground][0], name="Ground", finish=SOIL), self.vis))
-        self.environment.append(link("Ground", mesh))
+        cx, cy = float((lo[0] + hi[0]) * HALF * MM), float((lo[1] + hi[1]) * HALF * MM)
+        r_subj = 0.5 * math.hypot(float(hi[0] - lo[0]) * MM, float(hi[1] - lo[1]) * MM)
+        r_in = max(0.65, 1.35 * r_subj)
+        r_out = min(max(r_in + 1.4, 2.8 * r_subj), spec.ground_margin_m * 0.85)
+        mesh.materials.append(surface_material(replace(self.materials[self.ground][0], name="Ground", finish=SOIL), self.vis, ground_fade=(cx, cy, r_in, r_out)))
+        ground_obj = link("Ground", mesh)
+        if any(item.photo for item in items):
+            ground_obj.hide_viewport = ground_obj.hide_render = True
+        self.environment.append(ground_obj)
         bpy.context.view_layer.update()
 
     def _get_cavity_mask(self, grid: Grid, data: Arrays, geo_rev: int, solver=None) -> tuple[np.ndarray, Grid]:
@@ -1702,8 +1808,15 @@ class View:
         self.area.tag_redraw()
 
     def screenshot(self, path: Path):
+        self.step_orbit()
         dest = project(path); dest.parent.mkdir(exist_ok=True, parents=True)
+        print(f"Screenshot {dest.name} (orbit {self._orbit_angle_deg:+.1f} deg)", flush=True)
         if not bpy.app.background:
+            wait = SHOT_SETTLE_S if self._shot_warm else max(SHOT_SETTLE_S, 1.8)
+            settle = time.perf_counter() + wait
+            while time.perf_counter() < settle:
+                bpy.ops.wm.redraw_timer(type="DRAW_WIN_SWAP", iterations=1)
+            self._shot_warm = True
             bpy.ops.screen.screenshot(filepath=str(dest), check_existing=False); return
         scene, reg = bpy.context.scene, self.space.region_3d
         cam = bpy.data.objects.get("Shot camera") or link("Shot camera", bpy.data.cameras.new("Shot camera"))
@@ -1742,6 +1855,7 @@ class Application:
         ACTIVE_PROFILER = Profiler(args.profile) if getattr(args, "profile", None) is not None else None
         log_hardware()
         self.server_sock = self._pending_client = self._reload_t0 = None
+        self._orbit_timer_running = False
         self.view = None
         self._apply_args(args)
 
@@ -1766,10 +1880,12 @@ class Application:
         bs.frame_set(1); bs.unit_settings.system = "METRIC"
         az = VIEW_AZIMUTH if args.view_azimuth is None else float(args.view_azimuth)
         el = VIEW_ELEVATION if args.view_elevation is None else float(args.view_elevation)
+        self.orbit_deg_s = float(w.get("orbit_deg_s", ORBIT_DEG_S)) if args.orbit is None else float(args.orbit)
         if self.view is None:
-            self.view = View(self.config, view_azimuth=az, view_elevation=el)
+            self.view = View(self.config, view_azimuth=az, view_elevation=el, orbit_deg_s=self.orbit_deg_s)
         else:
             self.view.config, self.view.view_azimuth, self.view.view_elevation = self.config, az, el
+            self.view.set_orbit(False, self.orbit_deg_s)
         if args.mesh is not None:
             mat = args.material or world_cfg.get("material") or w["default_material"]
             temp = float(world_cfg.get("temperature", ambient_c)) if args.temperature is None else float(args.temperature)
@@ -1894,8 +2010,10 @@ class Application:
         if _p is not None:
             _p.add_startup("solver_init_total_s", time.perf_counter() - _t0)
             _t0 = time.perf_counter()
-        self.solver.wall_end = time.perf_counter() + 1e9 if (self.args.wall is None or self.args.stop_at) else self.clock + self.args.wall
         self.view.frame_subject(self.items)
+        if abs(self.orbit_deg_s) > 1e-6:
+            self.view.set_orbit(True, self.orbit_deg_s)
+            self.ensure_orbit_timer()
         self.view.environment_heat = EnvironmentHeat(self.view.environment, self.grid, self.view.materials[self.spec.environment.material], self.config.ambient_c + K0, self.spec.visuals)
         if _p is not None:
             _p.add_startup("env_heat_init_s", time.perf_counter() - _t0)
@@ -1922,7 +2040,6 @@ class Application:
             _t0 = time.perf_counter() if _p is not None else 0.0
             self._poses = self.motion.advance(self.frame)
             if _p is not None: _p.add_stage("dynamics_advance", time.perf_counter() - _t0)
-        _prev_frame = self.frame
         _start_frame = self.frame + int(self._continued)
         _t0 = time.perf_counter() if _p is not None else 0.0
         self.frame = self.solver.burst(self._poses, _start_frame, horizon)
@@ -1931,6 +2048,7 @@ class Application:
             _p.frames_per_slice.append(self.frame - _start_frame + 1)
         self._continued = True
         data = self.last_data = self.solver.snapshot(self.frame)
+        self.view.step_orbit()
         self.view.present(self.grid, data, self.frame, self.wind_streamlines, self.wind_smoke, self.solver.geo.revision, solver=self.solver)
         _t0 = time.perf_counter() if _p is not None else 0.0
         self.report_heat(data)
@@ -1952,9 +2070,6 @@ class Application:
         if self.phase == Phase.FINISHED: return
         self.phase = Phase.FINISHED; self.view.area.tag_redraw()
         if self.args.shot:
-            if not bpy.app.background:
-                settle = time.perf_counter() + SHOT_SETTLE_S
-                while time.perf_counter() < settle: bpy.ops.wm.redraw_timer(type="DRAW_WIN_SWAP", iterations=1)
             self.view.screenshot(self.args.shot)
         elif not bpy.app.background:
             bpy.ops.wm.redraw_timer(type="DRAW_WIN_SWAP", iterations=1)
@@ -1964,72 +2079,7 @@ class Application:
         elapsed = time.perf_counter() - self.clock
         print(f"Frames {self.frame}\nState stayed finite\nElapsed {elapsed:.3f} s", flush=True)
         if ACTIVE_PROFILER is not None and solver is not None:
-            _p = ACTIVE_PROFILER
-            nx, ny, nz = (int(v) for v in self.grid.shape)
-            por = solver.geo.p
-            own = solver.geo.owner
-            n_tot = int(self.grid.count)
-            n_solid = int(np.count_nonzero(por == 0.0))
-            n_porous = int(np.count_nonzero((por > 0.0) & (por < 1.0)))
-            n_air = int(np.count_nonzero(por == 1.0))
-            n_ground = int(np.count_nonzero((own < 0) & (por < 1.0)))
-            n_subj = int(np.count_nonzero(own >= 0))
-            # Far-field air outside subject AABB + 100 mm
-            far_air = 0
-            if self.view.subject_box is not None:
-                lo_s = np.asarray(self.view.subject_box[0], float) / MM - 100.0
-                hi_s = np.asarray(self.view.subject_box[1], float) / MM + 100.0
-                cx = self.grid.low[0] + (np.arange(nx) + 0.5) * self.grid.step
-                cy = self.grid.low[1] + (np.arange(ny) + 0.5) * self.grid.step
-                cz = self.grid.low[2] + (np.arange(nz) + 0.5) * self.grid.step
-                in_near = ((cz[:, None, None] >= lo_s[2]) & (cz[:, None, None] <= hi_s[2]) &
-                           (cy[None, :, None] >= lo_s[1]) & (cy[None, :, None] <= hi_s[1]) &
-                           (cx[None, None, :] >= lo_s[0]) & (cx[None, None, :] <= hi_s[0])).ravel()
-                far_air = int(np.count_nonzero((por == 1.0) & (~in_near)))
-            total_substeps = int(self.frame) * int(solver.steps)
-            burst_s = sum(_p.stages.get("solver_burst_gpu", []))
-            _p.meta.update({
-                "grid_shape": [nx, ny, nz],
-                "total_cells": n_tot,
-                "cell_mm": float(self.grid.step),
-                "dx_m": float(solver.d.dx),
-                "dt_s": float(solver.d.dt),
-                "steps_per_frame": int(solver.steps),
-                "fps": int(self.config.fps),
-                "total_frames": int(self.frame),
-                "total_substeps": total_substeps,
-                "sim_seconds": round(float(self.frame) / float(self.config.fps), 3),
-                "sim_s_per_wall_s": round((float(self.frame) / float(self.config.fps)) / max(elapsed, 1e-9), 4),
-                "mlups_wall": round((n_tot * total_substeps) / max(elapsed, 1e-9) / 1e6, 2),
-                "mlups_burst": round((n_tot * total_substeps) / max(burst_s, 1e-9) / 1e6, 2),
-                "mlups_active_fluid_burst": round(((n_air + n_porous) * total_substeps) / max(burst_s, 1e-9) / 1e6, 2),
-                "cell_breakdown": {
-                    "solid_cells": n_solid, "solid_pct": round(100.0 * n_solid / n_tot, 2),
-                    "porous_partial_cells": n_porous, "porous_pct": round(100.0 * n_porous / n_tot, 2),
-                    "air_cells": n_air, "air_pct": round(100.0 * n_air / n_tot, 2),
-                    "ground_cells": n_ground, "ground_pct": round(100.0 * n_ground / n_tot, 2),
-                    "subject_cells": n_subj, "subject_pct": round(100.0 * n_subj / n_tot, 2),
-                    "far_field_air_gt100mm_cells": far_air, "far_field_air_pct": round(100.0 * far_air / n_tot, 2),
-                },
-                "published_bytes_per_slice": int(solver.published.numpy().nbytes),
-                "nested_refinement": None if solver.fine_grid is None else {
-                    "coarse_shape": [int(v) for v in solver.grid.shape],
-                    "coarse_cells": int(solver.grid.count),
-                    "coarse_cell_mm": float(solver.grid.step),
-                    "fine_shape": [int(v) for v in solver.fine_grid.shape],
-                    "fine_cells": int(solver.fine_grid.count),
-                    "fine_cell_mm": float(solver.fine_grid.step),
-                    "fine_offset": list(solver.fine_offset),
-                    "fine_steps_per_frame": int(solver.fine_steps),
-                    "n_fine_interior": int(solver.n_fine_interior),
-                    "n_fine_boundary": int(solver.n_fine_boundary),
-                    "n_fine_ghost": int(solver.n_fine_ghost),
-                    "n_restrict_coarse": int(solver.n_restrict_coarse),
-                    "total_nested_cells": int(solver.grid.count + solver.fine_grid.count),
-                },
-                "kernel_calibration": solver.profile_kernels(),
-            })
-            _p.save(elapsed)
+            ACTIVE_PROFILER.record_run(self, solver, elapsed)
         if solver is not None and len(solver.geo.poses):
             print(f"Body centre {solver.geo.poses[0, :3].tolist()} mm", flush=True)
         self.view.ui.tag_redraw()
@@ -2059,6 +2109,22 @@ class Application:
                 _rev = self.solver.geo.revision if getattr(self, "solver", None) is not None else -1
                 self.view.present(self.grid, self.last_data, self.frame, self.wind_streamlines, self.wind_smoke, _rev, solver=getattr(self, 'solver', None))
         self.view.ui.tag_redraw()
+
+    def ensure_orbit_timer(self) -> None:
+        if not bpy.app.background and self.view.orbit_active and not self._orbit_timer_running:
+            self._orbit_timer_running = True
+            bpy.app.timers.register(self._orbit_timer, first_interval=1. / ORBIT_HZ)
+
+    def _orbit_timer(self) -> float | None:
+        if self.phase == Phase.FINISHED or self.view is None or not self.view.orbit_active:
+            self._orbit_timer_running = False
+            return None
+        with self.view.context():
+            active = self.view.step_orbit()
+        if not active:
+            self._orbit_timer_running = False
+            return None
+        return 1. / ORBIT_HZ
 
     def timer(self) -> float | None:
         with self.view.context(): self.tick()
@@ -2090,6 +2156,14 @@ class SetWindDirection(bpy.types.Operator):
         APP.set_wind_angle(180. if abs(self.delta - 180.) < 1e-3 else APP.wind_angle + self.delta)
         return {"FINISHED"}
 
+class ToggleOrbit(bpy.types.Operator):
+    bl_idname, bl_label = "forgecad.toggle_orbit", "Toggle Camera Orbit"
+    def execute(self, context):
+        speed = APP.orbit_deg_s if abs(APP.orbit_deg_s) > 1e-6 else ORBIT_DEG_S
+        APP.view.set_orbit(not APP.view.orbit_active, speed)
+        APP.ensure_orbit_timer()
+        return {"FINISHED"}
+
 class Sidebar(bpy.types.Panel):
     bl_idname, bl_label, bl_category, bl_space_type, bl_region_type = "FORGECAD_PT_panel", "ForgeCAD", "ForgeCAD", "VIEW_3D", "UI"
     def draw(self, context):
@@ -2112,6 +2186,9 @@ class Sidebar(bpy.types.Panel):
             row = box.row(align=True)
             for txt, val in (("-45", -45.), ("180", 180.), ("+45", 45.)):
                 row.operator(SetWindDirection.bl_idname, text=txt).delta = val
+        cam = layout.box(); cam.label(text="Camera")
+        cam.operator(ToggleOrbit.bl_idname, text="Orbit On" if APP.view.orbit_active else "Orbit Off",
+                     depress=APP.view.orbit_active, icon="ORIENTATION_GIMBAL")
 
 def dock_window() -> bool:
     if sys.platform != "win32": return True
@@ -2172,6 +2249,7 @@ def arguments(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--wind-speed", type=float, default=None)
     p.add_argument("--view-azimuth", type=float, default=None)
     p.add_argument("--view-elevation", type=float, default=None)
+    p.add_argument("--orbit", type=float, default=None, metavar="DEG_PER_SEC")
     p.add_argument("--shot", type=Path)
     p.add_argument("--shot-at", nargs=2, action="append", default=[], metavar=("FRAME", "PATH"))
     p.add_argument("--stop-at", type=int)
@@ -2199,4 +2277,6 @@ def arguments(argv: list[str] | None = None) -> argparse.Namespace:
         p.error("Wall-clock limit must be positive and finite")
     if args.wind_speed is not None and (args.wind_speed < 0. or not math.isfinite(args.wind_speed)):
         p.error("Wind speed must be non-negative and finite")
+    if args.orbit is not None and not math.isfinite(args.orbit):
+        p.error("Orbit speed must be finite")
     return args

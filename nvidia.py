@@ -190,6 +190,55 @@ def viscosity(t: float, a: wp.vec4):
     tr = t / 273.0
     return 1.716e-5 * (tr * wp.sqrt(tr)) * 384.0 / (t + 111.0) * t / (a[0] * a[1])
 
+@wp.func
+def _pos_lim(factor: float, dq: float, num: float) -> float:
+    return wp.min(factor, num / dq) if dq < 0.0 else factor
+
+@wp.func
+def _collide_and_write(i: int, count: int, drho: float, rho: float,
+                       tx: float, ty: float, tz: float,
+                       nxx: float, nyy: float, nzz: float,
+                       sxy: float, sxz: float, syz: float,
+                       tau: float, out: wp.array(dtype=wp.float16)):
+    W0 = 1.0 / 3.0; W1 = 1.0 / 18.0; W2 = 1.0 / 36.0
+    relaxation = 1.0 - 1.0 / tau
+    u2 = 1.5 * (tx * tx + ty * ty + tz * tz)
+    trN = (nxx + nyy + nzz) * W0
+    c0 = 1.5 * relaxation; c1 = 0.25 * relaxation; c2 = 0.125 * relaxation
+    r0 = -0.999 * rho * W0; r1 = -0.999 * rho * W1; r2 = -0.999 * rho * W2
+
+    factor = _pos_lim(1.0, c0 * (-trN), r0 * (1.0 - u2))
+    factor = _pos_lim(factor, c1 * (nxx - trN), r1 * (1.0 + 4.5 * tx * tx - u2 - 3.0 * wp.abs(tx)))
+    factor = _pos_lim(factor, c1 * (nyy - trN), r1 * (1.0 + 4.5 * ty * ty - u2 - 3.0 * wp.abs(ty)))
+    factor = _pos_lim(factor, c1 * (nzz - trN), r1 * (1.0 + 4.5 * tz * tz - u2 - 3.0 * wp.abs(tz)))
+    v = tx + ty; factor = _pos_lim(factor, c2 * (nxx + nyy - trN + 2.0 * sxy), r2 * (1.0 + 4.5 * v * v - u2 - 3.0 * wp.abs(v)))
+    v = tx - ty; factor = _pos_lim(factor, c2 * (nxx + nyy - trN - 2.0 * sxy), r2 * (1.0 + 4.5 * v * v - u2 - 3.0 * wp.abs(v)))
+    v = tx + tz; factor = _pos_lim(factor, c2 * (nxx + nzz - trN + 2.0 * sxz), r2 * (1.0 + 4.5 * v * v - u2 - 3.0 * wp.abs(v)))
+    v = tx - tz; factor = _pos_lim(factor, c2 * (nxx + nzz - trN - 2.0 * sxz), r2 * (1.0 + 4.5 * v * v - u2 - 3.0 * wp.abs(v)))
+    v = ty + tz; factor = _pos_lim(factor, c2 * (nyy + nzz - trN + 2.0 * syz), r2 * (1.0 + 4.5 * v * v - u2 - 3.0 * wp.abs(v)))
+    v = ty - tz; factor = _pos_lim(factor, c2 * (nyy + nzz - trN - 2.0 * syz), r2 * (1.0 + 4.5 * v * v - u2 - 3.0 * wp.abs(v)))
+
+    k1 = 3.0 * W1 * rho; k2 = 3.0 * W2 * rho
+    out[i] = wp.float16(W0 * (drho - rho * u2) + factor * (c0 * (-trN)))
+    ev = W1 * (drho + rho * (4.5 * tx * tx - u2)) + factor * (c1 * (nxx - trN)); od = k1 * tx
+    out[ 1 * count + i] = wp.float16(ev + od); out[ 2 * count + i] = wp.float16(ev - od)
+    ev = W1 * (drho + rho * (4.5 * ty * ty - u2)) + factor * (c1 * (nyy - trN)); od = k1 * ty
+    out[ 3 * count + i] = wp.float16(ev + od); out[ 4 * count + i] = wp.float16(ev - od)
+    ev = W1 * (drho + rho * (4.5 * tz * tz - u2)) + factor * (c1 * (nzz - trN)); od = k1 * tz
+    out[ 5 * count + i] = wp.float16(ev + od); out[ 6 * count + i] = wp.float16(ev - od)
+    v = tx + ty; ev = W2 * (drho + rho * (4.5 * v * v - u2)) + factor * (c2 * (nxx + nyy - trN + 2.0 * sxy)); od = k2 * v
+    out[ 7 * count + i] = wp.float16(ev + od); out[ 8 * count + i] = wp.float16(ev - od)
+    v = tx - ty; ev = W2 * (drho + rho * (4.5 * v * v - u2)) + factor * (c2 * (nxx + nyy - trN - 2.0 * sxy)); od = k2 * v
+    out[ 9 * count + i] = wp.float16(ev + od); out[10 * count + i] = wp.float16(ev - od)
+    v = tx + tz; ev = W2 * (drho + rho * (4.5 * v * v - u2)) + factor * (c2 * (nxx + nzz - trN + 2.0 * sxz)); od = k2 * v
+    out[11 * count + i] = wp.float16(ev + od); out[12 * count + i] = wp.float16(ev - od)
+    v = tx - tz; ev = W2 * (drho + rho * (4.5 * v * v - u2)) + factor * (c2 * (nxx + nzz - trN - 2.0 * sxz)); od = k2 * v
+    out[13 * count + i] = wp.float16(ev + od); out[14 * count + i] = wp.float16(ev - od)
+    v = ty + tz; ev = W2 * (drho + rho * (4.5 * v * v - u2)) + factor * (c2 * (nyy + nzz - trN + 2.0 * syz)); od = k2 * v
+    out[15 * count + i] = wp.float16(ev + od); out[16 * count + i] = wp.float16(ev - od)
+    v = ty - tz; ev = W2 * (drho + rho * (4.5 * v * v - u2)) + factor * (c2 * (nyy + nzz - trN - 2.0 * syz)); od = k2 * v
+    out[17 * count + i] = wp.float16(ev + od); out[18 * count + i] = wp.float16(ev - od)
+
 @wp.kernel(enable_backward=False)
 def flow_interior(d: Domain, state: Fields,
                   interior_ids: wp.array(dtype=int),
@@ -385,55 +434,7 @@ def flow_boundary(d: Domain, geom: Geometry, mat: Substance, state: Fields,
     state.velocity[i] = target
     state.density[i] = rho
 
-    relaxation = 1.0 - 1.0 / tau
-    tx = target[0]; ty = target[1]; tz = target[2]
-    u2 = 1.5 * (tx * tx + ty * ty + tz * tz)
-    trN = (nxx + nyy + nzz) * W0
-    c0 = 1.5 * relaxation; c1 = 0.25 * relaxation; c2 = 0.125 * relaxation
-    r0 = -0.999 * rho * W0; r1 = -0.999 * rho * W1; r2 = -0.999 * rho * W2
-
-    factor = float(1.0)
-    dq = c0 * (-trN)
-    if dq < 0.0: factor = wp.min(factor, r0 * (1.0 - u2) / dq)
-    dq = c1 * (nxx - trN)
-    if dq < 0.0: factor = wp.min(factor, r1 * (1.0 + 4.5 * tx * tx - u2 - 3.0 * wp.abs(tx)) / dq)
-    dq = c1 * (nyy - trN)
-    if dq < 0.0: factor = wp.min(factor, r1 * (1.0 + 4.5 * ty * ty - u2 - 3.0 * wp.abs(ty)) / dq)
-    dq = c1 * (nzz - trN)
-    if dq < 0.0: factor = wp.min(factor, r1 * (1.0 + 4.5 * tz * tz - u2 - 3.0 * wp.abs(tz)) / dq)
-    v = tx + ty; dq = c2 * (nxx + nyy - trN + 2.0 * sxy)
-    if dq < 0.0: factor = wp.min(factor, r2 * (1.0 + 4.5 * v * v - u2 - 3.0 * wp.abs(v)) / dq)
-    v = tx - ty; dq = c2 * (nxx + nyy - trN - 2.0 * sxy)
-    if dq < 0.0: factor = wp.min(factor, r2 * (1.0 + 4.5 * v * v - u2 - 3.0 * wp.abs(v)) / dq)
-    v = tx + tz; dq = c2 * (nxx + nzz - trN + 2.0 * sxz)
-    if dq < 0.0: factor = wp.min(factor, r2 * (1.0 + 4.5 * v * v - u2 - 3.0 * wp.abs(v)) / dq)
-    v = tx - tz; dq = c2 * (nxx + nzz - trN - 2.0 * sxz)
-    if dq < 0.0: factor = wp.min(factor, r2 * (1.0 + 4.5 * v * v - u2 - 3.0 * wp.abs(v)) / dq)
-    v = ty + tz; dq = c2 * (nyy + nzz - trN + 2.0 * syz)
-    if dq < 0.0: factor = wp.min(factor, r2 * (1.0 + 4.5 * v * v - u2 - 3.0 * wp.abs(v)) / dq)
-    v = ty - tz; dq = c2 * (nyy + nzz - trN - 2.0 * syz)
-    if dq < 0.0: factor = wp.min(factor, r2 * (1.0 + 4.5 * v * v - u2 - 3.0 * wp.abs(v)) / dq)
-
-    k1 = 3.0 * W1 * rho; k2 = 3.0 * W2 * rho
-    out[i] = wp.float16(W0 * (drho - rho * u2) + factor * (c0 * (-trN)))
-    ev = W1 * (drho + rho * (4.5 * tx * tx - u2)) + factor * (c1 * (nxx - trN)); od = k1 * tx
-    out[ 1 * count + i] = wp.float16(ev + od); out[ 2 * count + i] = wp.float16(ev - od)
-    ev = W1 * (drho + rho * (4.5 * ty * ty - u2)) + factor * (c1 * (nyy - trN)); od = k1 * ty
-    out[ 3 * count + i] = wp.float16(ev + od); out[ 4 * count + i] = wp.float16(ev - od)
-    ev = W1 * (drho + rho * (4.5 * tz * tz - u2)) + factor * (c1 * (nzz - trN)); od = k1 * tz
-    out[ 5 * count + i] = wp.float16(ev + od); out[ 6 * count + i] = wp.float16(ev - od)
-    v = tx + ty; ev = W2 * (drho + rho * (4.5 * v * v - u2)) + factor * (c2 * (nxx + nyy - trN + 2.0 * sxy)); od = k2 * v
-    out[ 7 * count + i] = wp.float16(ev + od); out[ 8 * count + i] = wp.float16(ev - od)
-    v = tx - ty; ev = W2 * (drho + rho * (4.5 * v * v - u2)) + factor * (c2 * (nxx + nyy - trN - 2.0 * sxy)); od = k2 * v
-    out[ 9 * count + i] = wp.float16(ev + od); out[10 * count + i] = wp.float16(ev - od)
-    v = tx + tz; ev = W2 * (drho + rho * (4.5 * v * v - u2)) + factor * (c2 * (nxx + nzz - trN + 2.0 * sxz)); od = k2 * v
-    out[11 * count + i] = wp.float16(ev + od); out[12 * count + i] = wp.float16(ev - od)
-    v = tx - tz; ev = W2 * (drho + rho * (4.5 * v * v - u2)) + factor * (c2 * (nxx + nzz - trN - 2.0 * sxz)); od = k2 * v
-    out[13 * count + i] = wp.float16(ev + od); out[14 * count + i] = wp.float16(ev - od)
-    v = ty + tz; ev = W2 * (drho + rho * (4.5 * v * v - u2)) + factor * (c2 * (nyy + nzz - trN + 2.0 * syz)); od = k2 * v
-    out[15 * count + i] = wp.float16(ev + od); out[16 * count + i] = wp.float16(ev - od)
-    v = ty - tz; ev = W2 * (drho + rho * (4.5 * v * v - u2)) + factor * (c2 * (nyy + nzz - trN - 2.0 * syz)); od = k2 * v
-    out[17 * count + i] = wp.float16(ev + od); out[18 * count + i] = wp.float16(ev - od)
+    _collide_and_write(i, count, drho, rho, target[0], target[1], target[2], nxx, nyy, nzz, sxy, sxz, syz, tau, out)
 
 
 @wp.func
@@ -1061,34 +1062,21 @@ class Solver:
                         if self.n_boundary > 0:
                             wp.launch(flow_boundary, self.n_boundary, [self.d, g, db, s, self.boundary_ids, self.gusts[slot], step, pop[src], pop[dst], vel[src]],
                                       device="cuda:0", block_dim=block[flow_boundary])
-                        # 2. Fine substep 1: t -> t + dt_c/2 (ghosts at alpha=0.0)
-                        if self.n_fine_ghost > 0:
-                            wp.launch(coarse_to_fine, self.n_fine_ghost,
-                                      [self.d, self.fine_d, g, vel[src], vel[dst], rhos[src], rhos[dst],
-                                       pop[src], pop[dst], amb_k, 0.0, ox, oy, oz, self.fine_ghost_ids,
-                                       f_pop[0], f_vel[0], fs.density],
-                                      device="cuda:0", block_dim=256)
-                        fs.velocity = f_vel[1]
-                        if self.n_fine_interior > 0:
-                            wp.launch(flow_interior, self.n_fine_interior, [self.fine_d, fs, self.fine_interior_ids, f_pop[0], f_pop[1]],
-                                      device="cuda:0", block_dim=256)
-                        if self.n_fine_boundary > 0:
-                            wp.launch(flow_boundary, self.n_fine_boundary, [self.fine_d, fg_dev, db, fs, self.fine_boundary_ids, self.fine_gusts[slot], 2 * step, f_pop[0], f_pop[1], f_vel[0]],
-                                      device="cuda:0", block_dim=block[flow_boundary])
-                        # 3. Fine substep 2: t + dt_c/2 -> t + dt_c (ghosts at alpha=0.5)
-                        if self.n_fine_ghost > 0:
-                            wp.launch(coarse_to_fine, self.n_fine_ghost,
-                                      [self.d, self.fine_d, g, vel[src], vel[dst], rhos[src], rhos[dst],
-                                       pop[src], pop[dst], amb_k, 0.5, ox, oy, oz, self.fine_ghost_ids,
-                                       f_pop[1], f_vel[1], fs.density],
-                                      device="cuda:0", block_dim=256)
-                        fs.velocity = f_vel[0]
-                        if self.n_fine_interior > 0:
-                            wp.launch(flow_interior, self.n_fine_interior, [self.fine_d, fs, self.fine_interior_ids, f_pop[1], f_pop[0]],
-                                      device="cuda:0", block_dim=256)
-                        if self.n_fine_boundary > 0:
-                            wp.launch(flow_boundary, self.n_fine_boundary, [self.fine_d, fg_dev, db, fs, self.fine_boundary_ids, self.fine_gusts[slot], 2 * step + 1, f_pop[1], f_pop[0], f_vel[1]],
-                                      device="cuda:0", block_dim=block[flow_boundary])
+                        for fsub, alpha in ((0, 0.0), (1, 0.5)):
+                            fsrc, fdst = fsub, 1 - fsub
+                            if self.n_fine_ghost > 0:
+                                wp.launch(coarse_to_fine, self.n_fine_ghost,
+                                          [self.d, self.fine_d, g, vel[src], vel[dst], rhos[src], rhos[dst],
+                                           pop[src], pop[dst], amb_k, alpha, ox, oy, oz, self.fine_ghost_ids,
+                                           f_pop[fsrc], f_vel[fsrc], fs.density],
+                                          device="cuda:0", block_dim=256)
+                            fs.velocity = f_vel[fdst]
+                            if self.n_fine_interior > 0:
+                                wp.launch(flow_interior, self.n_fine_interior, [self.fine_d, fs, self.fine_interior_ids, f_pop[fsrc], f_pop[fdst]],
+                                          device="cuda:0", block_dim=256)
+                            if self.n_fine_boundary > 0:
+                                wp.launch(flow_boundary, self.n_fine_boundary, [self.fine_d, fg_dev, db, fs, self.fine_boundary_ids, self.fine_gusts[slot], 2 * step + fsub, f_pop[fsrc], f_pop[fdst], f_vel[fsrc]],
+                                          device="cuda:0", block_dim=block[flow_boundary])
                         # 4. Restrict fine -> interior coarse at t + dt_c
                         if self.n_restrict_coarse > 0:
                             wp.launch(fine_to_coarse, self.n_restrict_coarse,
@@ -1206,38 +1194,29 @@ class Solver:
         return data
 
     def snapshot(self, frame: int) -> Arrays:
-        s = self.s
-        _p = _engine.ACTIVE_PROFILER
-        if _p is None:
-            self._bad.zero_()
-            wp.launch(publish_state, self.grid.count, [s.velocity, s.gas, s.gas_props, s.density, s.solid_props,
-                      s.emission, s.power, s.fuel, s.burned, s.radiation, self.published, self._bad])
-            if self.fine_grid is not None:
-                wp.launch(check_fine_finite, self.fine_grid.count, [self.fine_s.velocity, self.fine_s.density, self._bad])
-            return self._readout(self.published.numpy(), frame, int(self._bad.numpy()[0]))
-        _t0 = time.perf_counter()
+        s, _p = self.s, _engine.ACTIVE_PROFILER
+        _t0 = time.perf_counter() if _p is not None else 0.0
         self._bad.zero_()
         wp.launch(publish_state, self.grid.count, [s.velocity, s.gas, s.gas_props, s.density, s.solid_props,
                   s.emission, s.power, s.fuel, s.burned, s.radiation, self.published, self._bad])
         if self.fine_grid is not None:
             wp.launch(check_fine_finite, self.fine_grid.count, [self.fine_s.velocity, self.fine_s.density, self._bad])
-        wp.synchronize()
-        _p.add_stage("snapshot_publish_gpu", time.perf_counter() - _t0)
-        _t0 = time.perf_counter()
-        raw = self.published.numpy()
-        bad = int(self._bad.numpy()[0])
-        _p.add_stage("snapshot_d2h_numpy", time.perf_counter() - _t0)
-        _t0 = time.perf_counter()
+        if _p is not None:
+            wp.synchronize(); _p.add_stage("snapshot_publish_gpu", time.perf_counter() - _t0)
+            _t0 = time.perf_counter()
+        raw, bad = self.published.numpy(), int(self._bad.numpy()[0])
+        if _p is not None:
+            _p.add_stage("snapshot_d2h_numpy", time.perf_counter() - _t0); _t0 = time.perf_counter()
         out = self._readout(raw, frame, bad)
-        _p.add_stage("snapshot_require_physical", time.perf_counter() - _t0)
+        if _p is not None:
+            _p.add_stage("snapshot_require_physical", time.perf_counter() - _t0)
         return out
 
     def profile_kernels(self) -> dict:
         n, g, db, s = self.grid.count, self.geo.device, self.tables.device, self.s
         pop, vel, gas = (self.f, self.next_f), (s.velocity, self.old_u), (s.gas, self.next_gas)
-        block = {kernel: wp.get_suggested_block_size(kernel, device="cuda:0")[0]
-                 for kernel in (temperatures, radiate, flow_interior, flow_boundary, devolatilize, exchange)}
-        # 1. Measure 3 graphed frames for exact steady-state graphed frame time
+        block = {k: wp.get_suggested_block_size(k, device="cuda:0")[0]
+                 for k in (temperatures, radiate, flow_interior, flow_boundary, devolatilize, exchange)}
         wp.synchronize()
         tg0 = time.perf_counter()
         for _ in range(3):
@@ -1245,133 +1224,77 @@ class Solver:
         wp.synchronize()
         graphed_frame_ms = (time.perf_counter() - tg0) * 1000.0 / 3.0
 
-        # 2. Measure 1 full ungraphed frame with per-kernel wp.synchronize()
         totals = {"temperatures": 0.0, "radiate": 0.0, "flow": 0.0, "devolatilize": 0.0, "exchange": 0.0}
-        counts = {"temperatures": 0, "radiate": 0, "flow": 0, "devolatilize": 0, "exchange": 0}
+        counts = dict.fromkeys(totals, 0)
+        def _timed(name, fn, count, args, bdim=256):
+            t0 = time.perf_counter()
+            if count > 0:
+                wp.launch(fn, count, args, device="cuda:0", block_dim=bdim)
+            wp.synchronize()
+            dt = time.perf_counter() - t0
+            totals[name] = totals.get(name, 0.0) + dt
+            counts[name] = counts.get(name, 0) + 1
+            return dt
+
         s.velocity, s.gas = vel[0], gas[0]
         wp.synchronize()
         if not self.thermal_active and self.fine_grid is not None:
-            rhos = (s.density, self.old_rho)
-            fg_dev, fs = self.fine_geo.device, self.fine_s
+            rhos, fg_dev, fs = (s.density, self.old_rho), self.fine_geo.device, self.fine_s
             f_pop, f_vel = (self.fine_f, self.fine_next_f), (fs.velocity, self.fine_old_u)
             ox, oy, oz = self.fine_offset
             amb_k = float(self.config.ambient_c + K0)
-            totals.update({"flow_interior": 0.0, "flow_boundary": 0.0, "flow_fine_interior": 0.0, "flow_fine_boundary": 0.0, "coarse_to_fine": 0.0, "fine_to_coarse": 0.0})
-            counts.update({"flow_interior": 0, "flow_boundary": 0, "flow_fine_interior": 0, "flow_fine_boundary": 0, "coarse_to_fine": 0, "fine_to_coarse": 0})
             for step in range(self.steps):
                 src, dst = step % 2, 1 - (step % 2)
-                s.velocity = vel[dst]; s.density = rhos[dst]
-                t0 = time.perf_counter()
-                if self.n_interior > 0:
-                    wp.launch(flow_interior, self.n_interior, [self.d, s, self.interior_ids, pop[src], pop[dst]], device="cuda:0", block_dim=256)
-                wp.synchronize(); dt_i = time.perf_counter() - t0
-                totals["flow_interior"] += dt_i; counts["flow_interior"] += 1
-                t0 = time.perf_counter()
-                if self.n_boundary > 0:
-                    wp.launch(flow_boundary, self.n_boundary, [self.d, g, db, s, self.boundary_ids, self.gusts[0], step, pop[src], pop[dst], vel[src]], device="cuda:0", block_dim=block[flow_boundary])
-                wp.synchronize(); dt_b = time.perf_counter() - t0
-                totals["flow_boundary"] += dt_b; counts["flow_boundary"] += 1
+                s.velocity, s.density = vel[dst], rhos[dst]
+                dt_i = _timed("flow_interior", flow_interior, self.n_interior, [self.d, s, self.interior_ids, pop[src], pop[dst]])
+                dt_b = _timed("flow_boundary", flow_boundary, self.n_boundary, [self.d, g, db, s, self.boundary_ids, self.gusts[0], step, pop[src], pop[dst], vel[src]], block[flow_boundary])
                 totals["flow"] += dt_i + dt_b; counts["flow"] += 1
-
                 for fsub, alpha in ((0, 0.0), (1, 0.5)):
                     fsrc, fdst = fsub, 1 - fsub
-                    t0 = time.perf_counter()
-                    if self.n_fine_ghost > 0:
-                        wp.launch(coarse_to_fine, self.n_fine_ghost,
-                                  [self.d, self.fine_d, g, vel[src], vel[dst], rhos[src], rhos[dst],
-                                   pop[src], pop[dst], amb_k, alpha, ox, oy, oz, self.fine_ghost_ids,
-                                   f_pop[fsrc], f_vel[fsrc], fs.density],
-                                  device="cuda:0", block_dim=256)
-                    wp.synchronize(); totals["coarse_to_fine"] += time.perf_counter() - t0; counts["coarse_to_fine"] += 1
+                    _timed("coarse_to_fine", coarse_to_fine, self.n_fine_ghost, [self.d, self.fine_d, g, vel[src], vel[dst], rhos[src], rhos[dst], pop[src], pop[dst], amb_k, alpha, ox, oy, oz, self.fine_ghost_ids, f_pop[fsrc], f_vel[fsrc], fs.density])
                     fs.velocity = f_vel[fdst]
-                    t0 = time.perf_counter()
-                    if self.n_fine_interior > 0:
-                        wp.launch(flow_interior, self.n_fine_interior, [self.fine_d, fs, self.fine_interior_ids, f_pop[fsrc], f_pop[fdst]], device="cuda:0", block_dim=256)
-                    wp.synchronize(); totals["flow_fine_interior"] += time.perf_counter() - t0; counts["flow_fine_interior"] += 1
-                    t0 = time.perf_counter()
-                    if self.n_fine_boundary > 0:
-                        wp.launch(flow_boundary, self.n_fine_boundary, [self.fine_d, fg_dev, db, fs, self.fine_boundary_ids, self.fine_gusts[0], 2 * step + fsub, f_pop[fsrc], f_pop[fdst], f_vel[fsrc]], device="cuda:0", block_dim=block[flow_boundary])
-                    wp.synchronize(); totals["flow_fine_boundary"] += time.perf_counter() - t0; counts["flow_fine_boundary"] += 1
-
-                t0 = time.perf_counter()
-                if self.n_restrict_coarse > 0:
-                    wp.launch(fine_to_coarse, self.n_restrict_coarse,
-                              [self.d, self.fine_d, fg_dev, ox, oy, oz, self.restrict_coarse_ids,
-                               f_pop[0], f_vel[0], fs.density, amb_k,
-                               pop[dst], vel[dst], rhos[dst]],
-                              device="cuda:0", block_dim=256)
-                wp.synchronize(); totals["fine_to_coarse"] += time.perf_counter() - t0; counts["fine_to_coarse"] += 1
-            s.density = rhos[0]; fs.velocity = f_vel[0]
+                    _timed("flow_fine_interior", flow_interior, self.n_fine_interior, [self.fine_d, fs, self.fine_interior_ids, f_pop[fsrc], f_pop[fdst]])
+                    _timed("flow_fine_boundary", flow_boundary, self.n_fine_boundary, [self.fine_d, fg_dev, db, fs, self.fine_boundary_ids, self.fine_gusts[0], 2 * step + fsub, f_pop[fsrc], f_pop[fdst], f_vel[fsrc]], block[flow_boundary])
+                _timed("fine_to_coarse", fine_to_coarse, self.n_restrict_coarse, [self.d, self.fine_d, fg_dev, ox, oy, oz, self.restrict_coarse_ids, f_pop[0], f_vel[0], fs.density, amb_k, pop[dst], vel[dst], rhos[dst]])
+            s.density, fs.velocity = rhos[0], f_vel[0]
         elif not self.thermal_active:
             for step in range(self.steps):
                 src, dst = step % 2, 1 - (step % 2)
                 s.velocity = vel[dst]
                 t0 = time.perf_counter()
-                if self.n_interior > 0:
-                    wp.launch(flow_interior, self.n_interior, [self.d, s, self.interior_ids, pop[src], pop[dst]],
-                              device="cuda:0", block_dim=256)
-                if self.n_boundary > 0:
-                    wp.launch(flow_boundary, self.n_boundary, [self.d, g, db, s, self.boundary_ids, self.gusts[0], step, pop[src], pop[dst], vel[src]],
-                              device="cuda:0", block_dim=block[flow_boundary])
-                wp.synchronize()
-                totals["flow"] += time.perf_counter() - t0
-                counts["flow"] += 1
+                if self.n_interior > 0: wp.launch(flow_interior, self.n_interior, [self.d, s, self.interior_ids, pop[src], pop[dst]], device="cuda:0", block_dim=256)
+                if self.n_boundary > 0: wp.launch(flow_boundary, self.n_boundary, [self.d, g, db, s, self.boundary_ids, self.gusts[0], step, pop[src], pop[dst], vel[src]], device="cuda:0", block_dim=block[flow_boundary])
+                wp.synchronize(); totals["flow"] += time.perf_counter() - t0; counts["flow"] += 1
         else:
-            t0 = time.perf_counter()
-            wp.launch(temperatures, n, [g, db, s], device="cuda:0", block_dim=block[temperatures])
-            wp.synchronize()
-            totals["temperatures"] += time.perf_counter() - t0
-            counts["temperatures"] += 1
+            _timed("temperatures", temperatures, n, [g, db, s], block[temperatures])
             step = 0
             while step < self.steps:
                 s.velocity, s.gas = vel[step % 2], gas[step % 2]
-                t0 = time.perf_counter()
-                wp.launch(radiate, n, [self.d, g, db, s], device="cuda:0", block_dim=block[radiate])
-                wp.synchronize()
-                totals["radiate"] += time.perf_counter() - t0
-                counts["radiate"] += 1
+                _timed("radiate", radiate, n, [self.d, g, db, s], block[radiate])
                 end = min(self.steps, step + SUBSTEPS_PER_BATCH)
                 while step < end:
                     src, dst = step % 2, 1 - (step % 2)
                     s.velocity, s.gas = vel[dst], gas[src]
                     t0 = time.perf_counter()
-                    if self.n_interior > 0:
-                        wp.launch(flow_interior, self.n_interior, [self.d, s, self.interior_ids, pop[src], pop[dst]],
-                                  device="cuda:0", block_dim=256)
-                    if self.n_boundary > 0:
-                        wp.launch(flow_boundary, self.n_boundary, [self.d, g, db, s, self.boundary_ids, self.gusts[0], step, pop[src], pop[dst], vel[src]],
-                                  device="cuda:0", block_dim=block[flow_boundary])
-                    wp.synchronize()
-                    totals["flow"] += time.perf_counter() - t0
-                    counts["flow"] += 1
-
+                    if self.n_interior > 0: wp.launch(flow_interior, self.n_interior, [self.d, s, self.interior_ids, pop[src], pop[dst]], device="cuda:0", block_dim=256)
+                    if self.n_boundary > 0: wp.launch(flow_boundary, self.n_boundary, [self.d, g, db, s, self.boundary_ids, self.gusts[0], step, pop[src], pop[dst], vel[src]], device="cuda:0", block_dim=block[flow_boundary])
+                    wp.synchronize(); totals["flow"] += time.perf_counter() - t0; counts["flow"] += 1
                     if self.combustion_active:
-                        t0 = time.perf_counter()
-                        wp.launch(devolatilize, n, [self.d, g, db, s], device="cuda:0", block_dim=block[devolatilize])
-                        wp.synchronize()
-                        totals["devolatilize"] += time.perf_counter() - t0
-                        counts["devolatilize"] += 1
-
-                    t0 = time.perf_counter()
-                    wp.launch(exchange, n, [self.d, g, db, s, gas[dst]], device="cuda:0", block_dim=block[exchange])
-                    wp.synchronize()
-                    totals["exchange"] += time.perf_counter() - t0
-                    counts["exchange"] += 1
-                    s.gas = gas[dst]
-                    step += 1
+                        _timed("devolatilize", devolatilize, n, [self.d, g, db, s], block[devolatilize])
+                    _timed("exchange", exchange, n, [self.d, g, db, s, gas[dst]], block[exchange])
+                    s.gas = gas[dst]; step += 1
         s.velocity, s.gas = vel[0], gas[0]
         ungraphed_tot_ms = sum(totals.values()) * 1000.0
-        kernels = {}
-        for k, sec in totals.items():
-            ms = sec * 1000.0
-            kernels[k] = {
+        kernels = {
+            k: {
                 "launches_per_frame": counts[k],
-                "ms_per_frame": round(ms, 3),
-                "us_per_launch": round((ms * 1000.0) / max(counts[k], 1), 1),
-                "pct_of_ungraphed_frame": round(100.0 * ms / max(ungraphed_tot_ms, 1e-9), 2),
+                "ms_per_frame": round(sec * 1000.0, 3),
+                "us_per_launch": round((sec * 1e6) / max(counts[k], 1), 1),
+                "pct_of_ungraphed_frame": round(100.0 * sec * 1000.0 / max(ungraphed_tot_ms, 1e-9), 2),
             }
+            for k, sec in totals.items()
+        }
         flow_us = kernels["flow"]["us_per_launch"]
-        # FP16 deviation SoA: 19*2B read + 19*2B write + velocity/porosity/density/temp (~28B) = 104 B/active cell
         flow_gb_s = round((self.n_active * 104.0) / max(flow_us * 1e-6, 1e-9) / 1e9, 2) if flow_us > 0 else 0.0
         return {
             "graphed_frame_ms": round(graphed_frame_ms, 3),

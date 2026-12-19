@@ -5,6 +5,7 @@
     "latent": 2256400.0,
     "gas_exchange": 1800.0,
     "quench": 12000.0,
+    "compress": 0.35,
     "color": [0.08, 0.32, 0.58]
   },
   "structural": {
@@ -31,5 +32,15 @@
       "emissivity": 0.96,
       "finish": "fluid"
     }
-  ]
+  ],
+  "visuals": {
+    "water_wet": 0.04,
+    "water_gain": 4.2,
+    "water_amount": 18.0,
+    "water_alpha": 0.62,
+    "fog_interval_s": 0.55,
+    "line_interval_s": 0.55,
+    "tick_budget_s": 0.40,
+    "session_budget_s": 1.20
+  }
 }

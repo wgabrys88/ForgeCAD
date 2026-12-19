@@ -80,7 +80,6 @@ class Application:
         self.publishing, self.dirty = False, set()
         self.home = None
         self.moved = False
-        self.events = None
         self.physics_key = None
         self.wind = self.initial_wind()
         self.ambient = w["ambient_c"]
@@ -155,7 +154,6 @@ class Application:
         wp.load_module(module=sys.modules["view"], device=self.solver.device)
         self.grid = self.solver.grid
         self.last = min(1_000_000, self.args.stop_at)
-        self.events = [wp.Event(enable_timing=False), wp.Event(enable_timing=False)] if self.last > 0 else None
         self.phase = "Running"
         self.view.running_orbit = bool(self.view.orbit)
         self.clock = self.view.last = perf_counter()
@@ -174,7 +172,6 @@ class Application:
         self.phase = "Ready"
         self.frame = self.substeps = 0
         self.solver = self.last_data = None
-        self.events = None
         self.dirty.clear()
         self.physics_key = None
         self.moved = False
@@ -222,6 +219,52 @@ class Application:
         if moved:
             bpy.context.view_layer.update()
 
+    def hold_supported(self, motion):
+        vel, omega, com = (np.array(a, copy=True) for a in motion)
+        g = self.solver.grid
+        floor = 0.0 if self.cfg["world"]["ground"]["enabled"] else float(g.lo[2])
+        for k, ob in enumerate(self.solver.bodies):
+            if not self.solver.dynamic[k]:
+                continue
+            low = float(evaluated(ob)[0][:, 2].min())
+            if low <= floor + 0.6 * g.h and vel[k][2] < 0.0:
+                vel[k][2] = 0.0
+                if abs(vel[k][0]) < 1e-4 and abs(vel[k][1]) < 1e-4:
+                    vel[k] = 0.0
+                    omega[k] = 0.0
+        self.solver.vel.assign(vel.astype(np.float32))
+        self.solver.omega.assign(omega.astype(np.float32))
+        return vel, omega, com
+
+    def resolve_contact(self, motion, prior):
+        vel, omega, com = (np.array(a, copy=True) for a in motion)
+        g = self.solver.grid
+        floor = 0.0 if self.cfg["world"]["ground"]["enabled"] else float(g.lo[2])
+        touched = False
+        for k, ob in enumerate(self.solver.bodies):
+            if not self.solver.dynamic[k]:
+                continue
+            verts = evaluated(ob)[0]
+            low = float(verts[:, 2].min())
+            if low < floor:
+                ob.matrix_world.translation.z += floor - low
+                vel[k][2] = max(float(vel[k][2]), 0.0)
+                touched = True
+                verts = evaluated(ob)[0]
+            inside = np.all((verts >= g.lo) & (verts <= g.high), axis=1)
+            ids = g.indices(np.clip(verts, g.lo, g.high - 1.0e-6))
+            static = (g.owner[ids] >= 0) & (g.owner[ids] != k) & (g.p[ids] < 1.0)
+            blocked = (not np.all(inside)) or np.any(static)
+            if blocked:
+                ob.matrix_world = prior[k]
+                vel[k] = 0.0
+                omega[k] = 0.0
+                touched = True
+        self.solver.vel.assign(vel.astype(np.float32))
+        self.solver.omega.assign(omega.astype(np.float32))
+        if touched:
+            bpy.context.view_layer.update()
+
     def check_dirty(self):
         current = [signature(ob) for ob in self.view.bodies]
         self.dirty.update(i for i, (a, b) in enumerate(zip(current, self.transforms)) if a != b)
@@ -246,9 +289,10 @@ class Application:
         try:
             fog_due, line_due = self.view.due(self.solver, self.ui, force)
             if force or line_due:
-                self.last_data = self.solver.snapshot(self.frame)
+                self.last_data = self.solver.snapshot(self.frame, force)
             self.view.present(self.solver, self.last_data, self.frame, self.ui, fog_due, line_due, force)
-            bpy.context.view_layer.update()
+            if fog_due or line_due or force:
+                bpy.context.view_layer.update()
         finally:
             self.publishing = False
 
@@ -266,27 +310,23 @@ class Application:
         if self.solver and self.solver.fsi_on:
             motion = self.solver.rigid_step()
             if motion:
+                motion = self.hold_supported(motion)
+                prior = [ob.matrix_world.copy() for ob in self.solver.bodies]
                 self.apply_motion(motion)
+                self.resolve_contact(motion, prior)
         self.check_dirty()
         start = perf_counter()
         target = self.last
         if self.solver.fsi_on or self.moved:
             target = min(target, self.frame + 1)
-        end = start + (1.0 if bpy.app.background else 0.035)
-        slot = None
+        end = start + (1.0 if bpy.app.background else float(self.view.vis["tick_budget_s"]))
         ran = 0
         while self.frame < target:
             self.step_once()
             ran += 1
-            if self.events:
-                slot = ran % 2
-                wp.record_event(self.events[slot])
-                if ran > 1:
-                    wp.synchronize_event(self.events[1 - slot])
+            wp.synchronize_device(self.solver.device)
             if perf_counter() >= end:
                 break
-        if self.events and slot is not None:
-            wp.synchronize_event(self.events[slot])
         if self.moved:
             for grid in self.solver.levels:
                 grid.d.wall.zero_()
@@ -308,7 +348,7 @@ class Application:
             for k, ob in enumerate(self.view.bodies):
                 values = self.last_data["surface"][self.grid.owner == k]
                 if values.size:
-                    print(f"{ob['body']} mean {values.mean() - 273.15:.2f} max {values.max() - 273.15:.1f} C", flush=True)
+                    print(f"{ob['body']} mean {values.mean() - 273.15:.2f} min {values.min() - 273.15:.1f} max {values.max() - 273.15:.1f} C", flush=True)
         elapsed = perf_counter() - self.clock
         self.phase = "Finished"
         print(f"Frames {self.frame}\nState stayed finite\nElapsed {elapsed:.3f} s", flush=True)
@@ -427,7 +467,11 @@ class Session:
                     view.volume.flush()
                     view.area.tag_redraw()
             if app.phase == "Running":
-                app.tick()
+                end = perf_counter() + float(app.view.vis["session_budget_s"])
+                while app.phase == "Running":
+                    app.tick()
+                    if app.phase != "Running" or perf_counter() >= end:
+                        break
             elif app.phase == "Paused":
                 app.tick()
             if app.phase == "Finished":
@@ -436,7 +480,7 @@ class Session:
                 return None
             if bpy.app.background and app.phase == "Ready":
                 return None
-            return 0.01 if app.phase == "Running" else 0.033
+            return 0.0 if app.phase == "Running" else 0.033
         except Exception:
             raise
 

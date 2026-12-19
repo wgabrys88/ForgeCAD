@@ -101,7 +101,11 @@ class Fog:
     floor: wp.vec2
     liquid: int
     phi: wp.array(dtype=float)
+    phi_fine: wp.array(dtype=float)
     water_rgb: wp.vec3
+    water_wet: float
+    water_gain: float
+    water_amount: float
 
 
 @wp.func
@@ -159,14 +163,16 @@ def fill_fog(c: Level, a: State, f: Level, b: State, fog: Fog, src: wp.array(dty
     color += wp.vec3(1.0, 0.55, 0.18) * warmth
     amount = spent + vapor + fuel + warmth + plume
     if fog.liquid != 0:
-        wet = scalar(c.box, x, fog.phi)
-        if wet > 0.02:
-            color += fog.water_rgb * (6.0 * wet)
-            amount += 7.0 * wet
+        wet = scalar(f.box, x, fog.phi_fine) if fine else scalar(c.box, x, fog.phi)
+        if wet > fog.water_wet:
+            color = fog.water_rgb * (fog.water_gain * (1.0 + wet))
+            amount = wp.max(amount, fog.water_amount * wet)
     fog.mist[i] = pack(color, amount)
     fog.glow[i] = ramp(h, fog.heat, fog.colors) * (45.0 * hot * hot) + wp.vec3(1.0, 0.76, 0.28) * (28.0 * fire)
-    if fog.liquid != 0 and amount > vapor + 1.0:
-        fog.glow[i] += fog.water_rgb * 0.35
+    if fog.liquid != 0:
+        wet = scalar(f.box, x, fog.phi_fine) if fine else scalar(c.box, x, fog.phi)
+        if wet > fog.water_wet:
+            fog.glow[i] = fog.water_rgb * (0.35 + 0.85 * wet)
     emitter = wp.max(jet, wp.max(draft, fire))
     if wp.dot(fog.wind, fog.wind) > 0.0:
         width = fog.width
@@ -465,7 +471,10 @@ class Volume:
         fog.emit, fog.velocity = wp.empty(n, dtype=float), wp.empty(n, dtype=wp.vec3)
         fog.mist, fog.glow = wp.empty(n, dtype=wp.vec4), wp.empty(n, dtype=wp.vec3)
         self.one = wp.zeros(1, dtype=float)
-        fog.liquid, fog.phi, fog.water_rgb = 0, self.one, wp.vec3(0.08, 0.32, 0.58)
+        fog.liquid, fog.phi, fog.phi_fine, fog.water_rgb = 0, self.one, self.one, wp.vec3(0.08, 0.32, 0.58)
+        fog.water_wet = float(self.vis["water_wet"])
+        fog.water_gain = float(self.vis["water_gain"])
+        fog.water_amount = float(self.vis["water_amount"])
         self.src, self.tmp = wp.zeros(n, dtype=float), wp.empty(n, dtype=float)
         self.out = [wp.zeros(math.prod(self.shape), dtype=t) for t in (float, wp.vec3, wp.vec3)]
         self.location = c.lo + (0.5 - self.pad) * fog.box.h
@@ -525,6 +534,8 @@ class Volume:
         fog.rgb, fog.opacity = wp.vec3(*rgb), opacity if smoke else 0.0
         fog.liquid = int(solver.water_on)
         fog.phi = solver.grid.phi[solver.slot] if solver.water_on else self.one
+        fine = solver.levels[-1]
+        fog.phi_fine = fine.phi[0 if fine.fine else solver.slot] if solver.water_on else self.one
         fog.water_rgb = wp.vec3(*solver.water_rgb)
         wp.launch(fill_fog, self.n, [*layers(solver), fog, self.src])
         if smoke and frame != self.last:
@@ -655,11 +666,72 @@ class Lines:
         self.obj.hide_render = self.obj.hide_viewport = False
 
 
+class Pool:
+    def __init__(self, solver, vis):
+        self.vis = vis
+        self.obj = None
+        mat, tree = material("Water pool")
+        color = (*solver.water_rgb, 1.0)
+        shader = node(tree, "BsdfPrincipled", Base_Color=color, Roughness=0.04, Alpha=float(vis["water_alpha"]))
+        mat.surface_render_method = "BLENDED"
+        node(tree, "OutputMaterial", Surface=shader.outputs[0])
+        self.mat = mat
+
+    def update(self, solver):
+        g = solver.levels[-1]
+        phi = g.phi[0 if g.fine else solver.slot].numpy().reshape(g.vol)
+        wet = phi > float(self.vis["water_wet"])
+        verts, faces = [], []
+        corners = (
+            ((0, 0, 1), ((0, 0, 1), (1, 0, 1), (1, 1, 1), (0, 1, 1))),
+            ((0, 0, -1), ((0, 0, 0), (0, 1, 0), (1, 1, 0), (1, 0, 0))),
+            ((1, 0, 0), ((1, 0, 0), (1, 1, 0), (1, 1, 1), (1, 0, 1))),
+            ((-1, 0, 0), ((0, 0, 0), (0, 0, 1), (0, 1, 1), (0, 1, 0))),
+            ((0, 1, 0), ((0, 1, 0), (0, 1, 1), (1, 1, 1), (1, 1, 0))),
+            ((0, -1, 0), ((0, 0, 0), (1, 0, 0), (1, 0, 1), (0, 0, 1))),
+        )
+        nz, ny, nx = g.vol
+        for (dx, dy, dz), quad in corners:
+            exposed = wet.copy()
+            src = [slice(None), slice(None), slice(None)]
+            dst = [slice(None), slice(None), slice(None)]
+            axis = 2 if dz else 1 if dy else 0
+            step = dz or dy or dx
+            if step > 0:
+                src[axis] = slice(0, -1)
+                dst[axis] = slice(1, None)
+            else:
+                src[axis] = slice(1, None)
+                dst[axis] = slice(0, -1)
+            exposed[tuple(src)] &= ~wet[tuple(dst)]
+            ids = np.argwhere(exposed)
+            if len(ids):
+                origin = g.lo + ids[:, ::-1].astype(np.float32) * g.h
+                block = origin[:, None, :] + np.asarray(quad, np.float32) * g.h
+                base = len(verts)
+                verts.extend(block.reshape(-1, 3).tolist())
+                faces.extend((np.arange(4 * len(ids)).reshape(-1, 4) + base).tolist())
+        if not faces:
+            if self.obj:
+                self.obj.hide_viewport = self.obj.hide_render = True
+            return
+        if self.obj is None:
+            self.obj = mesh_object("Water pool", verts, faces)
+            self.obj.data.materials.append(self.mat)
+            self.obj.hide_select = True
+        else:
+            mesh = self.obj.data
+            mesh.clear_geometry()
+            mesh.from_pydata(verts, [], faces)
+            mesh.update()
+        self.obj.hide_viewport = self.obj.hide_render = False
+
+
 class View:
     def __init__(self, args, cfg, bodies, bounds, ground):
         self.args, self.vis, self.bodies, self.bounds = args, cfg["visuals"], bodies, bounds
-        self.volume = self.lines = self.area = self.camera = None
-        self.samples, self.revision = [], -1
+        self.volume = self.lines = self.pool = self.area = self.camera = None
+        self.samples, self.revision, self._fea = [], -1, None
         self.ground = ground
         self.orbit = cfg["world"]["orbit_deg_s"] if args.orbit is None else args.orbit
         self.running_orbit = bool(self.orbit)
@@ -693,7 +765,7 @@ class View:
 
     def rotate(self, dt=None):
         now = perf_counter()
-        elapsed = min(2.0, now - self.last) if dt is None else dt
+        elapsed = now - self.last if dt is None else dt
         self.last = now
         if self.area and abs(self.rotation.dot(self.region.view_rotation)) < 0.99999:
             self.running_orbit = False
@@ -707,8 +779,8 @@ class View:
     def due(self, solver, ui, force):
         now = perf_counter()
         want = ui.smoke or solver.thermal or solver.water_on or solver.grid.d.species
-        fog = want and (force or self.fog_at == 0.0 or now - self.fog_at >= 0.12)
-        lines = ui.lines and (force or self.line_at == 0.0 or now - self.line_at >= 0.25)
+        fog = want and (force or self.fog_at == 0.0 or now - self.fog_at >= float(self.vis["fog_interval_s"]))
+        lines = ui.lines and (force or self.line_at == 0.0 or now - self.line_at >= float(self.vis["line_interval_s"]))
         return fog, lines
 
     def surfaces(self, solver):
@@ -769,7 +841,7 @@ class View:
             mesh.update()
 
     def fea_factor(self, value):
-        if value == getattr(self, "_fea", None):
+        if value == self._fea:
             return
         self._fea = value
         for mat in bpy.data.materials:
@@ -781,13 +853,13 @@ class View:
                 mix.inputs[0].default_value = value
 
     def present(self, solver, data, frame, ui, fog_due, line_due, wait=False):
-        if fog_due or ui.fea:
+        if fog_due or (ui.fea and wait):
             self.surfaces(solver)
-        if ui.fea:
+        if ui.fea and (fog_due or wait):
             solver.solve_fea()
             self.overlay(solver)
             self.fea_factor(1.0)
-        else:
+        elif not ui.fea:
             self.fea_factor(0.0)
         want = ui.smoke or solver.thermal or solver.water_on or solver.grid.d.species
         if want:
@@ -798,6 +870,12 @@ class View:
                     self.volume.flush()
                 self.volume.update(solver, self.bounds, frame, ui.smoke, ui.rgb, ui.opacity)
                 self.fog_at = perf_counter()
+            if solver.water_on and fog_due:
+                if self.pool is None:
+                    self.pool = Pool(solver, self.vis)
+                self.pool.update(solver)
+            elif self.pool and self.pool.obj:
+                self.pool.obj.hide_viewport = self.pool.obj.hide_render = True
         elif self.volume and self.volume.obj:
             self.volume.obj.hide_viewport = self.volume.obj.hide_render = True
         if ui.lines and data is not None and line_due:
@@ -807,7 +885,7 @@ class View:
             self.line_at = perf_counter()
         elif self.lines and self.lines.obj and not ui.lines:
             self.lines.obj.hide_viewport = self.lines.obj.hide_render = True
-        if self.area:
+        if self.area and (fog_due or line_due or wait):
             self.area.tag_redraw()
 
     def shot(self, path):

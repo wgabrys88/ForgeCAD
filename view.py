@@ -10,8 +10,7 @@ import bpy
 import numpy as np
 import warp as wp
 from mathutils import Euler, Quaternion, Vector
-from lattice import (Box, CORNERS, FACES, FPS, K, OXYGEN, Level, State, center, corner_weight,
-                     inside, linear, pack, velocity, xyz)
+from physics import CORNERS, FACES, FPS, K, OXYGEN, Box, Level, State, center, corner_weight, inside, linear, pack, velocity, xyz
 
 wp.set_module_options({"enable_backward": False})
 
@@ -39,9 +38,7 @@ def stencil(b: Box, x: wp.vec3):
 @wp.func
 def sample_velocity(d: Level, a: State, x: wp.vec3):
     p = cell(d.box, x)
-    if not inside(p, d.box.n):
-        return wp.vec3(0.0)
-    if d.porosity[linear(p, d.box.n)] == 0.0:
+    if not inside(p, d.box.n) or d.porosity[linear(p, d.box.n)] == 0.0:
         return wp.vec3(0.0)
     base, frac = stencil(d.box, x)
     u = wp.vec3(0.0)
@@ -74,6 +71,18 @@ def ramp(value: float, stops: wp.array(dtype=float), colors: wp.array(dtype=wp.v
     return colors[n - 1]
 
 
+@wp.func
+def scalar(b: Box, x: wp.vec3, values: wp.array(dtype=float)):
+    if not inside(cell(b, x), b.n):
+        return 0.0
+    base, frac = stencil(b, x)
+    value = float(0.0)
+    for k in range(8):
+        delta = wp.static(CORNERS[k])
+        value += corner_weight(frac, delta) * values[base + linear(delta, b.n)]
+    return value
+
+
 @wp.struct
 class Fog:
     box: Box
@@ -90,6 +99,13 @@ class Fog:
     opacity: float
     rgb: wp.vec3
     floor: wp.vec2
+    liquid: int
+    phi: wp.array(dtype=float)
+    phi_fine: wp.array(dtype=float)
+    water_rgb: wp.vec3
+    water_wet: float
+    water_gain: float
+    water_amount: float
 
 
 @wp.func
@@ -145,8 +161,18 @@ def fill_fog(c: Level, a: State, f: Level, b: State, fog: Fog, src: wp.array(dty
     color = wp.vec3(0.09, 0.09, 0.1) * spent + wp.vec3(0.92, 0.94, 0.96) * vapor
     color += wp.vec3(0.26, 0.20, 0.14) * fuel + wp.vec3(0.12, 0.92, 0.52) * plume
     color += wp.vec3(1.0, 0.55, 0.18) * warmth
-    fog.mist[i] = pack(color, spent + vapor + fuel + warmth + plume)
+    amount = spent + vapor + fuel + warmth + plume
+    if fog.liquid != 0:
+        wet = scalar(f.box, x, fog.phi_fine) if fine else scalar(c.box, x, fog.phi)
+        if wet > fog.water_wet:
+            color = fog.water_rgb * (fog.water_gain * (1.0 + wet))
+            amount = wp.max(amount, fog.water_amount * wet)
+    fog.mist[i] = pack(color, amount)
     fog.glow[i] = ramp(h, fog.heat, fog.colors) * (45.0 * hot * hot) + wp.vec3(1.0, 0.76, 0.28) * (28.0 * fire)
+    if fog.liquid != 0:
+        wet = scalar(f.box, x, fog.phi_fine) if fine else scalar(c.box, x, fog.phi)
+        if wet > fog.water_wet:
+            fog.glow[i] = fog.water_rgb * (0.35 + 0.85 * wet)
     emitter = wp.max(jet, wp.max(draft, fire))
     if wp.dot(fog.wind, fog.wind) > 0.0:
         width = fog.width
@@ -156,18 +182,6 @@ def fill_fog(c: Level, a: State, f: Level, b: State, fog: Fog, src: wp.array(dty
         emitter = wp.max(emitter, wp.exp(-0.5 * dist * dist) * lateral * height)
     fog.emit[i] = emitter
     src[i] = wp.max(src[i], emitter)
-
-
-@wp.func
-def scalar(b: Box, x: wp.vec3, values: wp.array(dtype=float)):
-    if not inside(cell(b, x), b.n):
-        return 0.0
-    base, frac = stencil(b, x)
-    value = float(0.0)
-    for k in range(8):
-        delta = wp.static(CORNERS[k])
-        value += corner_weight(frac, delta) * values[base + linear(delta, b.n)]
-    return value
 
 
 @wp.kernel
@@ -351,56 +365,39 @@ def add_glow(m, emissivity, vis):
     tree.links.new(node(tree, "AddShader", prior, light.outputs[0]).outputs[0], surface)
 
 
-def surface(m, vis, radius=0.):
+def attach_fea(mat):
+    tree = mat.node_tree
+    if not tree or tree.nodes.get("FeaMix"):
+        return
+    principled = next((n for n in tree.nodes if n.type == "BSDF_PRINCIPLED"), None)
+    if principled is None:
+        return
+    sock = principled.inputs["Base Color"]
+    src = sock.links[0].from_socket if sock.links else tuple(sock.default_value)
+    mix = node(tree, "MixRGB", 0.0, src, attribute(tree, "fea"))
+    mix.name = "FeaMix"
+    tree.links.new(mix.outputs[0], sock)
+
+
+def surface(m, vis, radius=0.0):
     mat, tree = material(m["name"])
-    finish = m.get("finish", "grain")
-    xyz = node(tree, "TexCoord").outputs["Object"]
-    color, normal = (*m["color"], 1.), None
+    color = (*m["color"], 1.0)
+    if m.get("finish") == "fluid":
+        shader = node(tree, "BsdfPrincipled", Base_Color=color, Roughness=m.get("roughness", 0.05), Alpha=0.22)
+        mat.surface_render_method = "BLENDED"
+        node(tree, "OutputMaterial", Surface=shader.outputs[0])
+        return mat
+    shader = node(tree, "BsdfPrincipled", Base_Color=color, Roughness=m["roughness"], Metallic=m.get("metallic", 0.0))
     if radius:
-        gr = vis["ground"]
-        grid = node(tree, "TexBrick", Vector=xyz, Scale=1., Color1=(*gr["base"], 1.), Color2=(*gr["base"], 1.),
-                    Mortar=(*gr["grid"], 1.), Mortar_Size=gr["line_m"], Brick_Width=gr["cell_m"], Row_Height=gr["cell_m"])
-        grid.offset = 0.
-        color = grid.outputs["Color"]
-    elif finish == "coursed":
-        geom = node(tree, "NewGeometry")
-        parts = node(tree, "SeparateXYZ", xyz)
-        axes = node(tree, "SeparateXYZ", geom.outputs["Normal"])
-        mask = node(tree, "Math", axes.outputs["Z"], vis["roof_normal_z"])
-        mask.operation = "GREATER_THAN"
-        lateral = node(tree, "Math", axes.outputs[0])
-        lateral.operation = "ABSOLUTE"
-        along = node(tree, "MixRGB", lateral.outputs[0], parts.outputs[0], parts.outputs[1])
-        wall = node(tree, "CombineXYZ", along.outputs[0], parts.outputs[2])
-        finishes = []
-        for key, coord in (("brick", wall.outputs[0]), ("tile", xyz)):
-            spec = vis[key]
-            base = np.asarray(spec.get("color", m["color"]))
-            tex = node(tree, "TexBrick", Vector=coord, Scale=spec["scale"], Mortar=(*vis["mortar_color"], 1.),
-                       Mortar_Size=spec["mortar"], Mortar_Smooth=vis["brick"]["mortar_smooth"],
-                       Brick_Width=spec["width"], Row_Height=spec["row"],
-                       Color1=(*base * spec["light_gain"], 1.), Color2=(*base * spec["dark_gain"], 1.))
-            bump = node(tree, "Bump", Strength=spec["bump"], Distance=vis["brick"]["bump_m"], Height=tex.outputs["Fac"])
-            finishes.append((tex.outputs["Color"], bump.outputs[0]))
-        color, normal = [node(tree, "MixRGB", mask.outputs[0], x, y).outputs[0] for x, y in zip(*finishes)]
-    elif finish != "metal":
-        grain = vis["grain"]
-        size = m.get("grain_mm", 4.)
-        noise = node(tree, "TexNoise", Vector=xyz, Scale=1000. / size, Detail=grain["detail"], Roughness=grain["noise_roughness"])
-        tone = node(tree, "ValToRGB", noise.outputs["Fac"])
-        for mark, pos, gain in zip(tone.color_ramp.elements, grain["stops"], grain["gains"]):
-            mark.position, mark.color = pos, (*np.clip(np.array(m["color"]) * gain, 0, 1), 1.)
-        color = tone.outputs[0]
-        normal = node(tree, "Bump", Strength=grain["bump"], Distance=size * grain["relief"], Height=noise.outputs["Fac"]).outputs[0]
-    shader = node(tree, "BsdfPrincipled", Base_Color=color, Normal=normal, Roughness=m["roughness"], Metallic=m.get("metallic", 0.))
-    if radius:
-        dist = node(tree, "VectorMath", xyz)
+        dist = node(tree, "VectorMath", node(tree, "TexCoord").outputs["Object"])
         dist.operation = "LENGTH"
-        fade = node(tree, "MapRange", Value=dist.outputs["Value"], From_Min=radius * .55, From_Max=radius, To_Min=1., To_Max=0.)
+        fade = node(tree, "MapRange", Value=dist.outputs["Value"], From_Min=radius * 0.55, From_Max=radius, To_Min=1.0, To_Max=0.0)
         tree.links.new(fade.outputs[0], shader.inputs["Alpha"])
         mat.surface_render_method = "BLENDED"
     node(tree, "OutputMaterial", Surface=shader.outputs[0])
-    add_glow(mat, m.get("emissivity", .9), vis)
+    add_glow(mat, m.get("emissivity", 0.9), vis)
+    if not radius:
+        attach_fea(mat)
     return mat
 
 
@@ -410,8 +407,12 @@ def light_scene(w):
     scene.view_settings.view_transform = "AgX"
     scene.view_settings.look = "AgX - Punchy"
     ee = scene.eevee
-    ee.use_taa_reprojection, ee.use_volumetric_shadows = False, True
-    ee.volumetric_tile_size, ee.volumetric_samples, ee.volumetric_end = "2", 128, 80.
+    ee.use_taa_reprojection = False
+    ee.use_volumetric_shadows = True
+    ee.volumetric_tile_size = "4"
+    ee.volumetric_samples = 48
+    ee.volumetric_end = 80.0
+    ee.use_raytracing = False
     if not scene.world:
         scene.world = bpy.data.worlds.new("Sky")
     scene.world.use_nodes = True
@@ -423,14 +424,14 @@ def light_scene(w):
     sky.sun_elevation, sky.sun_rotation, sky.sun_disc = math.radians(alt), math.radians(az), False
     sky_light = node(tree, "Background", sky.outputs[0], w["sky_light"])
     z = node(tree, "SeparateXYZ", node(tree, "NewGeometry").outputs["Incoming"]).outputs["Z"]
-    elevation = node(tree, "MapRange", Value=z, From_Min=-.55, From_Max=.25)
-    gradient = node(tree, "MixRGB", elevation.outputs[0], (.34, .43, .56, 1.), (.13, .15, .19, 1.))
+    elevation = node(tree, "MapRange", Value=z, From_Min=-0.55, From_Max=0.25)
+    gradient = node(tree, "MixRGB", elevation.outputs[0], (0.34, 0.43, 0.56, 1.0), (0.13, 0.15, 0.19, 1.0))
     background = node(tree, "Background", gradient.outputs[0])
     mix = node(tree, "MixShader", node(tree, "LightPath").outputs["Is Camera Ray"], sky_light.outputs[0], background.outputs[0])
     node(tree, "OutputWorld", Surface=mix.outputs[0])
     sun = link("Sun", bpy.data.lights.new("Sun", "SUN"))
     sun.data.energy = power
-    sun.rotation_euler = (math.radians(90 - alt), 0., math.radians(az))
+    sun.rotation_euler = (math.radians(90 - alt), 0.0, math.radians(az))
 
 
 def layers(solver):
@@ -441,7 +442,7 @@ def layers(solver):
 def basis(wind, bounds):
     speed = np.linalg.norm(wind)
     along = wind / speed if speed else np.zeros(3)
-    across = np.array([-along[1], along[0], 0.])
+    across = np.array([-along[1], along[0], 0.0])
     corners = np.array(list(product(*zip(*bounds))))
     return along, across, corners @ along, corners @ across
 
@@ -454,8 +455,6 @@ class Volume:
         self.writer = ThreadPoolExecutor(max_workers=1)
         self.job = self.obj = None
         self.paths, self.serial, self.last = [], 0, 0
-        self.timings = solver.timings
-        self.bytes = []
         bpy.context.preferences.system.memory_cache_limit = int(vis["air_cache_mb"])
         c = solver.grid
         factor = max(1, min(round(1000 * c.h / vis["air_voxel_mm"]), int((2_400_000 / c.count) ** (1 / 3))))
@@ -471,9 +470,14 @@ class Volume:
         fog.floor = wp.vec2(vis["tracer_floor"], vis["air_floor"])
         fog.emit, fog.velocity = wp.empty(n, dtype=float), wp.empty(n, dtype=wp.vec3)
         fog.mist, fog.glow = wp.empty(n, dtype=wp.vec4), wp.empty(n, dtype=wp.vec3)
+        self.one = wp.zeros(1, dtype=float)
+        fog.liquid, fog.phi, fog.phi_fine, fog.water_rgb = 0, self.one, self.one, wp.vec3(0.08, 0.32, 0.58)
+        fog.water_wet = float(self.vis["water_wet"])
+        fog.water_gain = float(self.vis["water_gain"])
+        fog.water_amount = float(self.vis["water_amount"])
         self.src, self.tmp = wp.zeros(n, dtype=float), wp.empty(n, dtype=float)
         self.out = [wp.zeros(math.prod(self.shape), dtype=t) for t in (float, wp.vec3, wp.vec3)]
-        self.location = c.lo + (.5 - self.pad) * fog.box.h
+        self.location = c.lo + (0.5 - self.pad) * fog.box.h
         atexit.register(self.close)
 
     def write(self, path, arrays, h):
@@ -493,12 +497,10 @@ class Volume:
             return
         path, elapsed = self.job.result()
         self.job = None
-        self.timings["vdb_build_write_disk"].append(elapsed)
-        self.bytes.append(path.stat().st_size)
         if self.obj is None:
             mat, tree = material("Air volume")
-            shader = node(tree, "VolumePrincipled", Anisotropy=.3, Density=attribute(tree, "density", "Fac"),
-                          Color=attribute(tree, "color"), Emission_Strength=1., Emission_Color=attribute(tree, "glow"))
+            shader = node(tree, "VolumePrincipled", Anisotropy=0.3, Density=attribute(tree, "density", "Fac"),
+                          Color=attribute(tree, "color"), Emission_Strength=1.0, Emission_Color=attribute(tree, "glow"))
             node(tree, "OutputMaterial", Volume=shader.outputs[0])
             data = bpy.data.volumes.new("Air")
             data.materials.append(mat)
@@ -521,36 +523,39 @@ class Volume:
         self.folder.cleanup()
 
     def update(self, solver, bounds, frame, smoke, rgb, opacity):
+        if self.job is not None and not self.job.done():
+            return
         self.flush()
-        start = perf_counter()
         fog = self.fog
         h = fog.box.h
         wind, transverse, u, v = basis(solver.wind, bounds)
         fog.wind, fog.transverse = wp.vec3(*wind), wp.vec3(*transverse)
-        fog.width = wp.vec4(u.min() - max(.25, 3 * h), v.mean(), max(.22, np.ptp(v) * .75), max(.22, bounds[1][2] * 1.25))
-        fog.rgb, fog.opacity = wp.vec3(*rgb), opacity if smoke else 0.
+        fog.width = wp.vec4(u.min() - max(0.25, 3 * h), v.mean(), max(0.22, np.ptp(v) * 0.75), max(0.22, bounds[1][2] * 1.25))
+        fog.rgb, fog.opacity = wp.vec3(*rgb), opacity if smoke else 0.0
+        fog.liquid = int(solver.water_on)
+        fog.phi = solver.grid.phi[solver.slot] if solver.water_on else self.one
+        fine = solver.levels[-1]
+        fog.phi_fine = fine.phi[0 if fine.fine else solver.slot] if solver.water_on else self.one
+        fog.water_rgb = wp.vec3(*solver.water_rgb)
         wp.launch(fill_fog, self.n, [*layers(solver), fog, self.src])
         if smoke and frame != self.last:
-            ref = max([.5, np.linalg.norm(solver.wind)] + [s.a for s in solver.sources if s.kind == "jet"])
+            ref = max([0.5, np.linalg.norm(solver.wind)] + [s.a for s in solver.sources if s.kind == "jet"])
             duration = (frame - self.last) / FPS if self.last else min(4.2, np.linalg.norm(solver.grid.high - solver.grid.lo) / ref)
-            steps = max(1, min(24 if self.last else 48, math.ceil(1.6 * ref * duration / h)))
+            limit = 8 if not bpy.app.background else 24
+            steps = max(1, min(limit, math.ceil(1.6 * ref * duration / h)))
             for _ in range(steps):
                 for correct in (0, 1):
                     wp.launch(advect, self.n, [fog, duration / steps, self.src, self.tmp, correct])
             self.last = frame
-            print(f"Wind smoke volume {1000*h:g} mm, {steps} tracer steps")
         wp.launch(compose, self.n, [fog, self.src, self.pad, int(self.vis["air_reach"]), *self.out])
         arrays = [self.out[0].numpy().reshape(self.shape)]
         if arrays[0].any():
-            arrays.extend(v.numpy().reshape(*self.shape, 3) for v in self.out[1:3 if solver.thermal else 2])
-            if not solver.device.is_cuda:
-                arrays = [v.copy() for v in arrays]
+            arrays.extend(v.numpy().reshape(*self.shape, 3) for v in self.out[1:3 if solver.thermal or solver.water_on else 2])
             self.serial += 1
             path = Path(self.folder.name) / f"{self.serial}.vdb"
             self.job = self.writer.submit(self.write, path, arrays, h)
         elif self.obj:
             self.obj.hide_render = self.obj.hide_viewport = True
-        self.timings["air_look_cpu"].append(perf_counter() - start)
 
 
 class Lines:
@@ -564,24 +569,24 @@ class Lines:
     def seeds(self, solver, data, bounds):
         c, f = solver.grid, solver.levels[-1]
         wind, transverse, u, v = basis(solver.wind, (c.lo, c.high))
+        calm = not np.any(wind)
         seeds = []
-        if np.any(wind):
+        if not calm:
             z0, z1 = bounds[0][2], bounds[1][2]
             width = np.ptp(v)
-            for z in np.linspace(z0 + .65 * c.h, min(z1 + .35 * max(z1 - z0, .3), c.high[2] - c.h), 5):
-                for offset in np.linspace(v.min() - .16 * width, v.max() + .16 * width, 25):
+            for z in np.linspace(z0 + 0.65 * c.h, min(z1 + 0.35 * max(z1 - z0, 0.3), c.high[2] - c.h), 5):
+                for offset in np.linspace(v.min() - 0.16 * width, v.max() + 0.16 * width, 25):
                     x = transverse * offset + wind * u.min() + [0, 0, z]
-                    # Intersect the inflow rake with the box along wind, including oblique inflow.
                     enter = max((side - x[k]) / wind[k] for k in range(2) if abs(wind[k]) > 1e-8
                                 for side in [c.lo[k] if wind[k] > 0 else c.high[k]])
                     x += (enter + c.h) * wind
-                    seeds.extend([(*x, 1.), (*x, -1.)])
+                    seeds.extend([(*x, 1.0), (*x, -1.0)])
         for s in solver.sources:
             if s.kind in ("jet", "outlet"):
-                for angle in np.linspace(0, 2 * math.pi, 16, endpoint=False):
-                    x = s.pos + s.rot @ np.array([.58 * s.size[0] * math.cos(angle), .58 * s.size[0] * math.sin(angle), .5 * f.h])
-                    seeds.append((*x, 1.))
-                seeds.append((*s.pos, 1.))
+                for angle in np.linspace(0, 2 * math.pi, 8 if calm else 16, endpoint=False):
+                    x = s.pos + s.rot @ np.array([0.58 * s.size[0] * math.cos(angle), 0.58 * s.size[0] * math.sin(angle), 0.5 * f.h])
+                    seeds.append((*x, 1.0))
+                seeds.append((*s.pos, 1.0))
         if self.revision != solver.revision:
             self.revision = solver.revision
             solid = (f.p == 0).reshape(f.vol)
@@ -591,24 +596,28 @@ class Lines:
                 back = np.flip(np.maximum.accumulate(np.flip(solid, axis), axis=axis), axis)
                 cavity |= front & back
             ids = np.flatnonzero(cavity & ~solid)
-            self.cavity = f.centers(ids[::max(1, math.ceil(len(ids) / 65))])
+            cap = 12 if calm else 65
+            self.cavity = f.centers(ids[::max(1, math.ceil(len(ids) / cap))]) if len(ids) else np.empty((0, 3), np.float32)
         local_seeds = [self.cavity]
-        if solver.thermal or not np.any(wind):
-            heat = np.maximum(data["temperature"] - solver.materials.db.ambient, 0.)
+        if solver.thermal or calm:
+            heat = np.maximum(data["temperature"] - solver.materials.db.ambient, 0.0)
             speed = np.linalg.norm(data["velocity"], axis=1)
-            mask = (c.p > 0) & (speed > .0001)
-            if np.any(wind):
-                mask &= heat > max(.01, heat.max() * .025)
+            mask = (c.p > 0) & (speed > 0.0001)
+            if not calm:
+                mask &= heat > max(0.01, heat.max() * 0.025)
             else:
-                mask &= (speed > speed.max() * .08) | (heat > max(.01, heat.max() * .025))
+                mask &= (speed > speed.max() * 0.08) | (heat > max(0.01, heat.max() * 0.025))
             ids = np.flatnonzero(mask)
-            local_seeds.append(c.centers(ids[::max(1, math.ceil(len(ids) / 80))]))
-        for x in np.concatenate(local_seeds):
-            seeds.extend([(*x, 1.), (*x, -1.)])
-        return np.asarray(seeds, np.float32)
+            cap = 12 if calm else 80
+            if len(ids):
+                local_seeds.append(c.centers(ids[::max(1, math.ceil(len(ids) / cap))]))
+        if local_seeds:
+            block = np.concatenate([a for a in local_seeds if len(a)]) if any(len(a) for a in local_seeds) else np.empty((0, 3))
+            for x in block:
+                seeds.extend([(*x, 1.0), (*x, -1.0)])
+        return np.asarray(seeds, np.float32) if seeds else np.empty((0, 4), np.float32)
 
     def update(self, solver, data, bounds):
-        start = perf_counter()
         seeds = self.seeds(solver, data, bounds)
         n, limit, rings = len(seeds), 720, 88
         if not n:
@@ -628,17 +637,15 @@ class Lines:
                 self.obj = None
         self.lengths.zero_()
         ref = np.linalg.norm(solver.wind)
-        threshold = .005 if ref else .0001
+        threshold = 0.005 if ref else 0.0001
         if not ref:
-            ref = max(.002, np.linalg.norm(data["velocity"], axis=1).max() * .65)
+            ref = max(0.002, np.linalg.norm(data["velocity"], axis=1).max() * 0.65)
         wp.launch(integrate, n, [*layers(solver), wp.array(seeds, dtype=wp.vec4), wp.vec3(*solver.wind),
                                  limit, threshold, self.points, self.lengths])
-        radius = max(.0024, .068 * solver.grid.h)
+        radius = max(0.0015 if not np.any(solver.wind) else 0.0024, (0.04 if not np.any(solver.wind) else 0.068) * solver.grid.h)
         wp.launch(tubes, self.capacity * rings, [self.points, self.lengths, limit, rings, radius, float(ref),
                                                  self.stops, self.colors, self.verts, self.rgba])
         vertices, rgba = self.verts.numpy(), self.rgba.numpy()
-        solver.timings["streamlines_integrate_gpu"].append(perf_counter() - start)
-        start = perf_counter()
         if self.obj is None:
             base = np.arange(len(vertices), dtype=np.int32).reshape(-1, rings, 5)[:, :-1]
             nxt = np.roll(base, -1, axis=2)
@@ -649,7 +656,7 @@ class Lines:
             mesh.color_attributes.new("speed", "FLOAT_COLOR", "POINT")
             mat, tree = material("Streamlines")
             color = attribute(tree, "speed")
-            shader = node(tree, "BsdfPrincipled", Base_Color=color, Emission_Color=color, Emission_Strength=.35)
+            shader = node(tree, "BsdfPrincipled", Base_Color=color, Emission_Color=color, Emission_Strength=0.35)
             node(tree, "OutputMaterial", Surface=shader.outputs[0])
             mesh.materials.append(mat)
         mesh = self.obj.data
@@ -657,88 +664,161 @@ class Lines:
         mesh.color_attributes["speed"].data.foreach_set("color", rgba.ravel())
         mesh.update()
         self.obj.hide_render = self.obj.hide_viewport = False
-        solver.timings["streamlines_mesh_build"].append(perf_counter() - start)
-        print(f"Wind streamlines: {np.count_nonzero(self.lengths.numpy() > 2)} traces")
 
 
-class Slice:
-    def __init__(self, grid, axis, pos):
-        self.axis = axis
-        i, j = [k for k in range(3) if k != axis]
-        verts = np.zeros((4, 3))
-        verts[:, i] = [grid.lo[i], grid.high[i], grid.high[i], grid.lo[i]]
-        verts[:, j] = [grid.lo[j], grid.lo[j], grid.high[j], grid.high[j]]
-        self.obj = mesh_object("Cut plane", verts.tolist(), [(0, 1, 2, 3)])
-        self.obj.location[axis] = pos
-        self.obj.lock_location = tuple(k != axis for k in range(3))
-        uv = self.obj.data.uv_layers.new()
-        for loop, coord in zip(uv.data, ((0, 0), (1, 0), (1, 1), (0, 1))):
-            loop.uv = coord
-        self.image = bpy.data.images.new("Slice", int(grid.shape[i]), int(grid.shape[j]), alpha=True, float_buffer=True)
-        mat, tree = material("Cut plane")
-        texture = node(tree, "TexImage")
-        texture.image = self.image
-        emission = node(tree, "Emission", texture.outputs["Color"], 1.15)
-        mix = node(tree, "MixShader", texture.outputs["Alpha"], node(tree, "BsdfTransparent").outputs[0], emission.outputs[0])
-        node(tree, "OutputMaterial", Surface=mix.outputs[0])
-        self.obj.data.materials.append(mat)
+class Pool:
+    def __init__(self, solver, vis):
+        self.vis = vis
+        self.obj = None
+        mat, tree = material("Water pool")
+        color = (*solver.water_rgb, 1.0)
+        shader = node(tree, "BsdfPrincipled", Base_Color=color, Roughness=0.04, Alpha=float(vis["water_alpha"]))
+        mat.surface_render_method = "BLENDED"
+        node(tree, "OutputMaterial", Surface=shader.outputs[0])
+        self.mat = mat
 
-    def update(self, data, field, section, ambient, vis):
-        if field == "speed":
-            values = np.linalg.norm(data["velocity"][section], axis=1)
-        elif field == "temp":
-            values = data["temperature"][section] - K - ambient
+    def update(self, solver):
+        g = solver.levels[-1]
+        phi = g.phi[0 if g.fine else solver.slot].numpy().reshape(g.vol).astype(np.float32)
+        solid = (g.p <= 0.0).reshape(g.vol)
+        phi = np.where(solid, 0.0, phi)
+        for _ in range(2):
+            acc = phi.copy()
+            acc[1:] += phi[:-1]
+            acc[:-1] += phi[1:]
+            acc[:, 1:] += phi[:, :-1]
+            acc[:, :-1] += phi[:, 1:]
+            acc[:, :, 1:] += phi[:, :, :-1]
+            acc[:, :, :-1] += phi[:, :, 1:]
+            phi = acc / 7.0
+            phi[solid] = 0.0
+        iso = float(self.vis["water_iso"])
+        nz, ny, nx = g.vol
+        c000 = phi[:-1, :-1, :-1]
+        c100 = phi[:-1, :-1, 1:]
+        c010 = phi[:-1, 1:, :-1]
+        c110 = phi[:-1, 1:, 1:]
+        c001 = phi[1:, :-1, :-1]
+        c101 = phi[1:, :-1, 1:]
+        c011 = phi[1:, 1:, :-1]
+        c111 = phi[1:, 1:, 1:]
+        cube = np.stack((c000, c100, c010, c110, c001, c101, c011, c111), 0)
+        wet = cube >= iso
+        cross = wet.any(0) & ~wet.all(0)
+        cells = np.argwhere(cross)
+        if not len(cells):
+            if self.obj:
+                self.obj.hide_viewport = self.obj.hide_render = True
+            return
+        edges = ((0, 1), (2, 3), (4, 5), (6, 7), (0, 2), (1, 3), (4, 6), (5, 7),
+                 (0, 4), (1, 5), (2, 6), (3, 7))
+        corner = np.array(((0, 0, 0), (1, 0, 0), (0, 1, 0), (1, 1, 0),
+                           (0, 0, 1), (1, 0, 1), (0, 1, 1), (1, 1, 1)), np.float32)
+        vals = cube[:, cells[:, 0], cells[:, 1], cells[:, 2]].T
+        pts = np.zeros((len(cells), 3), np.float32)
+        hits = np.zeros(len(cells), np.float32)
+        for a, b in edges:
+            va, vb = vals[:, a], vals[:, b]
+            cut = (va >= iso) != (vb >= iso)
+            denom = vb - va
+            t = np.zeros(len(cells), np.float32)
+            t[cut] = (iso - va[cut]) / np.where(np.abs(denom[cut]) < 1.0e-8, 1.0, denom[cut])
+            pts[cut] += corner[a] + (corner[b] - corner[a]) * t[cut, None]
+            hits[cut] += 1.0
+        pts /= np.maximum(hits, 1.0)[:, None]
+        origin = g.lo + (cells[:, ::-1].astype(np.float32) + 0.5) * g.h
+        verts = origin + pts * g.h
+        index = -np.ones(cross.shape, np.int32)
+        index[cells[:, 0], cells[:, 1], cells[:, 2]] = np.arange(len(cells), dtype=np.int32)
+        faces = []
+        dz, dy, dx = cross.shape
+        for axis in range(3):
+            vol_axis = 2 - axis
+            step = [0, 0, 0]
+            step[vol_axis] = 1
+            src = cells
+            dst = cells + np.array(step)
+            limit = np.array(cross.shape)
+            valid = np.all(dst < limit, axis=1)
+            src, dst = src[valid], dst[valid]
+            v0 = phi[src[:, 0], src[:, 1], src[:, 2]]
+            s1 = src.copy()
+            s1[:, vol_axis] += 1
+            v1 = phi[s1[:, 0], s1[:, 1], s1[:, 2]]
+            hit = (v0 >= iso) != (v1 >= iso)
+            src = src[hit]
+            if not len(src):
+                continue
+            off_a = [0, 0, 0]
+            off_b = [0, 0, 0]
+            off_a[(vol_axis + 1) % 3] = 1
+            off_b[(vol_axis + 2) % 3] = 1
+            c00 = src
+            c10 = src - np.array(off_a)
+            c01 = src - np.array(off_b)
+            c11 = src - np.array(off_a) - np.array(off_b)
+            ok = np.all((c10 >= 0) & (c01 >= 0) & (c11 >= 0) & (c00 < limit), axis=1)
+            cols = [index[c[ok, 0], c[ok, 1], c[ok, 2]] for c in (c00, c10, c11, c01)]
+            good = (cols[0] >= 0) & (cols[1] >= 0) & (cols[2] >= 0) & (cols[3] >= 0)
+            for q in zip(*(col[good] for col in cols)):
+                faces.append(tuple(int(v) for v in q))
+        if not faces:
+            if self.obj:
+                self.obj.hide_viewport = self.obj.hide_render = True
+            return
+        if self.obj is None:
+            self.obj = mesh_object("Water surface", verts.tolist(), faces)
+            self.obj.data.materials.append(self.mat)
+            self.obj.hide_select = True
         else:
-            values = data[field][section]
-        low, high = 0., max(.0001, np.percentile(abs(values), 99.5))
-        if field == "pressure" or (field == "temp" and values.min() < -.1):
-            low = -high
-        normalized = (values - low) / (high - low)
-        colors = np.array(vis["stream_rgb"])
-        stops = np.linspace(0, 1, len(colors))
-        rgba = np.column_stack([np.interp(normalized, stops, c) for c in colors.T] + [np.where(data["void"][section] > 0, .72, 0.)])
-        self.image.pixels.foreach_set(rgba.astype(np.float32).ravel())
-        self.image.update()
+            mesh = self.obj.data
+            mesh.clear_geometry()
+            mesh.from_pydata(verts.tolist(), [], faces)
+            mesh.update()
+        self.obj.hide_viewport = self.obj.hide_render = False
 
 
 class View:
     def __init__(self, args, cfg, bodies, bounds, ground):
         self.args, self.vis, self.bodies, self.bounds = args, cfg["visuals"], bodies, bounds
-        self.volume = self.lines = self.slice = self.area = self.camera = None
-        self.samples, self.revision = [], -1
+        self.volume = self.lines = self.pool = self.area = self.camera = None
+        self.samples, self.revision, self._fea = [], -1, None
         self.ground = ground
         self.orbit = cfg["world"]["orbit_deg_s"] if args.orbit is None else args.orbit
-        self.running_orbit = False
+        self.running_orbit = bool(self.orbit)
         self.last = perf_counter()
+        self.fog_at = self.line_at = 0.0
         light_scene(cfg["world"])
-        self.rotation = Euler((math.radians(args.view_elevation), 0., math.radians(args.view_azimuth))).to_quaternion()
+        self.rotation = Euler((math.radians(args.view_elevation), 0.0, math.radians(args.view_azimuth))).to_quaternion()
         lo, hi = bounds
         self.aim = Vector((lo + hi) / 2)
-        top = hi + [0, 0, .22 * max((hi - lo)[:2])]
+        top = hi + [0, 0, 0.22 * max((hi - lo)[:2])]
         box = np.array(list(product(*zip(lo, top)))) - np.asarray(self.aim)
         rel = box @ np.asarray(self.rotation.to_matrix())
-        aspect = args.record_width / args.record_height
-        self.distance = max(.25, np.max(np.maximum(abs(rel[:, 0]) / aspect, abs(rel[:, 1])) / .36 + rel[:, 2])) * args.view_distance_scale
+        aspect = 16.0 / 9.0
+        self.distance = max(0.25, np.max(np.maximum(np.abs(rel[:, 0]) / aspect, np.abs(rel[:, 1])) / 0.36 + rel[:, 2])) * args.view_distance_scale
         if not bpy.app.background:
             self.window = bpy.context.window_manager.windows[0]
             self.area = next(a for a in self.window.screen.areas if a.type == "VIEW_3D")
             space = self.area.spaces.active
-            space.clip_start, space.clip_end, space.lens = .01, 1000., 50.
+            space.clip_start, space.clip_end, space.lens = 0.01, 1000.0, 50.0
             with bpy.context.temp_override(window=self.window, screen=self.window.screen, area=self.area):
-                space.show_region_ui, space.show_region_toolbar = args.panel, False
+                space.show_region_toolbar = False
+                space.show_region_tool_header = False
+                space.show_region_ui = args.panel
             space.shading.type = "MATERIAL"
             space.shading.use_scene_lights = space.shading.use_scene_world = True
-            self.region = r = space.region_3d
-            r.view_perspective, r.view_location = "PERSP", self.aim
-            r.view_rotation, r.view_distance = self.rotation, self.distance
+            self.region = space.region_3d
+            self.region.view_perspective, self.region.view_location = "PERSP", self.aim
+            self.region.view_rotation, self.region.view_distance = self.rotation, self.distance
             space.overlay.show_floor = space.overlay.show_axis_x = space.overlay.show_axis_y = False
             self.area.tag_redraw()
 
     def rotate(self, dt=None):
         now = perf_counter()
-        elapsed = min(2., now - self.last) if dt is None else dt
+        elapsed = now - self.last if dt is None else dt
         self.last = now
-        if self.area and abs(self.rotation.dot(self.region.view_rotation)) < .99999:
+        if self.area and abs(self.rotation.dot(self.region.view_rotation)) < 0.99999:
             self.running_orbit = False
             self.rotation = self.region.view_rotation.copy()
         if self.running_orbit:
@@ -746,6 +826,13 @@ class View:
             self.rotation = (turn @ self.rotation).normalized()
             if self.area:
                 self.region.view_rotation = self.rotation
+
+    def due(self, solver, ui, force):
+        now = perf_counter()
+        want = ui.smoke or solver.thermal or solver.water_on or solver.grid.d.species
+        fog = want and (force or self.fog_at == 0.0 or now - self.fog_at >= float(self.vis["fog_interval_s"]))
+        lines = ui.lines and (force or self.line_at == 0.0 or now - self.line_at >= float(self.vis["line_interval_s"]))
+        return fog, lines
 
     def surfaces(self, solver):
         if self.revision != solver.revision:
@@ -759,7 +846,7 @@ class View:
                 matrix = np.asarray(ob.matrix_world, np.float32)
                 co = co @ matrix[:3, :3].T + matrix[:3, 3]
                 if ob == self.ground:
-                    co[:, 2] -= .5 * solver.grid.h
+                    co[:, 2] -= 0.5 * solver.grid.h
                     k = -1
                 temp = np.full(len(co), ob["initial_c"] + K, np.float32)
                 maps = []
@@ -769,9 +856,11 @@ class View:
                     if g.fine:
                         ok &= ~g.shell.ravel()[ids]
                     maps.append((np.flatnonzero(ok), ids[ok]))
-                self.samples.append((ob, maps, temp))
+                self.samples.append((ob, maps, temp, solver.grid.indices(co)))
+        if not solver.thermal:
+            return
         fields = [solver.state(g).solid.numpy()[:, 0] for g in solver.levels]
-        for ob, maps, temp in self.samples:
+        for ob, maps, temp, _ids in self.samples:
             if ob.mode != "EDIT":
                 for arr, (verts, ids) in zip(fields, maps):
                     temp[verts] = arr[ids]
@@ -780,24 +869,79 @@ class View:
                 attr.data.foreach_set("value", temp)
                 mesh.update()
 
-    def present(self, solver, data, frame, ui):
-        if solver.thermal:
+    def overlay(self, solver):
+        if solver.u_latest is None:
+            return
+        if not self.samples:
             self.surfaces(solver)
-        if ui.smoke or solver.thermal or solver.grid.d.species:
+        vm = solver.grid.vm.numpy()
+        solid = solver.grid.p < 1.0
+        live = vm[solid]
+        lo = float(np.percentile(live, 5)) if live.size else 0.0
+        hi = float(np.percentile(live, 95)) if live.size else 1.0
+        span = max(hi - lo, 1.0)
+        print(f"FEA von Mises Pa min {float(live.min()) if live.size else 0:.3e} "
+              f"p50 {float(np.percentile(live, 50)) if live.size else 0:.3e} "
+              f"p95 {hi:.3e} max {float(live.max()) if live.size else 0:.3e}", flush=True)
+        for ob, maps, _temp, _ids in self.samples:
+            if ob == self.ground or ob.mode == "EDIT" or ob["fluid"]:
+                continue
+            rgb = np.tile(np.array([0.12, 0.18, 0.42], np.float32), (len(ob.data.vertices), 1))
+            for verts, ids in maps:
+                t = np.clip((vm[ids] - lo) / span, 0.0, 1.0)
+                rgb[verts] = np.stack((t, 0.15 + 0.7 * (1.0 - np.abs(2.0 * t - 1.0)), 1.0 - t), axis=1)
+            rgba = np.concatenate((rgb, np.ones((len(rgb), 1), np.float32)), axis=1).astype(np.float32)
+            mesh = ob.data
+            color = mesh.color_attributes.get("fea") or mesh.color_attributes.new("fea", "FLOAT_COLOR", "POINT")
+            color.data.foreach_set("color", rgba.ravel())
+            mesh.update()
+
+    def fea_factor(self, value):
+        if value == self._fea:
+            return
+        self._fea = value
+        for mat in bpy.data.materials:
+            tree = mat.node_tree
+            if not tree:
+                continue
+            mix = tree.nodes.get("FeaMix")
+            if mix:
+                mix.inputs[0].default_value = value
+
+    def present(self, solver, data, frame, ui, fog_due, line_due, wait=False):
+        if fog_due or (ui.fea and wait):
+            self.surfaces(solver)
+        if ui.fea and (fog_due or wait):
+            solver.solve_fea()
+            self.overlay(solver)
+            self.fea_factor(1.0)
+        elif not ui.fea:
+            self.fea_factor(0.0)
+        want = ui.smoke or solver.thermal or solver.water_on or solver.grid.d.species
+        if want:
             if self.volume is None:
                 self.volume = Volume(solver, self.vis)
-            self.volume.update(solver, self.bounds, frame, ui.smoke, ui.rgb, ui.opacity)
-        elif self.volume:
-            self.volume.flush()
-            if self.volume.obj:
-                self.volume.obj.hide_viewport = self.volume.obj.hide_render = True
-        if ui.lines:
+            if fog_due:
+                if wait and self.volume.job is not None:
+                    self.volume.flush()
+                self.volume.update(solver, self.bounds, frame, ui.smoke, ui.rgb, ui.opacity)
+                self.fog_at = perf_counter()
+            if solver.water_on and fog_due:
+                if self.pool is None:
+                    self.pool = Pool(solver, self.vis)
+                self.pool.update(solver)
+            elif self.pool and self.pool.obj:
+                self.pool.obj.hide_viewport = self.pool.obj.hide_render = True
+        elif self.volume and self.volume.obj:
+            self.volume.obj.hide_viewport = self.volume.obj.hide_render = True
+        if ui.lines and data is not None and line_due:
             if self.lines is None:
                 self.lines = Lines(self.vis)
             self.lines.update(solver, data, self.bounds)
-        elif self.lines and self.lines.obj:
+            self.line_at = perf_counter()
+        elif self.lines and self.lines.obj and not ui.lines:
             self.lines.obj.hide_viewport = self.lines.obj.hide_render = True
-        if self.area:
+        if self.area and (fog_due or line_due or wait):
             self.area.tag_redraw()
 
     def shot(self, path):
@@ -806,7 +950,7 @@ class View:
         path.parent.mkdir(parents=True, exist_ok=True)
         if self.area:
             with bpy.context.temp_override(window=self.window, area=self.area):
-                end = perf_counter() + .5
+                end = perf_counter() + 0.5
                 while perf_counter() < end:
                     bpy.ops.wm.redraw_timer(type="DRAW_WIN_SWAP", iterations=1)
                 bpy.ops.screen.screenshot(filepath=str(path), check_existing=False)
@@ -814,14 +958,14 @@ class View:
         scene = bpy.context.scene
         if self.camera is None:
             self.camera = link("Camera", bpy.data.cameras.new("Camera"))
-            self.camera.data.lens, self.camera.data.sensor_fit, self.camera.data.sensor_height = 26., "VERTICAL", 24.
-            self.camera.data.clip_start, self.camera.data.clip_end = .01, 1000.
+            self.camera.data.lens, self.camera.data.sensor_fit, self.camera.data.sensor_height = 26.0, "VERTICAL", 24.0
+            self.camera.data.clip_start, self.camera.data.clip_end = 0.01, 1000.0
             self.camera.rotation_mode = "QUATERNION"
         self.camera.location = self.aim + self.rotation @ Vector((0, 0, self.distance))
         self.camera.rotation_quaternion = self.rotation
         scene.camera = self.camera
         r = scene.render
-        r.resolution_x, r.resolution_y, r.resolution_percentage = self.args.record_width, self.args.record_height, 100
+        r.resolution_x, r.resolution_y, r.resolution_percentage = 1600, 900, 100
         r.image_settings.file_format, r.filepath = "PNG", str(path)
         bpy.context.view_layer.update()
         bpy.ops.render.render(write_still=True)

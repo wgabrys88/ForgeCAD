@@ -275,6 +275,30 @@
       "roughness": 0.08,
       "emissivity": 0.92,
       "finish": "metal"
+    },
+    {
+      "name": "Water",
+      "density": 997.0,
+      "cp": [
+        [
+          14.0,
+          4180.0
+        ]
+      ],
+      "conductivity": [
+        [
+          14.0,
+          0.6
+        ]
+      ],
+      "color": [
+        0.15,
+        0.4,
+        0.62
+      ],
+      "roughness": 0.04,
+      "emissivity": 0.96,
+      "finish": "fluid"
     }
   ],
   "visuals": {
@@ -419,6 +443,108 @@
       0.96
     ],
     "wind_smoke_opacity": 0.22,
-    "tracer_floor": 0.015
+    "tracer_floor": 0.015,
+    "water_wet": 0.04,
+    "water_gain": 4.2,
+    "water_amount": 18.0,
+    "water_alpha": 0.62,
+    "fog_interval_s": 0.55,
+    "line_interval_s": 0.55,
+    "tick_budget_s": 0.4,
+    "session_budget_s": 1.2,
+    "fea_sweeps": 24,
+    "water_iso": 0.5,
+    "check_interval": 12
+  },
+  "water": {
+    "density": 997.0,
+    "boil_c": 100.0,
+    "latent": 2256400.0,
+    "gas_exchange": 1800.0,
+    "compress": 0.35,
+    "color": [
+      0.08,
+      0.32,
+      0.58
+    ],
+    "nucleate_h": 12000.0,
+    "film_h": 280.0,
+    "leidenfrost_c": 180.0,
+    "chf_wm2": 1100000.0,
+    "film_emissivity": 0.8
+  },
+  "structural": {
+    "default": {
+      "E": 30000000000.0,
+      "nu": 0.25,
+      "alpha": 1e-05,
+      "T_ref_c": 14.0
+    },
+    "Soil": {
+      "E": 50000000.0,
+      "nu": 0.3,
+      "alpha": 1e-05,
+      "T_ref_c": 14.0
+    },
+    "Firebrick": {
+      "E": 16000000000.0,
+      "nu": 0.18,
+      "alpha": 6e-06,
+      "T_ref_c": 14.0
+    },
+    "Charcoal": {
+      "E": 1000000000.0,
+      "nu": 0.25,
+      "alpha": 4e-06,
+      "T_ref_c": 25.0
+    },
+    "Steel": {
+      "E": 200000000000.0,
+      "nu": 0.3,
+      "alpha": 1.2e-05,
+      "T_ref_c": 25.0,
+      "dynamic": false
+    },
+    "Aluminum": {
+      "E": 69000000000.0,
+      "nu": 0.33,
+      "alpha": 2.3e-05,
+      "T_ref_c": 25.0
+    },
+    "Copper": {
+      "E": 120000000000.0,
+      "nu": 0.34,
+      "alpha": 1.7e-05,
+      "T_ref_c": 25.0
+    },
+    "Concrete": {
+      "E": 30000000000.0,
+      "nu": 0.2,
+      "alpha": 1e-05,
+      "T_ref_c": 14.0
+    },
+    "Wood": {
+      "E": 11000000000.0,
+      "nu": 0.3,
+      "alpha": 5e-06,
+      "T_ref_c": 14.0
+    },
+    "Insulation": {
+      "E": 10000000.0,
+      "nu": 0.2,
+      "alpha": 2e-05,
+      "T_ref_c": 14.0
+    },
+    "Glass": {
+      "E": 70000000000.0,
+      "nu": 0.22,
+      "alpha": 9e-06,
+      "T_ref_c": 14.0
+    }
+  },
+  "contact": {
+    "restitution": 0.05,
+    "friction": 0.45,
+    "baumgarte": 0.35
   }
 }

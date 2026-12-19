@@ -12,8 +12,8 @@ from mathutils import Matrix, Vector
 from physics import K, Source
 from view import add_glow, attach_fea, link, mesh_object, surface
 
-ROOT = Path(__file__).resolve().parent.parent
-HERE = Path(__file__).resolve().parent
+ROOT = Path(__file__).resolve().parent
+HERE = ROOT
 KINDS = {
     "heat": ("heat_sources", "half_size", "watts", "target_c"),
     "porous": ("porous_zones", "half_size", "darcy", "forchheimer"),
@@ -106,7 +106,6 @@ def settings(mesh):
         cfg["materials"] = list(materials.values())
         merge(cfg, extra)
 
-    merge_file(HERE / "world.json")
     for sidecar in (Path(str(mesh) + ".json"), mesh.with_suffix(".json")):
         if sidecar.is_file():
             merge_file(sidecar)
@@ -265,6 +264,9 @@ def assemble(args, cfg):
         mesh.update()
         ob.select_set(False)
         print(f"Seated {ob['body']} {ob['material']} {ob['initial_c']:g} C, scale {args.scale:g}")
+    seated = bounds(bodies)
+    span = seated[1] - seated[0]
+    print(f"Metric bounds m lo {seated[0]} hi {seated[1]} span {span}", flush=True)
     marked = match_bodies([ob for ob in bodies if not ob["fluid"]], ((name, True) for name in args.dynamic), "dynamic")
     for ob in marked:
         ob["dynamic"] = True

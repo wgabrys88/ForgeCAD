@@ -43,8 +43,12 @@ class Phase:
     boil: float
     latent: float
     exchange: float
-    quench: float
     compress: float
+    nucleate_h: float
+    film_h: float
+    leidenfrost: float
+    chf: float
+    film_eps: float
 
 
 @wp.struct
@@ -207,7 +211,7 @@ def reset(d: Level, db: Medium, ids: wp.array(dtype=int), a: State,
 
 
 @wp.func
-def pull(d: Level, a: State, i: int, x: wp.vec3i, e: wp.vec3i, w: float, q: int, rev: int):
+def pull(d: Level, db: Medium, a: State, i: int, x: wp.vec3i, e: wp.vec3i, w: float, q: int, rev: int):
     n = d.box.n
     count = a.flow.shape[0]
     y = x - e
@@ -223,10 +227,20 @@ def pull(d: Level, a: State, i: int, x: wp.vec3i, e: wp.vec3i, w: float, q: int,
             u = d.wind[0]
         return eq(wp.vec3(e), w, pack(u, 0.0))
     j = linear(y, n)
-    if d.porosity[j] == 0.0:
+    streamed = float(a.f[q * count + j])
+    pore = db.surface[d.mat[j]][2]
+    solid = 1.0 - d.porosity[j]
+    if d.mat[j] != 0 and pore == 0.0 and solid > 0.0:
         bounce = float(a.f[rev * count + i]) + 6.0 * w * wp.dot(wp.vec3(e), d.wall[j])
-        return wp.max(-0.999 * w, bounce)
-    return float(a.f[q * count + j])
+        if solid >= 1.0 or d.porosity[j] == 0.0:
+            return wp.max(-0.999 * w, bounce)
+        qw = wp.clamp(d.porosity[j], 0.05, 0.95)
+        if qw < 0.5:
+            mixed = (2.0 * qw) * bounce + (1.0 - 2.0 * qw) * float(a.f[rev * count + i])
+        else:
+            mixed = bounce / (2.0 * qw) + ((2.0 * qw - 1.0) / (2.0 * qw)) * streamed
+        return wp.max(-0.999 * w, mixed)
+    return streamed
 
 
 @wp.func
@@ -303,8 +317,8 @@ def flow_kernel(boundary, liquid):
             if wp.static(boundary):
                 w = wp.static(W[k])
                 pos = xyz(i, d.box.n)
-                plus = pull(d, a, i, pos, axis, w, q, q + 1)
-                minus = pull(d, a, i, pos, -axis, w, q + 1, q)
+                plus = pull(d, db, a, i, pos, axis, w, q, q + 1)
+                minus = pull(d, db, a, i, pos, -axis, w, q + 1, q)
             else:
                 stride = linear(axis, d.box.n)
                 plus = float(a.f[q * n + i - stride])
@@ -782,32 +796,47 @@ def water_compress(d: Level, water: Phase, src: wp.array(dtype=float), dst: wp.a
     dst[i] = wp.clamp(c + delta, 0.0, 1.0)
 
 
+@wp.func
+def boil_flux(water: Phase, t: float):
+    dT = wp.max(t - water.boil, 0.0)
+    if t < water.leidenfrost:
+        flux = water.nucleate_h * dT
+    else:
+        flux = water.film_h * dT + water.film_eps * 5.670374419e-8 * (fourth(t) - fourth(water.boil))
+    return wp.min(flux, water.chf)
+
+
 @wp.kernel
 def solid_quench(d: Level, db: Medium, water: Phase, b: State, phi: wp.array(dtype=float), ids: wp.array(dtype=int)):
     i = ids[wp.tid()]
-    if d.porosity[i] >= 1.0 or b.solid[i][0] <= water.boil:
+    p = d.porosity[i]
+    t = b.solid[i][0]
+    if p >= 1.0 or t <= water.boil:
         return
     x = xyz(i, d.box.n)
-    wet = phi[i]
-    nwet = int(1) if phi[i] > 0.02 else int(0)
+    h = d.box.h
+    area = float(0.0)
+    wet = float(0.0)
+    nwet = int(0)
     for k in range(6):
         y = x + wp.static(FACES[k])
         if inside(y, d.box.n):
             j = linear(y, d.box.n)
             if d.porosity[j] > 0.0 and phi[j] > 0.02:
+                area += h * h * (1.0 - p)
                 wet += phi[j]
                 nwet += 1
     if nwet == 0:
         return
-    q = water.quench * (b.solid[i][0] - water.boil) * (wet / float(nwet)) * d.dt
-    take = q / d.box.h
+    flux = boil_flux(water, t) * (wet / float(nwet))
+    take = flux * area * d.dt / (h * h * h * wp.max(1.0 - p, 1.0e-6))
     room = float(d.energy[i] - wp.float64(db.index[d.mat[i]][0]))
-    take = wp.min(wp.min(take, wp.max(room, 0.0)), water.exchange * d.dt * water.latent / d.box.h)
+    take = wp.min(take, wp.max(room, 0.0))
     if take <= 0.0:
         return
     d.energy[i] = d.energy[i] - wp.float64(take)
     b.solid[i] = props(db, d.mat[i], float(d.energy[i]))
-    share = take / (water.latent * float(nwet))
+    share = take * (1.0 - p) / (water.latent * float(nwet))
     for k in range(6):
         y = x + wp.static(FACES[k])
         if inside(y, d.box.n):
@@ -835,10 +864,10 @@ def water_boil(d: Level, db: Medium, water: Phase, b: State, phi: wp.array(dtype
     if fill > 0.0 and t[0] > water.boil and t[2] > 0.0:
         steam += (t[0] - water.boil) * t[2] * p * vol / water.latent
     if p < 1.0 and fill > 0.0 and b.solid[i][0] > water.boil:
-        q = water.quench * (b.solid[i][0] - water.boil) * fill * d.dt
-        take = q / h
+        flux = boil_flux(water, b.solid[i][0]) * fill
+        take = flux * d.dt / h
         room = float(d.energy[i] - wp.float64(db.index[d.mat[i]][0]))
-        take = wp.min(wp.min(take, wp.max(room, 0.0)), water.exchange * d.dt * water.latent / h)
+        take = wp.min(take, wp.max(room, 0.0))
         if take > 0.0:
             d.energy[i] = d.energy[i] - wp.float64(take)
             b.solid[i] = props(db, d.mat[i], float(d.energy[i]))
@@ -901,6 +930,52 @@ def paint_box(d: Level, lo: wp.vec3, hi: wp.vec3, phi: wp.array(dtype=float)):
     if x[0] < lo[0] or x[0] > hi[0] or x[1] < lo[1] or x[1] > hi[1] or x[2] < lo[2] or x[2] > hi[2]:
         return
     phi[i] = 1.0
+
+
+@wp.kernel
+def push_phi(d: Level, src: wp.array(dtype=float), dst: wp.array(dtype=float)):
+    i = wp.tid()
+    dst[i] = src[i]
+
+
+@wp.kernel
+def spill_phi_gpu(d: Level, src: wp.array(dtype=float), dst: wp.array(dtype=float)):
+    i = wp.tid()
+    if d.porosity[i] > 0.0 or src[i] <= 0.0:
+        return
+    x = xyz(i, d.box.n)
+    n = int(0)
+    for k in range(6):
+        y = x + wp.static(FACES[k])
+        if inside(y, d.box.n):
+            j = linear(y, d.box.n)
+            if d.porosity[j] > 0.0 or src[j] < 1.0:
+                n += 1
+    if n == 0:
+        return
+    give = src[i] / float(n)
+    wp.atomic_add(dst, i, -src[i])
+    for k in range(6):
+        y = x + wp.static(FACES[k])
+        if inside(y, d.box.n):
+            j = linear(y, d.box.n)
+            if d.porosity[j] > 0.0 or src[j] < 1.0:
+                wp.atomic_add(dst, j, give)
+
+
+@wp.kernel
+def clamp_phi(d: Level, phi: wp.array(dtype=float), overflow: wp.array(dtype=float)):
+    i = wp.tid()
+    if d.porosity[i] == 0.0:
+        if phi[i] > 0.0:
+            wp.atomic_add(overflow, 0, phi[i])
+        return
+    extra = phi[i] - 1.0
+    if extra > 0.0:
+        phi[i] = 1.0
+        wp.atomic_add(overflow, 0, extra)
+    elif phi[i] < 0.0:
+        phi[i] = 0.0
 # endregion water
 
 
@@ -949,8 +1024,13 @@ def fsi_force(d: Level, db: Medium, a: State, owner: wp.array(dtype=int), dynami
             if d.porosity[j] > 0.0:
                 found = phi[j]
                 break
-        if found > 0.05:
-            f[2] += found * rho_w * GRAVITY * h * h * h * (1.0 - d.porosity[i])
+        fill = found
+        for q in range(6):
+            y = pos + wp.static(FACES[q])
+            if inside(y, d.box.n):
+                fill = wp.max(fill, phi[linear(y, d.box.n)])
+        if fill > 0.05:
+            f[2] += fill * rho_w * GRAVITY * h * h * h * (1.0 - d.porosity[i])
     arm = x - com[body]
     tq = wp.cross(arm, f)
     for axis in range(3):
@@ -1222,9 +1302,13 @@ class Materials:
         phase.rho = float(fluid.get("density", 997.0))
         phase.boil = float(fluid.get("boil_c", 100.0)) + K
         phase.latent = float(fluid.get("latent", 2_256_400.0))
-        phase.exchange = float(fluid.get("gas_exchange", 1800.0))
-        phase.quench = float(fluid.get("quench", 12000.0))
+        phase.exchange = float(fluid["gas_exchange"])
         phase.compress = float(fluid["compress"])
+        phase.nucleate_h = float(fluid["nucleate_h"])
+        phase.film_h = float(fluid["film_h"])
+        phase.leidenfrost = float(fluid["leidenfrost_c"]) + K
+        phase.chf = float(fluid["chf_wm2"])
+        phase.film_eps = float(fluid["film_emissivity"])
         self.rho_w = phase.rho
         self.water_rgb = tuple(fluid.get("color", (0.08, 0.32, 0.58)))
 
@@ -1411,16 +1495,25 @@ class Grid:
             old = np.flatnonzero(old_owner == k)
             if len(old):
                 donor = self.indices(prior)
+                values = before[donor].copy()
                 missed = old_owner[donor] != k
-                values = before[donor]
-                total = (1.0 - old_p[old]) @ before[old]
-                values[missed] = total / (1.0 - old_p[old]).sum()
-                now = (1.0 - self.p[new]) @ values
-                scale = np.ones(2)
+                if np.any(missed):
+                    old_pts = self.centers(old)
+                    miss_pts = prior[missed]
+                    pick = np.empty(len(miss_pts), np.int32)
+                    for s in range(0, len(miss_pts), 2048):
+                        block = miss_pts[s:s + 2048]
+                        dist = ((block[:, None, :] - old_pts[None, :, :]) ** 2).sum(2)
+                        pick[s:s + 2048] = np.argmin(dist, axis=1)
+                    values[missed] = before[old[pick]]
+                vol_old = 1.0 - old_p[old]
+                vol_new = 1.0 - self.p[new]
+                mass_new = float(vol_new.sum())
                 for c in range(2):
-                    if abs(now[c]) > 1e-10 and abs(now[c]) >= 0.95 * abs(total[c]):
-                        scale[c] = total[c] / now[c]
-                values *= scale
+                    held = float(vol_old @ before[old, c])
+                    got = float(vol_new @ values[:, c])
+                    if mass_new > 0.0:
+                        values[:, c] += (held - got) / mass_new
                 energy[new], fuel[new] = values.T
             else:
                 energy[new] = db.H(m, body["initial_c"])
@@ -1437,8 +1530,10 @@ class Grid:
             if solver.dilate and self.history is not None:
                 wp.launch(remember, len(reset_ids), [a, self.history, device_ids(reset_ids)])
         if initial:
-            for field in ("flow", "gas", "air", "solid"):
-                wp.copy(getattr(b, field), getattr(a, field))
+            wp.copy(b.flow, a.flow)
+            wp.copy(b.gas, a.gas)
+            wp.copy(b.air, a.air)
+            wp.copy(b.solid, a.solid)
         elif len(dirty):
             wp.launch(refresh_solids, len(dirty), [d, db.db, a, b, device_ids(dirty)])
         self.classify()
@@ -1581,6 +1676,7 @@ class Solver:
         self.has_dynamic = bool(np.any(self.dynamic))
         self.fsi_on = bool(fsi and self.has_dynamic)
         self.fea_on = bool(fea)
+        self.fea_sweeps = int(cfg["visuals"]["fea_sweeps"])
         self.force = None
         self._pin_rev = self._inertia_rev = -1
         self.u_latest = None
@@ -1693,35 +1789,16 @@ class Solver:
         return 1000 * (perf_counter() - start)
 
     def spill_phi(self, grid):
-        phi = grid.phi[0].numpy()
-        solid = grid.p <= 0.0
-        displaced = solid & (phi > 0.0)
-        lost = float(phi[solid].sum())
-        phi[solid] = 0.0
-        if lost > 0.0:
-            fluid = (~solid).reshape(grid.vol)
-            seen = displaced.reshape(grid.vol).copy()
-            front = seen.copy()
-            while lost > 1e-8 and np.any(front):
-                grown = np.zeros(grid.vol, bool)
-                grown[1:] |= front[:-1]
-                grown[:-1] |= front[1:]
-                grown[:, 1:] |= front[:, :-1]
-                grown[:, :-1] |= front[:, 1:]
-                grown[:, :, 1:] |= front[:, :, :-1]
-                grown[:, :, :-1] |= front[:, :, 1:]
-                grown &= ~seen
-                ids = np.flatnonzero((grown & fluid).ravel())
-                for k in ids:
-                    if lost <= 1e-8:
-                        break
-                    add = min(1.0 - float(phi[k]), lost)
-                    if add > 0.0:
-                        phi[k] += add
-                        lost -= add
-                seen |= grown
-                front = grown
-        grid.phi[0].assign(phi.astype(np.float32))
+        src, dst = grid.phi[0], grid.phi_tmp
+        overflow = wp.zeros(1, dtype=float)
+        for _sweep in range(32):
+            wp.launch(push_phi, grid.count, [grid.d, src, dst])
+            wp.launch(spill_phi_gpu, grid.count, [grid.d, src, dst])
+            overflow.zero_()
+            wp.launch(clamp_phi, grid.count, [grid.d, dst, overflow])
+            src, dst = dst, src
+        if src is not grid.phi[0]:
+            wp.copy(grid.phi[0], src)
         wp.copy(grid.phi[1], grid.phi[0])
 
     def seed_water(self):
@@ -1913,7 +1990,7 @@ class Solver:
         g = self.grid
         a = self.state(g)
         src, dst = g.u0, g.u1
-        for _sweep in range(8):
+        for _sweep in range(self.fea_sweeps):
             wp.launch(elastic_jacobi, g.count, [g.d, a, src, dst, g.fixed, self.materials.young, self.materials.nu,
                                                 self.materials.alpha, self.materials.tref, self.scale, self.materials.db.ambient])
             src, dst = dst, src
@@ -1951,4 +2028,28 @@ class Solver:
         else:
             data.update(surface=temp, power=np.zeros(g.count, np.float32))
         data["species"] = a.dye.numpy().sum(0) if g.d.species else np.zeros(g.count, np.float32)
+        data["laws"] = self.laws()
         return data
+
+    def laws(self):
+        g = self.grid
+        vol = g.h ** 3
+        solid = g.p < 1.0
+        energy = g.d.energy.numpy()
+        enthalpy = float(((1.0 - g.p[solid]) * energy[solid]).sum() * vol) if self.thermal else 0.0
+        water = 0.0
+        if self.water_on:
+            phi = g.phi[self.slot].numpy()
+            water = float((phi * g.p).sum() * vol)
+        flow = self.state(g).flow.numpy()
+        mass = float(((1.0 + flow[:, 3]) * g.p).sum() * vol)
+        mom = (flow[:, :3] * self.scale * (g.p * vol)[:, None]).sum(0)
+        out = dict(enthalpy_j=enthalpy, water_m3=water, fluid_mass=mass,
+                   momentum=mom, vmax=float(np.linalg.norm(flow[:, :3], axis=1).max() * self.scale))
+        if self.fea_on and g.vm is not None:
+            vm = g.vm.numpy()
+            live = vm[solid]
+            if live.size:
+                out.update(vm_min=float(live.min()), vm_p50=float(np.percentile(live, 50)),
+                           vm_p99=float(np.percentile(live, 99)), vm_max=float(live.max()))
+        return out

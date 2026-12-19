@@ -264,6 +264,7 @@ def assemble(args, cfg):
         mesh.update()
         ob.select_set(False)
         print(f"Seated {ob['body']} {ob['material']} {ob['initial_c']:g} C, scale {args.scale:g}")
+    bpy.context.view_layer.update()
     seated = bounds(bodies)
     span = seated[1] - seated[0]
     print(f"Metric bounds m lo {seated[0]} hi {seated[1]} span {span}", flush=True)

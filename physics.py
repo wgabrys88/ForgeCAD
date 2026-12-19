@@ -748,52 +748,55 @@ def lock_temp(ids: wp.array(dtype=int), air: wp.array(dtype=wp.vec3), history: w
 @wp.kernel
 def water_advect(d: Level, src: wp.array(dtype=float), dst: wp.array(dtype=float), flow: wp.array(dtype=wp.vec4)):
     i = wp.tid()
-    if d.porosity[i] == 0.0:
+    p = d.porosity[i]
+    if p == 0.0:
         dst[i] = 0.0
         return
     x = xyz(i, d.box.n)
     u = velocity(flow[i])
     c = src[i]
-    net = float(0.0)
+    moved = float(0.0)
     for k in range(6):
         step = wp.static(FACES[k])
         y = x + step
         n = wp.vec3(step)
         face = wp.dot(n, u)
         donor = c
+        open_p = p
         if inside(y, d.box.n):
             j = linear(y, d.box.n)
             if d.porosity[j] == 0.0:
                 continue
             face = 0.5 * wp.dot(n, u + velocity(flow[j]))
+            open_p = wp.min(p, d.porosity[j])
             if face < 0.0:
                 donor = src[j]
-        elif face < 0.0:
-            donor = 0.0
-        net += face * donor
-    dst[i] = wp.clamp(c - net, 0.0, 1.0)
+            moved += face * donor * open_p
+    dst[i] = c - moved / p
 
 
 @wp.kernel
 def water_compress(d: Level, water: Phase, src: wp.array(dtype=float), dst: wp.array(dtype=float)):
     i = wp.tid()
-    if d.porosity[i] == 0.0:
+    p = d.porosity[i]
+    if p == 0.0:
         dst[i] = 0.0
         return
     c = src[i]
     x = xyz(i, d.box.n)
-    delta = float(0.0)
+    moved = float(0.0)
     for k in range(6):
         y = x + wp.static(FACES[k])
         if not inside(y, d.box.n):
             continue
         j = linear(y, d.box.n)
-        if d.porosity[j] == 0.0:
+        pj = d.porosity[j]
+        if pj == 0.0:
             continue
         other = src[j]
-        lim = wp.min(wp.min(c, 1.0 - c), wp.min(other, 1.0 - other))
-        delta += water.compress * (c - other) * lim
-    dst[i] = wp.clamp(c + delta, 0.0, 1.0)
+        lim = wp.max(0.0, wp.min(wp.min(c, 1.0 - c), wp.min(other, 1.0 - other)))
+        moved += water.compress * (c - other) * lim * wp.min(p, pj)
+    dst[i] = c + moved / p
 
 
 @wp.func
@@ -807,10 +810,13 @@ def boil_flux(water: Phase, t: float):
 
 
 @wp.kernel
-def solid_quench(d: Level, db: Medium, water: Phase, b: State, phi: wp.array(dtype=float), ids: wp.array(dtype=int)):
+def solid_quench(d: Level, db: Medium, water: Phase, b: State, phi: wp.array(dtype=float), ids: wp.array(dtype=int),
+                 owned: wp.array(dtype=int), split: int):
     i = ids[wp.tid()]
     p = d.porosity[i]
     t = b.solid[i][0]
+    if split != 0 and owned[i] != 0:
+        return
     if p >= 1.0 or t <= water.boil:
         return
     x = xyz(i, d.box.n)
@@ -846,10 +852,11 @@ def solid_quench(d: Level, db: Medium, water: Phase, b: State, phi: wp.array(dty
 
 
 @wp.kernel
-def water_boil(d: Level, db: Medium, water: Phase, b: State, phi: wp.array(dtype=float)):
+def water_boil(d: Level, db: Medium, water: Phase, b: State, phi: wp.array(dtype=float),
+               owned: wp.array(dtype=int), split: int):
     i = wp.tid()
     p = d.porosity[i]
-    if p == 0.0:
+    if p == 0.0 or (split != 0 and owned[i] != 0):
         return
     h = d.box.h
     vol = h * h * h
@@ -889,38 +896,101 @@ def water_boil(d: Level, db: Medium, water: Phase, b: State, phi: wp.array(dtype
 
 
 @wp.kernel
-def prolong_phi(c: Level, f: Level, ids: wp.array(dtype=int), off: wp.vec3i,
-                src: wp.array(dtype=float), dst: wp.array(dtype=float)):
-    i = ids[wp.tid()]
-    child = xyz(i, f.box.n)
-    pos = wp.vec3(off) + wp.vec3(child) * 0.5 - wp.vec3(0.25)
-    base = wp.vec3i(int(wp.floor(pos[0])), int(wp.floor(pos[1])), int(wp.floor(pos[2])))
-    frac = pos - wp.vec3(base)
-    value = float(0.0)
-    weight = float(0.0)
-    for k in range(8):
-        delta = wp.static(CORNERS[k])
-        j = linear(base + delta, c.box.n)
-        w = corner_weight(frac, delta) * c.porosity[j]
-        weight += w
-        value += src[j] * w
-    dst[i] = value / weight if weight > 0.0 else 0.0
-
-
-@wp.kernel
 def restrict_phi(c: Level, f: Level, ids: wp.array(dtype=int), off: wp.vec3i,
                  src: wp.array(dtype=float), dst: wp.array(dtype=float)):
     i = ids[wp.tid()]
     base = linear((xyz(i, c.box.n) - off) * 2, f.box.n)
-    value = float(0.0)
-    fluid = float(0.0)
+    water = float(0.0)
     for k in range(8):
         j = base + linear(wp.static(CORNERS[k]), f.box.n)
-        p = f.porosity[j]
-        fluid += p
-        value += src[j] * p
-    if fluid > 0.0 and c.porosity[i] > 0.0:
-        dst[i] = value / fluid
+        water += src[j] * f.porosity[j]
+    if c.porosity[i] > 0.0:
+        dst[i] = 0.125 * water / c.porosity[i]
+    else:
+        dst[i] = 0.0
+
+
+@wp.kernel
+def clear_exterior(owned: wp.array(dtype=int), phi: wp.array(dtype=float)):
+    i = wp.tid()
+    if owned[i] == 0:
+        phi[i] = 0.0
+
+
+@wp.kernel
+def inject_phi(c: Level, f: Level, ids: wp.array(dtype=int), off: wp.vec3i,
+               src: wp.array(dtype=float), dst: wp.array(dtype=float)):
+    i = ids[wp.tid()]
+    base = linear((xyz(i, c.box.n) - off) * 2, f.box.n)
+    pore = float(0.0)
+    for k in range(8):
+        pore += f.porosity[base + linear(wp.static(CORNERS[k]), f.box.n)]
+    sat = 8.0 * src[i] * c.porosity[i] / pore if pore > 0.0 else 0.0
+    for k in range(8):
+        j = base + linear(wp.static(CORNERS[k]), f.box.n)
+        dst[j] = sat if f.porosity[j] > 0.0 else 0.0
+
+
+@wp.kernel
+def water_advect_open(d: Level, src: wp.array(dtype=float), dst: wp.array(dtype=float),
+                      flow: wp.array(dtype=wp.vec4), core: wp.array(dtype=int)):
+    i = wp.tid()
+    p = d.porosity[i]
+    if p == 0.0:
+        dst[i] = 0.0
+        return
+    if core[i] != 0:
+        dst[i] = src[i]
+        return
+    x = xyz(i, d.box.n)
+    u = velocity(flow[i])
+    c = src[i]
+    moved = float(0.0)
+    for k in range(6):
+        step = wp.static(FACES[k])
+        y = x + step
+        n = wp.vec3(step)
+        face = wp.dot(n, u)
+        donor = c
+        open_p = p
+        if inside(y, d.box.n):
+            j = linear(y, d.box.n)
+            if d.porosity[j] == 0.0 or core[j] != 0:
+                continue
+            face = 0.5 * wp.dot(n, u + velocity(flow[j]))
+            open_p = wp.min(p, d.porosity[j])
+            if face < 0.0:
+                donor = src[j]
+            moved += face * donor * open_p
+    dst[i] = c - moved / p
+
+
+@wp.kernel
+def water_compress_open(d: Level, water: Phase, src: wp.array(dtype=float), dst: wp.array(dtype=float),
+                        core: wp.array(dtype=int)):
+    i = wp.tid()
+    p = d.porosity[i]
+    if p == 0.0:
+        dst[i] = 0.0
+        return
+    if core[i] != 0:
+        dst[i] = src[i]
+        return
+    c = src[i]
+    x = xyz(i, d.box.n)
+    moved = float(0.0)
+    for k in range(6):
+        y = x + wp.static(FACES[k])
+        if not inside(y, d.box.n):
+            continue
+        j = linear(y, d.box.n)
+        pj = d.porosity[j]
+        if pj == 0.0 or core[j] != 0:
+            continue
+        other = src[j]
+        lim = wp.max(0.0, wp.min(wp.min(c, 1.0 - c), wp.min(other, 1.0 - other)))
+        moved += water.compress * (c - other) * lim * wp.min(p, pj)
+    dst[i] = c + moved / p
 
 
 @wp.kernel
@@ -939,7 +1009,25 @@ def push_phi(d: Level, src: wp.array(dtype=float), dst: wp.array(dtype=float)):
 
 
 @wp.kernel
-def spill_phi_gpu(d: Level, src: wp.array(dtype=float), dst: wp.array(dtype=float)):
+def init_fluid_distance(d: Level, dist: wp.array(dtype=float)):
+    i = wp.tid()
+    dist[i] = 0.0 if d.porosity[i] > 0.0 else 1.0e6
+
+
+@wp.kernel
+def relax_fluid_distance(d: Level, src: wp.array(dtype=float), dst: wp.array(dtype=float)):
+    i = wp.tid()
+    best = src[i]
+    x = xyz(i, d.box.n)
+    for k in range(6):
+        y = x + wp.static(FACES[k])
+        if inside(y, d.box.n):
+            best = wp.min(best, src[linear(y, d.box.n)] + 1.0)
+    dst[i] = best
+
+
+@wp.kernel
+def spill_phi_gpu(d: Level, dist: wp.array(dtype=float), src: wp.array(dtype=float), dst: wp.array(dtype=float)):
     i = wp.tid()
     if d.porosity[i] > 0.0 or src[i] <= 0.0:
         return
@@ -949,7 +1037,7 @@ def spill_phi_gpu(d: Level, src: wp.array(dtype=float), dst: wp.array(dtype=floa
         y = x + wp.static(FACES[k])
         if inside(y, d.box.n):
             j = linear(y, d.box.n)
-            if d.porosity[j] > 0.0 or src[j] < 1.0:
+            if dist[j] < dist[i]:
                 n += 1
     if n == 0:
         return
@@ -959,23 +1047,122 @@ def spill_phi_gpu(d: Level, src: wp.array(dtype=float), dst: wp.array(dtype=floa
         y = x + wp.static(FACES[k])
         if inside(y, d.box.n):
             j = linear(y, d.box.n)
-            if d.porosity[j] > 0.0 or src[j] < 1.0:
-                wp.atomic_add(dst, j, give)
+            if dist[j] < dist[i]:
+                pore = d.porosity[j]
+                if pore > 0.0:
+                    wp.atomic_add(dst, j, give / pore)
+                else:
+                    wp.atomic_add(dst, j, give)
 
 
 @wp.kernel
-def clamp_phi(d: Level, phi: wp.array(dtype=float), overflow: wp.array(dtype=float)):
+def hold_phi(d: Level, src: wp.array(dtype=float), dst: wp.array(dtype=float), extra: wp.array(dtype=float)):
     i = wp.tid()
-    if d.porosity[i] == 0.0:
-        if phi[i] > 0.0:
-            wp.atomic_add(overflow, 0, phi[i])
+    p = d.porosity[i]
+    if p == 0.0:
+        dst[i] = 0.0
+        extra[i] = 0.0
         return
-    extra = phi[i] - 1.0
-    if extra > 0.0:
-        phi[i] = 1.0
-        wp.atomic_add(overflow, 0, extra)
-    elif phi[i] < 0.0:
-        phi[i] = 0.0
+    c = src[i]
+    if c > 1.0:
+        dst[i] = 1.0
+        extra[i] = (c - 1.0) * p
+    elif c < 0.0:
+        dst[i] = 0.0
+        extra[i] = c * p
+    else:
+        dst[i] = c
+        extra[i] = 0.0
+
+
+@wp.func
+def fluid_neighbors(d: Level, i: int):
+    x = xyz(i, d.box.n)
+    n = int(0)
+    for k in range(6):
+        y = x + wp.static(FACES[k])
+        if inside(y, d.box.n) and d.porosity[linear(y, d.box.n)] > 0.0:
+            n += 1
+    return n
+
+
+@wp.kernel
+def gather_phi(d: Level, sat: wp.array(dtype=float), extra: wp.array(dtype=float), dst: wp.array(dtype=float)):
+    i = wp.tid()
+    p = d.porosity[i]
+    if p == 0.0:
+        dst[i] = 0.0
+        return
+    c = sat[i]
+    n = fluid_neighbors(d, i)
+    if n == 0:
+        dst[i] = c + extra[i] / p
+        return
+    x = xyz(i, d.box.n)
+    for k in range(6):
+        y = x + wp.static(FACES[k])
+        if not inside(y, d.box.n):
+            continue
+        j = linear(y, d.box.n)
+        if d.porosity[j] == 0.0:
+            continue
+        give = extra[j]
+        nj = fluid_neighbors(d, j)
+        if give != 0.0 and nj > 0:
+            c = c + give / float(nj) / p
+    dst[i] = c
+
+
+@wp.func
+def open_neighbors(d: Level, core: wp.array(dtype=int), i: int):
+    x = xyz(i, d.box.n)
+    n = int(0)
+    for k in range(6):
+        y = x + wp.static(FACES[k])
+        if inside(y, d.box.n):
+            j = linear(y, d.box.n)
+            if d.porosity[j] > 0.0 and core[j] == 0:
+                n += 1
+    return n
+
+
+@wp.kernel
+def gather_phi_open(d: Level, sat: wp.array(dtype=float), extra: wp.array(dtype=float),
+                    dst: wp.array(dtype=float), core: wp.array(dtype=int)):
+    i = wp.tid()
+    p = d.porosity[i]
+    if p == 0.0:
+        dst[i] = 0.0
+        return
+    if core[i] != 0:
+        dst[i] = sat[i] + extra[i] / p
+        return
+    c = sat[i]
+    n = open_neighbors(d, core, i)
+    if n == 0:
+        dst[i] = c + extra[i] / p
+        return
+    x = xyz(i, d.box.n)
+    for k in range(6):
+        y = x + wp.static(FACES[k])
+        if not inside(y, d.box.n):
+            continue
+        j = linear(y, d.box.n)
+        if d.porosity[j] == 0.0 or core[j] != 0:
+            continue
+        give = extra[j]
+        nj = open_neighbors(d, core, j)
+        if give != 0.0 and nj > 0:
+            c = c + give / float(nj) / p
+    dst[i] = c
+
+
+@wp.kernel
+def return_phi(d: Level, phi: wp.array(dtype=float), extra: wp.array(dtype=float)):
+    i = wp.tid()
+    p = d.porosity[i]
+    if p > 0.0:
+        phi[i] = phi[i] + extra[i] / p
 # endregion water
 
 
@@ -1304,6 +1491,7 @@ class Materials:
         phase.latent = float(fluid.get("latent", 2_256_400.0))
         phase.exchange = float(fluid["gas_exchange"])
         phase.compress = float(fluid["compress"])
+        self.bound_sweeps = int(fluid["bound_sweeps"])
         phase.nucleate_h = float(fluid["nucleate_h"])
         phase.film_h = float(fluid["film_h"])
         phase.leidenfrost = float(fluid["leidenfrost_c"]) + K
@@ -1650,6 +1838,7 @@ class Solver:
         self.phase = db.phase
         self.rho_w = db.rho_w
         self.water_rgb = db.water_rgb
+        self.bound_sweeps = db.bound_sweeps
         self.mids = [db.ids[o["material"]] for o in bodies]
         self.thermal = any(o["initial_c"] != db.ambient for o in bodies)
         self.thermal |= any(s.kind == "heat" or (s.kind == "jet" and s.b is not None) for s in sources)
@@ -1688,9 +1877,31 @@ class Solver:
             box = tuple(slice(a + 1, a + n // 2 - 1) for a, n in zip(off[::-1], f.vol))
             ids = np.arange(c.count, dtype=np.int32).reshape(c.vol)[box]
             self.restrict = device_ids(ids.ravel())
+            cover = np.zeros(c.vol, bool)
+            slices = []
+            for a, n, m in zip(off[::-1], f.vol, c.vol):
+                lo_i, hi_i = max(int(a), 0), min(int(a + n // 2), m)
+                slices.append(slice(lo_i, hi_i))
+            cover[tuple(slices)] = True
+            inner = np.zeros(c.vol, bool)
+            inner[1:-1, 1:-1, 1:-1] = (
+                cover[1:-1, 1:-1, 1:-1]
+                & cover[:-2, 1:-1, 1:-1] & cover[2:, 1:-1, 1:-1]
+                & cover[1:-1, :-2, 1:-1] & cover[1:-1, 2:, 1:-1]
+                & cover[1:-1, 1:-1, :-2] & cover[1:-1, 1:-1, 2:])
+            rim = cover & ~inner
+            core = np.zeros(c.count, np.int32)
+            owned = np.zeros(c.count, np.int32)
+            core.reshape(c.vol)[inner] = 1
+            owned.reshape(c.vol)[cover] = 1
+            self.cover = device_ids(np.flatnonzero(cover.ravel()))
+            self.rim = device_ids(np.flatnonzero(rim.ravel()))
+            self.core = wp.array(core, dtype=int)
+            self.owned = wp.array(owned, dtype=int)
             print(f"Nested fine solver {f.vol[::-1]} at {1000 * f.h:g} mm")
         else:
             self.restrict = device_ids(np.empty(0, np.int32))
+            self.cover = self.rim = self.core = self.owned = None
         if self.dilate:
             for g in self.levels:
                 g.history = wp.zeros(g.count, dtype=float)
@@ -1698,6 +1909,10 @@ class Solver:
             for g in self.levels:
                 g.phi = (wp.zeros(g.count, dtype=float), wp.zeros(g.count, dtype=float))
                 g.phi_tmp = wp.zeros(g.count, dtype=float)
+                g.phi_extra = wp.zeros(g.count, dtype=float)
+                g.owned = wp.zeros(g.count, dtype=int)
+            if self.owned is not None:
+                self.grid.owned = self.owned
         self.configure(wind, sources, initial=True)
         self.revoxelize(meshes, initial=True)
         print(f"Systems low-mach={int(self.dilate)} water={int(self.water_on)} "
@@ -1782,6 +1997,7 @@ class Solver:
                 for grid in self.levels:
                     wp.copy(grid.phi[0], grid.phi[self.slot if not grid.fine else 0])
                     self.spill_phi(grid)
+                self.sync_water()
         self.poses.update({k: np.array(self.bodies[k].matrix_world) for k in changes})
         self.revision += 1
         self.capture()
@@ -1790,13 +2006,25 @@ class Solver:
 
     def spill_phi(self, grid):
         src, dst = grid.phi[0], grid.phi_tmp
-        overflow = wp.zeros(1, dtype=float)
-        for _sweep in range(32):
+        dist_a = wp.empty(grid.count, dtype=float)
+        dist_b = wp.empty(grid.count, dtype=float)
+        wp.launch(init_fluid_distance, grid.count, [grid.d, dist_a])
+        sweeps = int(max(grid.shape)) + 2
+        dist_src, dist_dst = dist_a, dist_b
+        for _relax in range(sweeps):
+            wp.launch(relax_fluid_distance, grid.count, [grid.d, dist_src, dist_dst])
+            dist_src, dist_dst = dist_dst, dist_src
+        for _sweep in range(sweeps):
             wp.launch(push_phi, grid.count, [grid.d, src, dst])
-            wp.launch(spill_phi_gpu, grid.count, [grid.d, src, dst])
-            overflow.zero_()
-            wp.launch(clamp_phi, grid.count, [grid.d, dst, overflow])
+            wp.launch(spill_phi_gpu, grid.count, [grid.d, dist_src, src, dst])
             src, dst = dst, src
+        extra = wp.empty(grid.count, dtype=float)
+        for _clamp in range(sweeps):
+            wp.launch(hold_phi, grid.count, [grid.d, src, dst, extra])
+            wp.launch(gather_phi, grid.count, [grid.d, dst, extra, src])
+        wp.launch(hold_phi, grid.count, [grid.d, src, dst, extra])
+        wp.launch(return_phi, grid.count, [grid.d, dst, extra])
+        src = dst
         if src is not grid.phi[0]:
             wp.copy(grid.phi[0], src)
         wp.copy(grid.phi[1], grid.phi[0])
@@ -1809,6 +2037,19 @@ class Solver:
             for verts, tris, sign in self.water_meshes:
                 self.paint_mesh(grid, verts, tris, sign)
             self.spill_phi(grid)
+            phi = grid.phi[0].numpy()
+            print(f"Seed water {grid.h * 1000:g} mm volume {float((phi * grid.p).sum() * grid.h ** 3):.6f} m3", flush=True)
+        self.sync_water()
+
+    def sync_water(self):
+        if self.fine is None:
+            return
+        c, f = self.grid, self.fine
+        wp.launch(restrict_phi, len(self.cover), [c.d, f.d, self.cover, self.off, f.phi[0], c.phi[0]], block_dim=128)
+        wp.launch(clear_exterior, c.count, [c.owned, c.phi[0]])
+        wp.copy(c.phi[1], c.phi[0])
+        phi = c.phi[0].numpy()
+        print(f"Synced water {float((phi * c.p).sum() * c.h ** 3):.6f} m3", flush=True)
 
     def paint_mesh(self, grid, verts, tris, sign):
         if not len(tris):
@@ -1859,14 +2100,39 @@ class Solver:
             wp.launch(transport, (grid.count, d.species), [d, a, b])
         return a, b
 
-    def flow_water(self, grid, state, read):
+    def flow_water(self, grid, state, read, split=False):
         src, dst = grid.phi[read], grid.phi[1 - read]
-        wp.launch(water_advect, grid.count, [grid.d, src, dst, state.flow])
-        wp.launch(water_compress, grid.count, [grid.d, self.phase, dst, grid.phi_tmp])
-        wp.copy(dst, grid.phi_tmp)
+        if split:
+            wp.launch(water_advect_open, grid.count, [grid.d, src, dst, state.flow, self.core])
+        else:
+            wp.launch(water_advect, grid.count, [grid.d, src, dst, state.flow])
+        held, nxt = dst, grid.phi_tmp
+        for _bound in range(self.bound_sweeps):
+            wp.launch(hold_phi, grid.count, [grid.d, held, nxt, grid.phi_extra])
+            if split:
+                wp.launch(gather_phi_open, grid.count, [grid.d, nxt, grid.phi_extra, held, self.core])
+            else:
+                wp.launch(gather_phi, grid.count, [grid.d, nxt, grid.phi_extra, held])
+        wp.launch(hold_phi, grid.count, [grid.d, held, nxt, grid.phi_extra])
+        wp.launch(return_phi, grid.count, [grid.d, nxt, grid.phi_extra])
+        if split:
+            wp.launch(water_compress_open, grid.count, [grid.d, self.phase, nxt, dst, self.core])
+        else:
+            wp.launch(water_compress, grid.count, [grid.d, self.phase, nxt, dst])
+        held, nxt = dst, grid.phi_tmp
+        for _bound in range(self.bound_sweeps):
+            wp.launch(hold_phi, grid.count, [grid.d, held, nxt, grid.phi_extra])
+            if split:
+                wp.launch(gather_phi_open, grid.count, [grid.d, nxt, grid.phi_extra, held, self.core])
+            else:
+                wp.launch(gather_phi, grid.count, [grid.d, nxt, grid.phi_extra, held])
+        wp.launch(hold_phi, grid.count, [grid.d, held, nxt, grid.phi_extra])
+        wp.launch(return_phi, grid.count, [grid.d, nxt, grid.phi_extra])
+        wp.copy(dst, nxt)
         if len(grid.solids):
-            wp.launch(solid_quench, len(grid.solids), [grid.d, self.materials.db, self.phase, state, dst, grid.solids])
-        wp.launch(water_boil, grid.count, [grid.d, self.materials.db, self.phase, state, dst])
+            wp.launch(solid_quench, len(grid.solids),
+                      [grid.d, self.materials.db, self.phase, state, dst, grid.solids, grid.owned, int(split)])
+        wp.launch(water_boil, grid.count, [grid.d, self.materials.db, self.phase, state, dst, grid.owned, int(split)])
 
     def schedule(self, slot):
         c, f = self.grid, self.fine
@@ -1874,12 +2140,14 @@ class Solver:
         for step in range(self.steps):
             _a, b = self.advance(c, slot, step % 24 == 0)
             if self.water_on:
-                self.flow_water(c, b, slot)
+                self.flow_water(c, b, slot, f is not None)
+                if f and len(self.rim):
+                    wp.launch(inject_phi, len(self.rim), [c.d, f.d, self.rim, self.off, c.phi[1 - slot], f.phi[0]],
+                              block_dim=128)
+                    wp.copy(f.phi[1], f.phi[0])
             if f:
                 args = [c.d, f.d, db]
                 for sub in range(2):
-                    if self.water_on and len(f.ghost):
-                        wp.launch(prolong_phi, len(f.ghost), [c.d, f.d, f.ghost, self.off, c.phi[1 - slot], f.phi[sub]])
                     if len(f.ghost):
                         hist = f.history if self.dilate else self.one
                         wp.launch(prolong, len(f.ghost), [*args, f.ghost, self.off, _a, b, 0.5 * sub, f.states[sub],
@@ -1887,12 +2155,11 @@ class Solver:
                     _fa, fb = self.advance(f, sub, (2 * step + sub) % 24 == 0)
                     if self.water_on:
                         self.flow_water(f, fb, sub)
+                        wp.launch(restrict_phi, len(self.cover), [c.d, f.d, self.cover, self.off, f.phi[1 - sub], c.phi[1 - slot]],
+                                  block_dim=128)
                 if len(self.restrict):
                     wp.launch(restrict_patch, len(self.restrict), [*args, self.restrict, self.off, f.states[0], b],
                               block_dim=128)
-                    if self.water_on:
-                        wp.launch(restrict_phi, len(self.restrict), [c.d, f.d, self.restrict, self.off, f.phi[0], c.phi[1 - slot]],
-                                  block_dim=128)
                     if self.dilate:
                         wp.launch(lock_temp, len(self.restrict), [self.restrict, b.air, c.history])
             slot = 1 - slot
@@ -2039,8 +2306,8 @@ class Solver:
         enthalpy = float(((1.0 - g.p[solid]) * energy[solid]).sum() * vol) if self.thermal else 0.0
         water = 0.0
         if self.water_on:
-            phi = g.phi[self.slot].numpy()
-            water = float((phi * g.p).sum() * vol)
+            phi = g.phi[self.slot].numpy().astype(np.float64)
+            water = float((phi * g.p.astype(np.float64)).sum() * vol)
         flow = self.state(g).flow.numpy()
         mass = float(((1.0 + flow[:, 3]) * g.p).sum() * vol)
         mom = (flow[:, :3] * self.scale * (g.p * vol)[:, None]).sum(0)

@@ -163,14 +163,14 @@ def fill_fog(c: Level, a: State, f: Level, b: State, fog: Fog, src: wp.array(dty
     color += wp.vec3(1.0, 0.55, 0.18) * warmth
     amount = spent + vapor + fuel + warmth + plume
     if fog.liquid != 0:
-        wet = scalar(f.box, x, fog.phi_fine) if fine else scalar(c.box, x, fog.phi)
+        wet = scalar(c.box, x, fog.phi)
         if wet > fog.water_wet:
             color = fog.water_rgb * (fog.water_gain * (1.0 + wet))
             amount = wp.max(amount, fog.water_amount * wet)
     fog.mist[i] = pack(color, amount)
     fog.glow[i] = ramp(h, fog.heat, fog.colors) * (45.0 * hot * hot) + wp.vec3(1.0, 0.76, 0.28) * (28.0 * fire)
     if fog.liquid != 0:
-        wet = scalar(f.box, x, fog.phi_fine) if fine else scalar(c.box, x, fog.phi)
+        wet = scalar(c.box, x, fog.phi)
         if wet > fog.water_wet:
             fog.glow[i] = fog.water_rgb * (0.35 + 0.85 * wet)
     emitter = wp.max(jet, wp.max(draft, fire))
@@ -678,11 +678,11 @@ class Pool:
         self.mat = mat
 
     def update(self, solver):
-        g = solver.levels[-1]
+        g = solver.grid if solver.fine is not None else solver.levels[-1]
         phi = g.phi[0 if g.fine else solver.slot].numpy().reshape(g.vol).astype(np.float32)
         solid = (g.p <= 0.0).reshape(g.vol)
         phi = np.where(solid, 0.0, phi)
-        for _ in range(2):
+        for _ in range(1):
             acc = phi.copy()
             acc[1:] += phi[:-1]
             acc[:-1] += phi[1:]
@@ -887,9 +887,9 @@ class View:
             if ob == self.ground or ob.mode == "EDIT" or ob["fluid"]:
                 continue
             rgb = np.tile(np.array([0.12, 0.18, 0.42], np.float32), (len(ob.data.vertices), 1))
-            for verts, ids in maps:
-                t = np.clip((vm[ids] - lo) / span, 0.0, 1.0)
-                rgb[verts] = np.stack((t, 0.15 + 0.7 * (1.0 - np.abs(2.0 * t - 1.0)), 1.0 - t), axis=1)
+            verts, ids = maps[0]
+            t = np.clip((vm[ids] - lo) / span, 0.0, 1.0)
+            rgb[verts] = np.stack((t, 0.15 + 0.7 * (1.0 - np.abs(2.0 * t - 1.0)), 1.0 - t), axis=1)
             rgba = np.concatenate((rgb, np.ones((len(rgb), 1), np.float32)), axis=1).astype(np.float32)
             mesh = ob.data
             color = mesh.color_attributes.get("fea") or mesh.color_attributes.new("fea", "FLOAT_COLOR", "POINT")

@@ -472,7 +472,9 @@
     "film_h": 280.0,
     "leidenfrost_c": 180.0,
     "chf_wm2": 1100000.0,
-    "film_emissivity": 0.8
+    "film_emissivity": 0.8,
+    "added_mass": 1.0,
+    "drag_cd": 1.0
   },
   "structural": {
     "default": {

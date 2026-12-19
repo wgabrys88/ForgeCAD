@@ -152,7 +152,7 @@ def fill_fog(c: Level, a: State, f: Level, b: State, fog: Fog, src: wp.array(dty
     h = wp.max(0.0, sig[0])
     draft = 1.0 - wp.exp(-h / 22.0)
     spent = 6.5 * (1.0 - wp.exp(-wp.max(0.0, sig[1]) / 0.12))
-    vapor = 2.6 * (1.0 - wp.exp(-sig[3] / 0.004))
+    vapor = 0.85 * (1.0 - wp.exp(-sig[3] / 0.02))
     fuel = 1.6 * (1.0 - wp.exp(-sig[2] / 0.004))
     plume = 2.2 * (1.0 - wp.exp(-dye * 2.5))
     fire = 1.0 - wp.exp(-flame / 18000.0)
@@ -162,17 +162,8 @@ def fill_fog(c: Level, a: State, f: Level, b: State, fog: Fog, src: wp.array(dty
     color += wp.vec3(0.26, 0.20, 0.14) * fuel + wp.vec3(0.12, 0.92, 0.52) * plume
     color += wp.vec3(1.0, 0.55, 0.18) * warmth
     amount = spent + vapor + fuel + warmth + plume
-    if fog.liquid != 0:
-        wet = scalar(c.box, x, fog.phi)
-        if wet > fog.water_wet:
-            color = fog.water_rgb * (fog.water_gain * (1.0 + wet))
-            amount = wp.max(amount, fog.water_amount * wet)
     fog.mist[i] = pack(color, amount)
     fog.glow[i] = ramp(h, fog.heat, fog.colors) * (45.0 * hot * hot) + wp.vec3(1.0, 0.76, 0.28) * (28.0 * fire)
-    if fog.liquid != 0:
-        wet = scalar(c.box, x, fog.phi)
-        if wet > fog.water_wet:
-            fog.glow[i] = fog.water_rgb * (0.35 + 0.85 * wet)
     emitter = wp.max(jet, wp.max(draft, fire))
     if wp.dot(fog.wind, fog.wind) > 0.0:
         width = fog.width
@@ -370,13 +361,20 @@ def attach_fea(mat):
     if not tree or tree.nodes.get("FeaMix"):
         return
     principled = next((n for n in tree.nodes if n.type == "BSDF_PRINCIPLED"), None)
-    if principled is None:
+    if principled is not None:
+        sock = principled.inputs["Base Color"]
+        src = sock.links[0].from_socket if sock.links else tuple(sock.default_value)
+        mix = node(tree, "MixRGB", 0.0, src, attribute(tree, "fea"))
+        mix.name = "FeaMix"
+        tree.links.new(mix.outputs[0], sock)
         return
-    sock = principled.inputs["Base Color"]
-    src = sock.links[0].from_socket if sock.links else tuple(sock.default_value)
-    mix = node(tree, "MixRGB", 0.0, src, attribute(tree, "fea"))
+    output = next((n for n in tree.nodes if n.type == "OUTPUT_MATERIAL" and n.is_active_output), None)
+    if output is None or not output.inputs["Surface"].links:
+        return
+    src = output.inputs["Surface"].links[0].from_socket
+    mix = node(tree, "MixShader", 0.0, src, node(tree, "Emission", attribute(tree, "fea"), 1.0).outputs[0])
     mix.name = "FeaMix"
-    tree.links.new(mix.outputs[0], sock)
+    tree.links.new(mix.outputs[0], output.inputs["Surface"])
 
 
 def surface(m, vis, radius=0.0):
@@ -511,10 +509,9 @@ class Volume:
         self.obj.hide_render = self.obj.hide_viewport = False
         self.paths.append(path)
         if len(self.paths) > self.vis["air_files"]:
-            try:
-                self.paths.pop(0).unlink(missing_ok=True)
-            except PermissionError:
-                pass
+            stale = self.paths.pop(0)
+            if stale.exists():
+                stale.unlink()
         print(f"Air volume {self.shape} written in {elapsed:.3f} s", flush=True)
 
     def close(self):
@@ -678,11 +675,44 @@ class Pool:
         self.mat = mat
 
     def update(self, solver):
-        g = solver.grid if solver.fine is not None else solver.levels[-1]
-        phi = g.phi[0 if g.fine else solver.slot].numpy().reshape(g.vol).astype(np.float32)
-        solid = (g.p <= 0.0).reshape(g.vol)
-        phi = np.where(solid, 0.0, phi)
-        for _ in range(1):
+        c = solver.grid
+        if solver.fine is None:
+            g = c
+            phi = c.phi[solver.slot].numpy().reshape(c.vol).astype(np.float32)
+            solid = (c.p <= 0.0).reshape(c.vol)
+        else:
+            f = solver.fine
+            h = f.h
+            shape = np.maximum(np.ceil((c.high - c.lo) / h).astype(int), 1)
+            nx, ny, nz = (int(v) for v in shape)
+            zz, yy, xx = np.indices((nz, ny, nx))
+            pts = c.lo + (np.stack((xx, yy, zz), -1) + 0.5) * h
+            coarse = np.clip(c.phi[solver.slot].numpy().reshape(c.vol).astype(np.float32), 0.0, 1.0)
+            cp = c.p.reshape(c.vol)
+            src = (pts - c.lo) / c.h - 0.5
+            base = np.floor(src).astype(int)
+            frac = (src - base).astype(np.float32)
+            phi = np.zeros(pts.shape[:3], np.float32)
+            solid_w = np.zeros(pts.shape[:3], np.float32)
+            for dz, dy, dx in ((0, 0, 0), (0, 0, 1), (0, 1, 0), (0, 1, 1), (1, 0, 0), (1, 0, 1), (1, 1, 0), (1, 1, 1)):
+                zz = np.clip(base[..., 2] + dz, 0, c.shape[2] - 1)
+                yy = np.clip(base[..., 1] + dy, 0, c.shape[1] - 1)
+                xx = np.clip(base[..., 0] + dx, 0, c.shape[0] - 1)
+                w = ((frac[..., 2] if dz else 1.0 - frac[..., 2])
+                     * (frac[..., 1] if dy else 1.0 - frac[..., 1])
+                     * (frac[..., 0] if dx else 1.0 - frac[..., 0]))
+                phi += w * coarse[zz, yy, xx]
+                solid_w += w * (cp[zz, yy, xx] <= 0.0)
+            solid = solid_w >= 0.5
+            inside = np.all((pts >= f.lo) & (pts < f.high), axis=-1)
+            fid = np.clip(np.floor((pts - f.lo) / f.h).astype(int), 0, f.shape - 1)
+            fine = f.phi[0].numpy().reshape(f.vol).astype(np.float32)
+            fp = f.p.reshape(f.vol)
+            phi = np.where(inside, fine[fid[..., 2], fid[..., 1], fid[..., 0]], phi)
+            solid = np.where(inside, fp[fid[..., 2], fid[..., 1], fid[..., 0]] <= 0.0, solid)
+            g = type("Vis", (), {"vol": (nz, ny, nx), "lo": c.lo, "h": h})()
+        phi = np.clip(np.where(solid, 0.0, phi), 0.0, 1.0)
+        for _ in range(2):
             acc = phi.copy()
             acc[1:] += phi[:-1]
             acc[:-1] += phi[1:]
@@ -694,74 +724,103 @@ class Pool:
             phi[solid] = 0.0
         iso = float(self.vis["water_iso"])
         nz, ny, nx = g.vol
-        c000 = phi[:-1, :-1, :-1]
-        c100 = phi[:-1, :-1, 1:]
-        c010 = phi[:-1, 1:, :-1]
-        c110 = phi[:-1, 1:, 1:]
-        c001 = phi[1:, :-1, :-1]
-        c101 = phi[1:, :-1, 1:]
-        c011 = phi[1:, 1:, :-1]
-        c111 = phi[1:, 1:, 1:]
-        cube = np.stack((c000, c100, c010, c110, c001, c101, c011, c111), 0)
-        wet = cube >= iso
-        cross = wet.any(0) & ~wet.all(0)
-        cells = np.argwhere(cross)
-        if not len(cells):
+        wet = phi >= iso
+        if not np.any(wet):
             if self.obj:
                 self.obj.hide_viewport = self.obj.hide_render = True
             return
-        edges = ((0, 1), (2, 3), (4, 5), (6, 7), (0, 2), (1, 3), (4, 6), (5, 7),
-                 (0, 4), (1, 5), (2, 6), (3, 7))
-        corner = np.array(((0, 0, 0), (1, 0, 0), (0, 1, 0), (1, 1, 0),
-                           (0, 0, 1), (1, 0, 1), (0, 1, 1), (1, 1, 1)), np.float32)
-        vals = cube[:, cells[:, 0], cells[:, 1], cells[:, 2]].T
-        pts = np.zeros((len(cells), 3), np.float32)
-        hits = np.zeros(len(cells), np.float32)
-        for a, b in edges:
-            va, vb = vals[:, a], vals[:, b]
-            cut = (va >= iso) != (vb >= iso)
-            denom = vb - va
-            t = np.zeros(len(cells), np.float32)
-            t[cut] = (iso - va[cut]) / np.where(np.abs(denom[cut]) < 1.0e-8, 1.0, denom[cut])
-            pts[cut] += corner[a] + (corner[b] - corner[a]) * t[cut, None]
-            hits[cut] += 1.0
-        pts /= np.maximum(hits, 1.0)[:, None]
-        origin = g.lo + (cells[:, ::-1].astype(np.float32) + 0.5) * g.h
-        verts = origin + pts * g.h
-        index = -np.ones(cross.shape, np.int32)
-        index[cells[:, 0], cells[:, 1], cells[:, 2]] = np.arange(len(cells), dtype=np.int32)
+        top = np.where(wet, np.arange(nz)[:, None, None], -1).max(0)
+        roof = np.where(solid, np.arange(nz)[:, None, None], -1).max(0)
+        roof_d = roof.copy()
+        roof_d[:, 1:] = np.maximum(roof_d[:, 1:], roof[:, :-1])
+        roof_d[:, :-1] = np.maximum(roof_d[:, :-1], roof[:, 1:])
+        roof_d[1:] = np.maximum(roof_d[1:], roof[:-1])
+        roof_d[:-1] = np.maximum(roof_d[:-1], roof[1:])
+        live0 = top >= 0
+        waterline = float(np.median(top[live0])) if np.any(live0) else -1.0
+        ground = int(np.median(roof))
+        body = roof > ground
+        covered = body & ((top < 0) | (top <= roof_d))
+        shore = covered.copy()
+        shore[:, 1:] |= covered[:, :-1]
+        shore[:, :-1] |= covered[:, 1:]
+        shore[1:] |= covered[:-1]
+        shore[:-1] |= covered[1:]
+        covered = covered | (shore & (top < 0) & body)
+        if waterline >= 0.0:
+            top = np.where(covered, int(round(waterline)), top)
+        else:
+            top = np.where(covered, -1, top)
+        height = np.full((ny, nx), np.nan, np.float32)
+        live = top >= 0
+        pool = np.ones((ny, nx), bool)
+        if solver.water_boxes:
+            yy, xx = np.indices((ny, nx))
+            px = g.lo[0] + (xx + 0.5) * g.h
+            py = g.lo[1] + (yy + 0.5) * g.h
+            pool = np.zeros((ny, nx), bool)
+            for lo, hi in solver.water_boxes:
+                pool |= ((px >= lo[0] - g.h) & (px <= hi[0] + g.h)
+                         & (py >= lo[1] - g.h) & (py <= hi[1] + g.h))
+        for _ in range(max(ny, nx)):
+            near = live.copy()
+            near[:, 1:] |= live[:, :-1]
+            near[:, :-1] |= live[:, 1:]
+            near[1:] |= live[:-1]
+            near[:-1] |= live[1:]
+            fill = near & ~live & pool
+            if not np.any(fill):
+                break
+            acc = np.zeros_like(top)
+            cnt = np.zeros_like(top)
+            for dy, dx in ((0, 1), (0, -1), (1, 0), (-1, 0)):
+                src = np.roll(np.roll(top, dy, 0), dx, 1)
+                ok = np.roll(np.roll(live, dy, 0), dx, 1)
+                acc += np.where(ok, src, 0)
+                cnt += ok
+            top = np.where(fill & (cnt > 0), acc // np.maximum(cnt, 1), top)
+            live = top >= 0
+        z0 = np.clip(top, 0, nz - 1)
+        yy, xx = np.indices((ny, nx))
+        below = phi[z0, yy, xx]
+        above = np.where(z0 + 1 < nz, phi[np.clip(z0 + 1, 0, nz - 1), yy, xx], 0.0)
+        frac = np.clip((below - iso) / np.maximum(below - above, 1.0e-6), 0.0, 1.0)
+        height[live] = g.lo[2] + (z0[live] + 0.5 + frac[live]) * g.h
+        splash = live & (top > int(round(waterline)) + 1) if waterline >= 0.0 else np.zeros_like(live)
+        for _ in range(4):
+            acc = np.nan_to_num(height, nan=0.0)
+            cnt = live.astype(np.float32)
+            acc[:, 1:] += np.nan_to_num(height[:, :-1], nan=0.0)
+            cnt[:, 1:] += live[:, :-1]
+            acc[:, :-1] += np.nan_to_num(height[:, 1:], nan=0.0)
+            cnt[:, :-1] += live[:, 1:]
+            acc[1:] += np.nan_to_num(height[:-1], nan=0.0)
+            cnt[1:] += live[:-1]
+            acc[:-1] += np.nan_to_num(height[1:], nan=0.0)
+            cnt[:-1] += live[1:]
+            height[live] = acc[live] / np.maximum(cnt[live], 1.0)
+        if waterline >= 0.0:
+            cap = g.lo[2] + (waterline + 1.5) * g.h
+            height[live & ~splash] = np.minimum(height[live & ~splash], cap)
+        index = -np.ones((ny, nx), np.int32)
+        ys, xs = np.nonzero(live)
+        verts = np.column_stack((g.lo[0] + (xs + 0.5) * g.h, g.lo[1] + (ys + 0.5) * g.h, height[ys, xs])).astype(np.float32)
+        index[ys, xs] = np.arange(len(verts), dtype=np.int32)
         faces = []
-        dz, dy, dx = cross.shape
-        for axis in range(3):
-            vol_axis = 2 - axis
-            step = [0, 0, 0]
-            step[vol_axis] = 1
-            src = cells
-            dst = cells + np.array(step)
-            limit = np.array(cross.shape)
-            valid = np.all(dst < limit, axis=1)
-            src, dst = src[valid], dst[valid]
-            v0 = phi[src[:, 0], src[:, 1], src[:, 2]]
-            s1 = src.copy()
-            s1[:, vol_axis] += 1
-            v1 = phi[s1[:, 0], s1[:, 1], s1[:, 2]]
-            hit = (v0 >= iso) != (v1 >= iso)
-            src = src[hit]
-            if not len(src):
-                continue
-            off_a = [0, 0, 0]
-            off_b = [0, 0, 0]
-            off_a[(vol_axis + 1) % 3] = 1
-            off_b[(vol_axis + 2) % 3] = 1
-            c00 = src
-            c10 = src - np.array(off_a)
-            c01 = src - np.array(off_b)
-            c11 = src - np.array(off_a) - np.array(off_b)
-            ok = np.all((c10 >= 0) & (c01 >= 0) & (c11 >= 0) & (c00 < limit), axis=1)
-            cols = [index[c[ok, 0], c[ok, 1], c[ok, 2]] for c in (c00, c10, c11, c01)]
-            good = (cols[0] >= 0) & (cols[1] >= 0) & (cols[2] >= 0) & (cols[3] >= 0)
-            for q in zip(*(col[good] for col in cols)):
-                faces.append(tuple(int(v) for v in q))
+        for y in range(ny - 1):
+            for x in range(nx - 1):
+                ids = (index[y, x], index[y, x + 1], index[y + 1, x + 1], index[y + 1, x])
+                live_ids = [i for i in ids if i >= 0]
+                if len(live_ids) < 3:
+                    continue
+                corners = ((y, x), (y, x + 1), (y + 1, x + 1), (y + 1, x))
+                zs = [height[yy, xx] for (yy, xx), idx in zip(corners, ids) if idx >= 0]
+                if max(zs) - min(zs) > 3.5 * g.h:
+                    continue
+                if len(live_ids) == 4:
+                    faces.append(ids)
+                else:
+                    faces.append(tuple(live_ids))
         if not faces:
             if self.obj:
                 self.obj.hide_viewport = self.obj.hide_render = True
@@ -775,6 +834,8 @@ class Pool:
             mesh.clear_geometry()
             mesh.from_pydata(verts.tolist(), [], faces)
             mesh.update()
+        mesh = self.obj.data
+        mesh.shade_smooth()
         self.obj.hide_viewport = self.obj.hide_render = False
 
 
@@ -875,23 +936,47 @@ class View:
         if not self.samples:
             self.surfaces(solver)
         vm = solver.grid.vm.numpy()
-        solid = solver.grid.p < 1.0
+        g = solver.grid
+        solid = g.p < 1.0
         live = vm[solid]
-        lo = float(np.percentile(live, 5)) if live.size else 0.0
-        hi = float(np.percentile(live, 95)) if live.size else 1.0
-        span = max(hi - lo, 1.0)
         print(f"FEA von Mises Pa min {float(live.min()) if live.size else 0:.3e} "
               f"p50 {float(np.percentile(live, 50)) if live.size else 0:.3e} "
-              f"p95 {hi:.3e} max {float(live.max()) if live.size else 0:.3e}", flush=True)
-        for ob, maps, _temp, _ids in self.samples:
-            if ob == self.ground or ob.mode == "EDIT" or ob["fluid"]:
+              f"p95 {float(np.percentile(live, 95)) if live.size else 0:.3e} "
+              f"max {float(live.max()) if live.size else 0:.3e}", flush=True)
+        painted = []
+        samples = []
+        for ob in self.bodies:
+            if ob.mode == "EDIT" or ob["fluid"]:
                 continue
-            rgb = np.tile(np.array([0.12, 0.18, 0.42], np.float32), (len(ob.data.vertices), 1))
-            verts, ids = maps[0]
-            t = np.clip((vm[ids] - lo) / span, 0.0, 1.0)
-            rgb[verts] = np.stack((t, 0.15 + 0.7 * (1.0 - np.abs(2.0 * t - 1.0)), 1.0 - t), axis=1)
-            rgba = np.concatenate((rgb, np.ones((len(rgb), 1), np.float32)), axis=1).astype(np.float32)
             mesh = ob.data
+            co = np.empty((len(mesh.vertices), 3), np.float32)
+            mesh.vertices.foreach_get("co", co.ravel())
+            matrix = np.asarray(ob.matrix_world, np.float32)
+            co = co @ matrix[:3, :3].T + matrix[:3, 3]
+            ijk = np.clip(np.floor((co - g.lo) / g.h).astype(int), 1, g.shape - 2)
+            acc = np.zeros(len(co), np.float32)
+            cnt = np.zeros(len(co), np.float32)
+            for dz in (-1, 0, 1):
+                for dy in (-1, 0, 1):
+                    for dx in (-1, 0, 1):
+                        ids = g.indices(g.lo + (ijk + (dx, dy, dz) + 0.5) * g.h)
+                        hit = solid[ids]
+                        acc += np.where(hit, vm[ids], 0.0)
+                        cnt += hit
+            sample = np.divide(acc, np.maximum(cnt, 1.0))
+            painted.append((mesh, sample))
+            samples.append(sample)
+        scale = np.concatenate(samples) if samples else np.zeros(1, np.float32)
+        hot = scale[scale > 0.0]
+        use = hot if hot.size else scale
+        lo = float(np.percentile(use, 5)) if use.size else 0.0
+        hi = float(np.percentile(use, 95)) if use.size else 1.0
+        span = max(hi - lo, 1.0)
+        print(f"FEA surface Pa p5 {lo:.3e} p95 {hi:.3e}", flush=True)
+        for mesh, sample in painted:
+            t = np.clip((sample - lo) / span, 0.0, 1.0)
+            rgb = np.stack((t, 0.15 + 0.7 * (1.0 - np.abs(2.0 * t - 1.0)), 1.0 - t), axis=1)
+            rgba = np.concatenate((rgb, np.ones((len(rgb), 1), np.float32)), axis=1).astype(np.float32)
             color = mesh.color_attributes.get("fea") or mesh.color_attributes.new("fea", "FLOAT_COLOR", "POINT")
             color.data.foreach_set("color", rgba.ravel())
             mesh.update()
@@ -906,7 +991,8 @@ class View:
                 continue
             mix = tree.nodes.get("FeaMix")
             if mix:
-                mix.inputs[0].default_value = value
+                photo = any(n.type == "TEX_IMAGE" for n in tree.nodes)
+                mix.inputs[0].default_value = value * (0.22 if photo else 1.0)
 
     def present(self, solver, data, frame, ui, fog_due, line_due, wait=False):
         if fog_due or (ui.fea and wait):
@@ -914,7 +1000,7 @@ class View:
         if ui.fea and (fog_due or wait):
             solver.solve_fea()
             self.overlay(solver)
-            self.fea_factor(1.0)
+            self.fea_factor(0.72)
         elif not ui.fea:
             self.fea_factor(0.0)
         want = ui.smoke or solver.thermal or solver.water_on or solver.grid.d.species
@@ -950,7 +1036,7 @@ class View:
         path.parent.mkdir(parents=True, exist_ok=True)
         if self.area:
             with bpy.context.temp_override(window=self.window, area=self.area):
-                end = perf_counter() + 0.5
+                end = perf_counter() + 4.0
                 while perf_counter() < end:
                     bpy.ops.wm.redraw_timer(type="DRAW_WIN_SWAP", iterations=1)
                 bpy.ops.screen.screenshot(filepath=str(path), check_existing=False)

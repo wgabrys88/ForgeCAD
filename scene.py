@@ -311,7 +311,9 @@ def inputs(args, world):
                 if second and row.get(second) is not None:
                     values.append(row[second])
                 yield kind, values
-        for raw in getattr(args, flag.replace("-", "_")):
+        rows = {"heat-source": args.heat_source, "porous": args.porous, "jet": args.jet,
+                "outlet": args.outlet, "species": args.species}[flag]
+        for raw in rows:
             yield kind, [v.strip() for v in raw.split(",")]
 
 

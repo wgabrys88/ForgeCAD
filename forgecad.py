@@ -1,6 +1,7 @@
 import math
 import site
 import sys
+import traceback
 from pathlib import Path
 from time import perf_counter
 
@@ -15,7 +16,7 @@ import bpy
 import numpy as np
 import warp as wp
 from mathutils import Matrix, Quaternion, Vector
-from physics import FPS, Solver
+from physics import FPS, GRAVITY, Solver
 from scene import KINDS, arguments, assemble, evaluated, indicator, inputs, read_source, settings
 from view import View
 
@@ -239,23 +240,28 @@ class Application:
             contacts = []
             low = pts[:, 2] - floor
             hit = np.flatnonzero(low < 0.25 * g.h)
-            for i in hit:
-                contacts.append((pts[i], np.array([0.0, 0.0, 1.0]), max(0.0, -float(low[i]))))
+            if len(hit):
+                contacts.append((pts[hit].mean(0), np.array([0.0, 0.0, 1.0]), max(0.0, -float(low.min()))))
             inside = np.all((pts >= g.lo) & (pts < g.high), axis=1)
             ids = g.indices(np.clip(pts, g.lo, g.high - 1.0e-6))
-            static = (~inside) | ((g.owner[ids] >= 0) & (g.owner[ids] != k) & (g.p[ids] < 1.0))
-            for i in np.flatnonzero(static):
-                p = pts[i]
+            centers = g.centers(ids)
+            support = (g.p[ids] < 1.0) & (centers[:, 2] < floor + 0.51 * g.h)
+            static = (~inside) | ((g.owner[ids] != k) & (g.p[ids] < 1.0) & ~support)
+            blocked = np.flatnonzero(static)
+            if len(blocked):
+                p = pts[blocked].mean(0)
                 n = p - com[k]
                 nrm = np.linalg.norm(n)
                 n = n / nrm if nrm else np.array([0.0, 0.0, 1.0])
-                contacts.append((p, n, 0.25 * g.h))
+                contacts.append((p, n, 0.15 * g.h))
+            shift = np.zeros(3)
             for p, n, pen in contacts:
                 r = p - com[k]
                 v = vel[k] + np.cross(omega[k], r)
                 vn = float(np.dot(v, n))
                 if vn < 0.0 or pen > 0.0:
-                    jn = -(1.0 + restitution) * min(vn, 0.0) * m
+                    bounce = 0.0 if abs(vn) <= GRAVITY / FPS else restitution
+                    jn = -(1.0 + bounce) * min(vn, 0.0) * m
                     jn += baumgarte * pen * m * FPS
                     impulse = jn * n
                     vt = v - vn * n
@@ -265,9 +271,10 @@ class Application:
                         impulse -= jt * vt / speed
                     vel[k] = vel[k] + impulse / m
                     omega[k] = omega[k] + inv_i[k] * np.cross(r, impulse)
-                    if pen > 0.0:
-                        ob.location = ob.location + Vector(n * (baumgarte * pen))
+                    shift += n * (baumgarte * pen)
                     touched = True
+            if np.any(shift):
+                ob.location = ob.location + Vector(shift)
         self.solver.vel.assign(vel.astype(np.float32))
         self.solver.omega.assign(omega.astype(np.float32))
         if touched:
@@ -354,6 +361,11 @@ class Application:
             self.view.volume.flush()
         if self.args.shot:
             self.view.shot(self.args.shot)
+        if self.solver and self.solver.fsi_on:
+            for k, ob in enumerate(self.view.bodies):
+                if self.solver.dynamic[k]:
+                    loc = ob.matrix_world.translation
+                    print(f"{ob['body']} pose m {loc.x:.4f} {loc.y:.4f} {loc.z:.4f}", flush=True)
         if self.solver and self.solver.thermal and self.last_data:
             for k, ob in enumerate(self.view.bodies):
                 values = self.last_data["surface"][self.grid.owner == k]
@@ -500,8 +512,10 @@ class Session:
             if bpy.app.background and app.phase == "Ready":
                 return None
             return 0.0 if app.phase == "Running" else 0.033
-        except Exception as exc:
-            raise RuntimeError(str(exc)) from exc
+        except Exception:
+            traceback.print_exc()
+            self.close()
+            raise
 
     def close(self):
         if APP:

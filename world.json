@@ -447,7 +447,7 @@
     "water_wet": 0.55,
     "water_gain": 1.1,
     "water_amount": 0.35,
-    "water_alpha": 0.88,
+    "water_alpha": 1.0,
     "fog_interval_s": 0.55,
     "line_interval_s": 0.55,
     "tick_budget_s": 0.4,

@@ -9,6 +9,7 @@ from time import perf_counter
 import bpy
 import numpy as np
 import warp as wp
+import warp.geometry
 from mathutils import Euler, Quaternion, Vector
 from physics import CORNERS, FACES, FPS, K, OXYGEN, Box, Level, State, center, corner_weight, inside, linear, pack, velocity, xyz
 
@@ -712,127 +713,57 @@ class Pool:
             solid = np.where(inside, fp[fid[..., 2], fid[..., 1], fid[..., 0]] <= 0.0, solid)
             g = type("Vis", (), {"vol": (nz, ny, nx), "lo": c.lo, "h": h})()
         phi = np.clip(np.where(solid, 0.0, phi), 0.0, 1.0)
-        for _ in range(2):
-            acc = phi.copy()
-            acc[1:] += phi[:-1]
-            acc[:-1] += phi[1:]
-            acc[:, 1:] += phi[:, :-1]
-            acc[:, :-1] += phi[:, 1:]
-            acc[:, :, 1:] += phi[:, :, :-1]
-            acc[:, :, :-1] += phi[:, :, 1:]
-            phi = acc / 7.0
-            phi[solid] = 0.0
+        acc = phi.copy()
+        acc[1:] += phi[:-1]
+        acc[:-1] += phi[1:]
+        acc[:, 1:] += phi[:, :-1]
+        acc[:, :-1] += phi[:, 1:]
+        acc[:, :, 1:] += phi[:, :, :-1]
+        acc[:, :, :-1] += phi[:, :, 1:]
+        phi = acc / 7.0
+        phi[solid] = 0.0
         iso = float(self.vis["water_iso"])
-        nz, ny, nx = g.vol
-        wet = phi >= iso
-        if not np.any(wet):
-            if self.obj:
-                self.obj.hide_viewport = self.obj.hide_render = True
-            return
+        wet = (~solid) & (phi >= iso)
+        nz = phi.shape[0]
         top = np.where(wet, np.arange(nz)[:, None, None], -1).max(0)
-        roof = np.where(solid, np.arange(nz)[:, None, None], -1).max(0)
-        roof_d = roof.copy()
-        roof_d[:, 1:] = np.maximum(roof_d[:, 1:], roof[:, :-1])
-        roof_d[:, :-1] = np.maximum(roof_d[:, :-1], roof[:, 1:])
-        roof_d[1:] = np.maximum(roof_d[1:], roof[:-1])
-        roof_d[:-1] = np.maximum(roof_d[:-1], roof[1:])
-        live0 = top >= 0
-        waterline = float(np.median(top[live0])) if np.any(live0) else -1.0
-        ground = int(np.median(roof))
-        body = roof > ground
-        covered = body & ((top < 0) | (top <= roof_d))
-        shore = covered.copy()
-        shore[:, 1:] |= covered[:, :-1]
-        shore[:, :-1] |= covered[:, 1:]
-        shore[1:] |= covered[:-1]
-        shore[:-1] |= covered[1:]
-        covered = covered | (shore & (top < 0) & body)
-        if waterline >= 0.0:
-            top = np.where(covered, int(round(waterline)), top)
-        else:
-            top = np.where(covered, -1, top)
-        height = np.full((ny, nx), np.nan, np.float32)
-        live = top >= 0
-        pool = np.ones((ny, nx), bool)
-        if solver.water_boxes:
-            yy, xx = np.indices((ny, nx))
-            px = g.lo[0] + (xx + 0.5) * g.h
-            py = g.lo[1] + (yy + 0.5) * g.h
-            pool = np.zeros((ny, nx), bool)
-            for lo, hi in solver.water_boxes:
-                pool |= ((px >= lo[0] - g.h) & (px <= hi[0] + g.h)
-                         & (py >= lo[1] - g.h) & (py <= hi[1] + g.h))
-        for _ in range(max(ny, nx)):
-            near = live.copy()
-            near[:, 1:] |= live[:, :-1]
-            near[:, :-1] |= live[:, 1:]
-            near[1:] |= live[:-1]
-            near[:-1] |= live[1:]
-            fill = near & ~live & pool
-            if not np.any(fill):
-                break
-            acc = np.zeros_like(top)
-            cnt = np.zeros_like(top)
-            for dy, dx in ((0, 1), (0, -1), (1, 0), (-1, 0)):
-                src = np.roll(np.roll(top, dy, 0), dx, 1)
-                ok = np.roll(np.roll(live, dy, 0), dx, 1)
-                acc += np.where(ok, src, 0)
-                cnt += ok
-            top = np.where(fill & (cnt > 0), acc // np.maximum(cnt, 1), top)
-            live = top >= 0
-        z0 = np.clip(top, 0, nz - 1)
-        yy, xx = np.indices((ny, nx))
-        below = phi[z0, yy, xx]
-        above = np.where(z0 + 1 < nz, phi[np.clip(z0 + 1, 0, nz - 1), yy, xx], 0.0)
-        frac = np.clip((below - iso) / np.maximum(below - above, 1.0e-6), 0.0, 1.0)
-        height[live] = g.lo[2] + (z0[live] + 0.5 + frac[live]) * g.h
-        splash = live & (top > int(round(waterline)) + 1) if waterline >= 0.0 else np.zeros_like(live)
+        shore = top.copy()
         for _ in range(4):
-            acc = np.nan_to_num(height, nan=0.0)
-            cnt = live.astype(np.float32)
-            acc[:, 1:] += np.nan_to_num(height[:, :-1], nan=0.0)
-            cnt[:, 1:] += live[:, :-1]
-            acc[:, :-1] += np.nan_to_num(height[:, 1:], nan=0.0)
-            cnt[:, :-1] += live[:, 1:]
-            acc[1:] += np.nan_to_num(height[:-1], nan=0.0)
-            cnt[1:] += live[:-1]
-            acc[:-1] += np.nan_to_num(height[1:], nan=0.0)
-            cnt[:-1] += live[1:]
-            height[live] = acc[live] / np.maximum(cnt[live], 1.0)
-        if waterline >= 0.0:
-            cap = g.lo[2] + (waterline + 1.5) * g.h
-            height[live & ~splash] = np.minimum(height[live & ~splash], cap)
-        index = -np.ones((ny, nx), np.int32)
-        ys, xs = np.nonzero(live)
-        verts = np.column_stack((g.lo[0] + (xs + 0.5) * g.h, g.lo[1] + (ys + 0.5) * g.h, height[ys, xs])).astype(np.float32)
-        index[ys, xs] = np.arange(len(verts), dtype=np.int32)
-        faces = []
-        for y in range(ny - 1):
-            for x in range(nx - 1):
-                ids = (index[y, x], index[y, x + 1], index[y + 1, x + 1], index[y + 1, x])
-                live_ids = [i for i in ids if i >= 0]
-                if len(live_ids) < 3:
-                    continue
-                corners = ((y, x), (y, x + 1), (y + 1, x + 1), (y + 1, x))
-                zs = [height[yy, xx] for (yy, xx), idx in zip(corners, ids) if idx >= 0]
-                if max(zs) - min(zs) > 3.5 * g.h:
-                    continue
-                if len(live_ids) == 4:
-                    faces.append(ids)
-                else:
-                    faces.append(tuple(live_ids))
-        if not faces:
+            grown = shore.copy()
+            grown[:, 1:] = np.maximum(grown[:, 1:], shore[:, :-1])
+            grown[:, :-1] = np.maximum(grown[:, :-1], shore[:, 1:])
+            grown[1:] = np.maximum(grown[1:], shore[:-1])
+            grown[:-1] = np.maximum(grown[:-1], shore[1:])
+            shore = grown
+        phi[solid & (np.arange(nz)[:, None, None] <= shore)] = 1.0
+        ground = g.lo[2] + (np.arange(nz) + 0.5) * g.h < 0.0
+        phi[ground] = 0.0
+        if not np.any(phi >= iso):
             if self.obj:
                 self.obj.hide_viewport = self.obj.hide_render = True
             return
+        sdf = np.ascontiguousarray(np.transpose(iso - phi, (2, 1, 0)).astype(np.float32))
+        sdf = np.pad(sdf, 1, mode="constant", constant_values=iso)
+        field = wp.array(sdf, dtype=wp.float32, device=solver.device)
+        lower = (float(g.lo[0] - 0.5 * g.h), float(g.lo[1] - 0.5 * g.h), float(g.lo[2] - 0.5 * g.h))
+        upper = (float(g.lo[0] + (g.vol[2] + 0.5) * g.h),
+                 float(g.lo[1] + (g.vol[1] + 0.5) * g.h),
+                 float(g.lo[2] + (g.vol[0] + 0.5) * g.h))
+        verts_d, indices_d = wp.geometry.IsoSurfaceNets.extract(field, 0.0, lower=lower, upper=upper)
+        verts = verts_d.numpy()
+        indices = indices_d.numpy()
+        if len(verts) == 0 or len(indices) < 3:
+            if self.obj:
+                self.obj.hide_viewport = self.obj.hide_render = True
+            return
+        faces = indices.reshape(-1, 3)
         if self.obj is None:
-            self.obj = mesh_object("Water surface", verts.tolist(), faces)
+            self.obj = mesh_object("Water surface", verts.tolist(), faces.tolist())
             self.obj.data.materials.append(self.mat)
             self.obj.hide_select = True
         else:
             mesh = self.obj.data
             mesh.clear_geometry()
-            mesh.from_pydata(verts.tolist(), [], faces)
+            mesh.from_pydata(verts.tolist(), [], faces.tolist())
             mesh.update()
         mesh = self.obj.data
         mesh.shade_smooth()

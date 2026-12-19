@@ -26,7 +26,7 @@ Keep one Blender process at a time. Do not upgrade Warp past 1.20.1.
 
 Water boxes get invisible Soil walls one cell outside the box, from the ground to the top of the grid. Those walls keep the pool in the nest. They are not drawn.
 
-The free surface is a height field of the nested water fraction. It shows the pool and the waterline. It does not show a 3D cavity under an overhang, and a violent splash can tear the sheet.
+The free surface is a Warp 1.20.1 Surface Nets mesh of `0.5 - phi`, padded by half a cell. Submerged solid cells next to the waterline are filled for the mesh only, and cells below the ground plane are left dry. The mesh is a closed water volume with outward normals.
 
 ## Metric import
 
@@ -57,7 +57,7 @@ Command: the launch line above.
 | `phi_max` | 1.099 |
 | Elapsed | 10.102 s wide, 10.159 s zoom |
 
-The pool stays inside the nest. The scan texture stays readable. Height-field holes remain around raised rubble, where water sits under an overhang.
+The pool stays inside the nest. The scan texture stays readable. The Surface Nets mesh meets the rubble without the old height-field ground-bleed holes. Elapsed on the confirming wide run was 10.132 s.
 
 ![Scan water, wide](docs/scan-water-wide.png)
 
@@ -131,7 +131,9 @@ The zoom shot used `--view-distance-scale 0.42`.
 
 ## Live move
 
-Dragging a body marks it dirty, re-voxelizes, and continues the solve. A scripted steel-cube move in 0.04 m steps from x = 0 to x = 0.28 m re-voxelized in 1450–1492 ms per step. After 16 frames water was 12.545345 m3, `|u|max` 1.741 m/s, `wet_zmax` 2.28 m. The free-surface sheet around the moved cube is still torn, so that shot is not a clean splash picture. Interactive mouse-drag was not re-timed in this write-up.
+Dragging a body marks it dirty, re-voxelizes, and continues the solve. A scripted steel-cube move in 0.04 m steps from x = 0 to x = 0.28 m re-voxelized in 1476–1544 ms per step. After 16 frames water was 12.545345 m3, `|u|max` 1.743 m/s, `wet_zmax` 2.28 m, `phi_max` 1.181. The Surface Nets splash around the cube stayed a continuous rim. The shot uses the default Blender layout. Interactive mouse-drag was not re-timed in this write-up.
+
+![Steel cube after a scripted drag](docs/drag-steel-splash.png)
 
 ## GTX 1060 6GB occupancy
 
@@ -167,7 +169,6 @@ Still open:
 - Backyard thermocouple and anemometer checks
 - NIST FDS comparison
 - Settled wood-cube float at Archimedes draft
-- Clean free-surface splash after a live drag
 - Water `phi_max` remaining above 1, and the small quench volume rise
 - Two-way water pressure from the lattice density; buoyancy on dynamic bodies is Archimedes
 

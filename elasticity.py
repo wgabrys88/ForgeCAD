@@ -160,7 +160,7 @@ class Structure:
         self.rhs.zero_()
         self.diag.zero_()
         wp.launch(assemble, (len(self.s.cells), 24), [self.s, temperature, self.reference, self.rhs, self.diag])
-        iterations, error, tolerance = linear.cg(self.A, self.rhs, self.x, M=self.M, tol=1e-6, atol=1e-9, maxiter=1500)
+        iterations, error, tolerance = linear.cg(self.A, self.rhs, self.x, M=self.M, tol=1e-6, atol=1e-9, maxiter=self.n)
         if not error <= tolerance:
             raise ArithmeticError(f"Elasticity failed to converge in {iterations} iterations, residual {error}")
         wp.launch(recover, len(self.s.cells), [self.s, self.x, vm])

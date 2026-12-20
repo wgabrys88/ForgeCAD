@@ -56,8 +56,17 @@ class Application:
         start = perf_counter()
         if self.phase == Phase.RUNNING or self.single:
             self.single = False
-            self.sim.step(np.array(self.ui.wind))
-            self.view.publish(self.ui)
+            try:
+                self.sim.step(np.array(self.ui.wind))
+                self.view.publish(self.ui)
+            except Exception as error:
+                self.phase = Phase.PAUSED
+                print(error, flush=True)
+                for window in bpy.context.window_manager.windows:
+                    for area in window.screen.areas:
+                        if area.type == "VIEW_3D":
+                            area.tag_redraw()
+                return None
             self.display = self.switches()
             if self.sim.frame == self.cfg.stop_at:
                 self.phase = Phase.FINISHED

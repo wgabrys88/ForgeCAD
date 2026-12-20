@@ -87,12 +87,7 @@ def quench(g: Geometry, b: Bodies, m: Matter, w: Water, step: wp.vec3i, dt: floa
     heat = wp.min(heat, wp.float64(w.units[i]) * quantum - w.energy[i])
     m.temperature[j] -= heat / wp.float64(cap)
     energy = w.energy[i] + heat
-    subcooling = wp.max(0.0, w.boil - liquid)
-    vapor_heat = wp.float64(0.0)
-    if surface > w.boil and surface > liquid:
-        vapor_heat = heat * wp.float64((surface - w.boil) / (surface - liquid))
-    ablation = vapor_heat / (quantum * wp.float64(1.0 + subcooling * w.cp / w.latent))
-    lost = wp.min(w.units[i], int(wp.floor(wp.max(ablation, energy / quantum))))
+    lost = wp.min(w.units[i], int(wp.floor(wp.max(energy, wp.float64(0.0)) / quantum)))
     w.energy[i] = energy - quantum * wp.float64(lost)
     w.units[i] -= lost
     w.evaporated[i] += wp.int64(lost)

@@ -76,7 +76,13 @@ class Part:
         else:
             mass, center, tensor = 0.0, x.mean(0), np.zeros((3, 3))
             a, b, c = (x - center)[faces].transpose(1, 0, 2)
-            if np.einsum("ij,ij->", a, np.cross(b, c)) < 0:
+            edges = {}
+            for tri in faces:
+                for k in range(3):
+                    edge = tuple(sorted((int(tri[k]), int(tri[(k + 1) % 3]))))
+                    edges[edge] = edges.get(edge, 0) + 1
+            closed = all(count == 2 for count in edges.values())
+            if closed and np.einsum("ij,ij->", a, np.cross(b, c)) < 0:
                 faces[:, [1, 2]] = faces[:, [2, 1]]
         obj.data.transform(Matrix.Translation(-Vector(center)))
         obj.location = center

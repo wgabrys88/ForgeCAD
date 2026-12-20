@@ -152,12 +152,13 @@ class Domain:
         H = cfg.h * stride
         span = float(max(hi - lo))
         margin = max(4 * H, span * cfg.padding)
-        base = lo - margin
+        count = np.ceil((hi - lo + 2.0 * margin) / H).astype(int)
+        base = 0.5 * (lo + hi) - 0.5 * count * H
         if cfg.ground is not None:
             base[2] = cfg.ground
             if hi[2] <= base[2]:
                 raise ValueError("Entire scene is below ground")
-        count = np.ceil((hi + margin - base) / H).astype(int)
+            count[2] = max(int(count[2]), int(np.ceil((hi[2] + margin - base[2]) / H)))
         grid = Grid(base, count * stride, cfg.h)
         levels = [Grid(base, count, H)]
         if cfg.refine:

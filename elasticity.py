@@ -96,14 +96,42 @@ def recover(s: System, x: wp.array(dtype=wp.float64), vm: wp.array(dtype=float))
 
 
 class Structure:
-    def __init__(self, material: Material, cells: np.ndarray, canvas: Canvas, face: str) -> None:
+    def __init__(self, material: Material, cells: np.ndarray, canvas: Canvas, face: str, pose: np.ndarray) -> None:
         grid = canvas.grid
         coords = np.array(np.unravel_index(cells, grid.shape)).T
         corners = np.array(list(product(range(2), repeat=3)))
         nodes, connectivity = np.unique((coords[:, None, :] + corners).reshape(-1, 3), axis=0, return_inverse=True)
         side = FACES.index(face)
-        axis = nodes[:, side // 2]
-        fixed = axis == (axis.max() if side % 2 else axis.min())
+        rest = (grid.lo + nodes * grid.h - pose[:3, 3]) @ pose[:3, :3]
+        axis = rest[:, side // 2]
+        support = axis.max() if side % 2 else axis.min()
+        fixed = np.abs(axis - support) < 0.5 * grid.h
+        parent = np.arange(len(nodes))
+
+        def root(i: int) -> int:
+            while parent[i] != i:
+                parent[i] = parent[parent[i]]
+                i = parent[i]
+            return i
+
+        lookup = {tuple(node): i for i, node in enumerate(nodes)}
+        for cell in coords:
+            ids = [lookup[tuple(cell + corner)] for corner in corners]
+            for a, b in zip(ids, ids[1:]):
+                parent[root(b)] = root(a)
+        groups = {}
+        for i in range(len(nodes)):
+            groups.setdefault(root(i), []).append(i)
+        for members in groups.values():
+            if not fixed[members].any():
+                pick = members[np.argmin(nodes[members, 2])]
+                fixed[pick] = True
+                if len(members) > 1:
+                    other = members[np.argmax(np.linalg.norm(nodes[members] - nodes[pick], axis=1))]
+                    fixed[other] = True
+                    third = members[np.argmax(np.abs(np.cross(nodes[other] - nodes[pick],
+                                                              nodes[members] - nodes[pick])).sum(1))]
+                    fixed[third] = True
         free = np.cumsum(~fixed) - 1
         dof = 3 * free[connectivity.ravel(), None] + np.arange(3)
         dof[fixed[connectivity.ravel()]] = -1
@@ -114,6 +142,8 @@ class Structure:
         s.cells = wp.array(cells, dtype=int)
         s.stiffness, s.load, s.stress = (wp.array(v, dtype=wp.float64) for v in (stiffness, load, stress))
         self.reference = K + material.reference_c
+        self.nodes = nodes
+        self.fixed = fixed
         self.x, self.rhs, self.diag, self.work = (wp.zeros(self.n, dtype=wp.float64) for _ in range(4))
         self.A, self.M = (linear.LinearOperator((self.n, self.n), wp.float64, self.x.device, fn)
                           for fn in (self.product, self.jacobi))
@@ -146,9 +176,41 @@ class Elasticity:
             name = part.obj.name
             if name in cfg.constraints:
                 cells = np.flatnonzero(owner == k)
-                self.structures.append(Structure(part.material, cells, canvas, cfg.constraints[name]))
+                self.structures.append(Structure(part.material, cells, canvas, cfg.constraints[name], part.pose))
+        self.pose = {p.obj.name: p.pose.copy() for p in canvas.parts if p.obj.name in cfg.constraints}
 
     def solve(self, canvas: Canvas) -> None:
         for body in self.structures:
             body.solve(canvas.state.temperature, self.vm)
         print(f"Peak von Mises {self.vm.numpy().max():.6g} Pa")
+
+    def displace(self, canvas: Canvas) -> None:
+        grid = canvas.grid
+        for body, part in zip(self.structures, [p for p in canvas.parts if p.obj.name in canvas.cfg.constraints]):
+            x = body.x.numpy()
+            shift = np.zeros((len(body.nodes), 3))
+            free = np.cumsum(~body.fixed) - 1
+            shift[~body.fixed] = x.reshape(-1, 3)
+            lookup = {tuple(node): shift[i] for i, node in enumerate(body.nodes)}
+            points = part.mesh.points.numpy()
+            rotation = part.pose[:3, :3]
+            origin = part.pose[:3, 3]
+            local = np.empty_like(points)
+            for i, p in enumerate(points):
+                node = (p - grid.lo) / grid.h
+                base = np.floor(node).astype(int)
+                frac = node - base
+                shift = np.zeros(3)
+                weight = 0.0
+                for corner in product(range(2), repeat=3):
+                    key = tuple(np.clip(base + corner, 0, grid.shape))
+                    if key in lookup:
+                        w = float(np.prod(np.where(np.array(corner) == 1, frac, 1.0 - frac)))
+                        shift += w * lookup[key]
+                        weight += w
+                if weight > 0.0:
+                    p = p + shift / weight
+                local[i] = rotation.T @ (p - origin)
+            mesh = part.obj.data
+            mesh.vertices.foreach_set("co", local.astype(np.float32).ravel())
+            mesh.update()

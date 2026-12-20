@@ -92,7 +92,7 @@ def quench(g: Geometry, b: Bodies, m: Matter, w: Water, dt: float) -> None:
             balance = wp.max(balance, (surface - w.boil) * cap)
         heat = wp.float64(wp.clamp(flux, wp.min(balance, 0.0), wp.max(balance, 0.0)))
         heat = wp.min(heat, wp.float64(w.units[i]) * quantum - w.energy[i])
-        m.temperature[j] -= heat / wp.float64(cap)
+        wp.atomic_add(m.temperature, j, -heat / wp.float64(cap))
         w.energy[i] += heat
         liquid = w.boil + float(w.energy[i]) / (w.cp * rho)
     lost = wp.min(w.units[i], int(wp.floor(wp.max(w.energy[i], wp.float64(0.0)) / quantum)))
@@ -101,4 +101,4 @@ def quench(g: Geometry, b: Bodies, m: Matter, w: Water, dt: float) -> None:
     w.evaporated[i] += wp.int64(lost)
     vapor = w.density * (float(lost) / float(UNITS))
     wp.atomic_add(m.gas, vapor_cell, wp.vec4(0.0, 0.0, 0.0, vapor))
-    wp.atomic_add(m.expansion, vapor_cell, vapor / w.steam / (g.box.h * g.box.h * g.box.h))
+    wp.atomic_add(m.expansion, vapor_cell, vapor / w.steam / dt)

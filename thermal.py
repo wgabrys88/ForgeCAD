@@ -59,9 +59,9 @@ def irradiance(g: Geometry, b: Bodies, src: Matter, water: wp.array(dtype=int), 
 
 
 @wp.func
-def release(src: Matter, i: int, ignition: float, dt: float) -> float:
+def release(src: Matter, i: int, ignition: float, dt: float, h: float) -> float:
     activity = wp.clamp((float(src.temperature[i]) - ignition) / 150.0, 0.0, 1.0)
-    return wp.min(src.fuel[i] / 6.0, activity * 0.18 * dt)
+    return wp.min(src.fuel[i] / 6.0, activity * 0.18 * dt * 0.025 / h)
 
 
 @wp.func
@@ -110,10 +110,10 @@ def exchange(g: Geometry, b: Bodies, a: Air, law: GasLaw, sources: Sources, wate
             contact = float(1.0)
             if solid and neighbor < 0:
                 contact = dry_fraction(water, j)
-                fuel -= release(src, i, prop[3], dt) * contact
+                fuel -= release(src, i, prop[3], dt, h) * contact
             elif not solid and neighbor >= 0:
                 contact = dry_fraction(water, i)
-                feed += release(src, j, b.thermal[neighbor][3], dt) * contact
+                feed += release(src, j, b.thermal[neighbor][3], dt, h) * contact
             elif not solid:
                 inward = -0.5 * wp.dot(wp.vec3(step), u + sample(a, q))
                 amount = wp.max(inward, 0.0) * dt / h

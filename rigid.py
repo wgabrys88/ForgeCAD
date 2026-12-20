@@ -43,6 +43,30 @@ def probes(x: wp.array(dtype=wp.vec3), triangles: wp.array(dtype=int), to_mesh: 
             points[i] = u
 
 
+@wp.kernel
+def deepest(hits: wp.array(dtype=wp.vec4), peak: wp.array(dtype=float)) -> None:
+    wp.atomic_max(peak, 0, hits[wp.tid()][3])
+
+
+@wp.kernel
+def deepest_normal(hits: wp.array(dtype=wp.vec4), peak: wp.array(dtype=float),
+                   normal: wp.array(dtype=wp.vec3), count: wp.array(dtype=int)) -> None:
+    hit = hits[wp.tid()]
+    if hit[3] == peak[0]:
+        wp.atomic_add(normal, 0, wp.vec3(hit[0], hit[1], hit[2]))
+        wp.atomic_add(count, 0, 1)
+
+
+@wp.kernel
+def patch(hits: wp.array(dtype=wp.vec4), points: wp.array(dtype=wp.vec3), peak: wp.array(dtype=float),
+          normal: wp.array(dtype=wp.vec3), point: wp.array(dtype=wp.vec3), count: wp.array(dtype=int)) -> None:
+    i = wp.tid()
+    hit = hits[i]
+    if hit[3] >= peak[0] * 0.9 and wp.dot(wp.vec3(hit[0], hit[1], hit[2]), normal[0]) > 0.98:
+        wp.atomic_add(point, 0, points[i])
+        wp.atomic_add(count, 0, 1)
+
+
 @dataclass(slots=True)
 class Contact:
     point: np.ndarray
@@ -105,9 +129,14 @@ class Dynamics:
         self.last = [np.array(p.obj.matrix_world) for p in self.parts]
         self.held: set[str] = set()
         if cfg.dynamic:
-            capacity = max(len(p.rest) + 4 * (len(p.mesh.indices) // 3) for p in self.parts)
+            capacity = max(len(p.rest) + 4 * (len(p.mesh.indices) // 3)
+                           for p in self.parts if p.obj.name in cfg.dynamic)
             self.hits = wp.empty(capacity, dtype=wp.vec4)
             self.points = wp.empty(capacity, dtype=wp.vec3)
+            self.peak = wp.zeros(1, dtype=float)
+            self.normal = wp.zeros(1, dtype=wp.vec3)
+            self.point = wp.zeros(1, dtype=wp.vec3)
+            self.count = wp.zeros(1, dtype=int)
 
     def boundary(self, k: int, free: set[str], dt: float) -> None:
         p, g = self.parts[k], self.grid
@@ -135,15 +164,23 @@ class Dynamics:
         reach = float(np.linalg.norm(np.ptp(b.extent, axis=0)) + self.grid.h)
         wp.launch(probes, n, [a.rest, a.mesh.indices, wp.mat44(*(back @ a.pose).ravel().tolist()), b.mesh.id,
                               reach, self.cfg.shell / 2, self.hits, self.points])
-        hits = self.hits[:n].numpy()
-        idx = hits[:, 3].argmax()
-        depth = hits[idx, 3]
+        self.peak.zero_()
+        wp.launch(deepest, n, [self.hits, self.peak])
+        depth = float(self.peak.numpy()[0])
         if depth <= 0:
             return None
-        normal = hits[idx, :3]
-        flat = (hits[:, 3] >= depth * 0.9) & (hits[:, :3] @ normal > 0.98)
-        point = self.points[:n].numpy()[flat].mean(0)
-        return Contact(a.pose[:3, :3] @ point + a.pose[:3, 3], back[:3, :3].T @ normal, float(depth))
+        self.normal.zero_()
+        self.count.zero_()
+        wp.launch(deepest_normal, n, [self.hits, self.peak, self.normal, self.count])
+        normal = self.normal.numpy()[0] / int(self.count.numpy()[0])
+        self.point.zero_()
+        self.count.zero_()
+        wp.launch(patch, n, [self.hits, self.points, self.peak, self.normal, self.point, self.count])
+        count = int(self.count.numpy()[0])
+        if count == 0:
+            return None
+        point = self.point.numpy()[0] / count
+        return Contact(a.pose[:3, :3] @ point + a.pose[:3, 3], back[:3, :3].T @ normal, depth)
 
     def collisions(self, free: set[str], dt: float) -> None:
         for _ in range(self.cfg.contact["iterations"]):
@@ -157,7 +194,8 @@ class Dynamics:
                     low, high = b.extent
                     if np.any(np.maximum(lo, low) > np.minimum(hi, high) + self.cfg.shell):
                         continue
-                    ab, ba = self.penetration(a, j), self.penetration(b, i)
+                    ab = self.penetration(a, j) if a.obj.name in free else None
+                    ba = self.penetration(b, i) if b.obj.name in free else None
                     if ab and (not ba or ab.depth >= ba.depth):
                         resolve(a, b, ab, free, self.cfg, dt)
                     elif ba:
@@ -199,14 +237,15 @@ class Dynamics:
             steps = 1
             for i, p in enumerate(self.parts):
                 if p.obj.name in free:
-                    p.velocity += impulses[i] / p.mass
-                    p.spin += inverse(p) @ moments[i]
-                    speed = np.linalg.norm(p.velocity) + np.linalg.norm(p.spin) * np.linalg.norm(np.ptp(p.bounds, axis=0))
+                    speed = np.linalg.norm(p.velocity + impulses[i] / p.mass) + np.linalg.norm(
+                        p.spin + inverse(p) @ moments[i]) * np.linalg.norm(np.ptp(p.bounds, axis=0))
                     steps = max(steps, math.ceil((speed + G / FPS) * 3 / (FPS * self.grid.h)))
             dt = 1 / (steps * FPS)
             for _ in range(steps):
-                for p in self.parts:
+                for i, p in enumerate(self.parts):
                     if p.obj.name in free:
+                        p.velocity += impulses[i] / (p.mass * steps)
+                        p.spin += inverse(p) @ moments[i] / steps
                         p.velocity[2] -= G * dt
                         rotate(p, dt)
                 self.collisions(free, dt)

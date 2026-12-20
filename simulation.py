@@ -12,7 +12,7 @@ from elasticity import Elasticity
 from lattice import Wind
 from liquid import Liquid
 from rigid import Dynamics
-from settings import FPS, G, Kind, Options
+from settings import CFL, FPS, G, Kind, Options
 from voxel import Canvas
 
 
@@ -53,6 +53,10 @@ class Simulation:
         wet = bool(scene.pools) or any(r.kind == Kind.WATER for r in cfg.regions)
         self.pool = Liquid(cfg, scene, c) if wet else None
         self.fill = self.pool.w.units if wet else wp.empty(0, dtype=int)
+        if wet:
+            self.wind.air.water = self.pool.w.units
+            self.wind.air.current = self.pool.velocity
+            self.wind.refresh(c)
         self.bad = wp.zeros(1, dtype=int)
         for module in ([thermal, boiling, liquid] if wet else [thermal]):
             wp.load_module(module=module, device="cuda:0")
@@ -68,7 +72,7 @@ class Simulation:
         for p in self.canvas.parts:
             radius = np.linalg.norm(np.ptp(p.bounds, axis=0))
             peak = max(peak, np.linalg.norm(p.velocity) + radius * np.linalg.norm(p.spin))
-        return 2 * math.ceil(peak / (0.18 * FPS * self.cfg.h * self.stride))
+        return 2 * math.ceil(peak / (CFL * FPS * self.cfg.h * self.stride))
 
     def pair(self) -> None:
         c = self.canvas
@@ -89,8 +93,9 @@ class Simulation:
         if self.canvas.update():
             self.wind.refresh(self.canvas)
             if self.pool:
-                self.pool.move(self.canvas.geo)
-            if self.fea:
+                self.pool.move(self.canvas)
+            if self.fea and any(not np.array_equal(p.pose, self.fea.pose[p.obj.name])
+                                for p in self.canvas.parts if p.obj.name in self.cfg.constraints):
                 self.fea = Elasticity(self.cfg, self.canvas)
 
     def step(self, wind: np.ndarray) -> None:
@@ -122,6 +127,7 @@ class Simulation:
             self.geometry()
         if self.fea:
             self.fea.solve(c)
+            self.fea.displace(c)
         if self.pool:
             self.pool.balance()
         self.frame += 1

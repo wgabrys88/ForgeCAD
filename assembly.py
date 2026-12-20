@@ -7,7 +7,7 @@ import warp as wp
 from mathutils import Matrix, Vector
 
 from domain import Domain, Sources
-from settings import K, Kind, Material, Options, Region, numbers
+from settings import K, Kind, Material, Options, Region, log, numbers
 
 
 def link(name: str, data: bpy.types.ID) -> bpy.types.Object:
@@ -171,7 +171,7 @@ class Assembly:
             else:
                 names.add(name)
                 parts.append(Part.create(obj, cfg.materials[key], t, name in cfg.dynamic))
-                print(f"{name} {key} {t - K:g} C")
+                log.info("%s %s %g C", name, key, t - K)
         if missing := (cfg.dynamic | cfg.parts.keys() | cfg.constraints.keys()) - names - {p.obj.name for p in pools}:
             raise ValueError(f"Unknown bodies {missing}, available {names}")
         if (cfg.dynamic | cfg.constraints.keys()) - names:

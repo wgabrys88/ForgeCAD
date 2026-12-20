@@ -4,7 +4,7 @@ import numpy as np
 import warp as wp
 import warp.optim.linear as linear
 
-from settings import FACES, K, Material, Options
+from settings import FACES, K, Material, Options, log
 from voxel import Canvas
 
 
@@ -164,7 +164,7 @@ class Structure:
         if not error <= tolerance:
             raise ArithmeticError(f"Elasticity failed to converge in {iterations} iterations, residual {error}")
         wp.launch(recover, len(self.s.cells), [self.s, self.x, vm])
-        print(f"Q1 J-PCG {iterations} iterations, residual {error:.3g}")
+        log.info("Q1 J-PCG %s iterations, residual %.3g", iterations, error)
 
 
 class Elasticity:
@@ -182,7 +182,7 @@ class Elasticity:
     def solve(self, canvas: Canvas) -> None:
         for body in self.structures:
             body.solve(canvas.state.temperature, self.vm)
-        print(f"Peak von Mises {self.vm.numpy().max():.6g} Pa")
+        log.info("Peak von Mises %.6g Pa", self.vm.numpy().max())
 
     def displace(self, canvas: Canvas) -> None:
         grid = canvas.grid

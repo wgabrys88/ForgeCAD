@@ -5,7 +5,7 @@ import warp as wp
 
 from assembly import Assembly, Part
 from domain import Bodies, Geometry, Matter, coord, geometry, index, inside, locate, matter, position
-from settings import K, Kind, Options
+from settings import K, Kind, Options, log
 
 
 @wp.kernel
@@ -152,5 +152,5 @@ class Canvas:
         self.state, self.scratch = self.scratch, self.state
         self.pose, self.extent = poses, extents
         wp.synchronize_device()
-        print(f"Voxelization and material transport {1000 * (perf_counter() - start):.2f} ms")
+        log.info("Voxelization and material transport %.2f ms", 1000 * (perf_counter() - start))
         return True

@@ -4,7 +4,7 @@ from itertools import product
 import numpy as np
 import warp as wp
 
-from settings import Options
+from settings import Options, log
 
 UNITS = 1073741824
 DIRECTIONS = tuple(wp.vec3i(*(sign if a == axis else 0 for a in range(3)))
@@ -165,7 +165,7 @@ class Domain:
             pad = max(2 * H, margin * 0.4)
             a, b = levels[0].region(lo - pad, hi + pad)
             levels.append(Grid(base + a * H, 2 * (b - a), cfg.h))
-        print(f"Domain {grid.lo} to {grid.hi} m, field {grid.shape}, air {[g.shape for g in levels]}")
+        log.info("Domain %s to %s m, field %s, air %s", grid.lo, grid.hi, grid.shape, [g.shape for g in levels])
         return cls(grid, levels, bounds)
 
 

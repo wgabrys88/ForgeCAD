@@ -1,5 +1,6 @@
 import argparse
 import json
+import logging
 import math
 import sys
 from dataclasses import dataclass
@@ -15,6 +16,22 @@ K = 273.15
 G = 9.81
 CFL = 0.18
 FACES = ("x-", "x+", "y-", "y+", "z-", "z+")
+LOG = True
+log = logging.getLogger("ForgeCAD")
+
+
+def start_logging() -> None:
+    if not LOG:
+        logging.disable(logging.CRITICAL)
+        return
+    logging.disable(logging.NOTSET)
+    if log.handlers:
+        return
+    handler = logging.StreamHandler()
+    handler.setFormatter(logging.Formatter("%(asctime)s %(message)s", "%H:%M:%S"))
+    log.addHandler(handler)
+    log.setLevel(logging.INFO)
+    log.propagate = False
 
 
 class Kind(StrEnum):

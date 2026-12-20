@@ -18,7 +18,7 @@ wp.init()
 wp.set_device("cuda:0")
 
 from assembly import Assembly
-from settings import FPS, Options, options
+from settings import FPS, Options, log, options, start_logging
 from simulation import Simulation
 from viewport import Viewport
 
@@ -61,20 +61,20 @@ class Application:
                 self.view.publish(self.ui)
             except Exception as error:
                 self.phase = Phase.PAUSED
-                print(error, flush=True)
+                log.error("%s", error)
                 for window in bpy.context.window_manager.windows:
                     for area in window.screen.areas:
                         if area.type == "VIEW_3D":
                             area.tag_redraw()
-                return None
-            self.display = self.switches()
-            if self.sim.frame == self.cfg.stop_at:
-                self.phase = Phase.FINISHED
-                if self.cfg.shot:
-                    self.view.shot(self.cfg.shot)
-                if self.cfg.quit and not bpy.app.background:
-                    bpy.ops.wm.quit_blender()
-                    return None
+            else:
+                self.display = self.switches()
+                if self.sim.frame == self.cfg.stop_at:
+                    self.phase = Phase.FINISHED
+                    if self.cfg.shot:
+                        self.view.shot(self.cfg.shot)
+                    if self.cfg.quit and not bpy.app.background:
+                        bpy.ops.wm.quit_blender()
+                        return None
         elif self.display != self.switches():
             self.display = self.switches()
             self.view.publish(self.ui)
@@ -128,7 +128,8 @@ def main() -> None:
     for cls in (Controls, Playback, LivePanel):
         bpy.utils.register_class(cls)
     bpy.types.Scene.forgecad = bpy.props.PointerProperty(type=Controls)
-    print(f"ForgeCAD using {wp.get_device('cuda:0').name} at {FPS} FPS")
+    start_logging()
+    log.info("ForgeCAD using %s at %s FPS", wp.get_device("cuda:0").name, FPS)
     APP = Application(cfg)
     if bpy.app.background:
         while APP.phase == Phase.RUNNING:

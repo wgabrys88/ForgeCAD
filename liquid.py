@@ -6,7 +6,7 @@ from assembly import Assembly
 from boiling import Water, fraction, quench, water_fields
 from domain import Bodies, CORNERS, DIRECTIONS, Geometry, UNITS, coord, index, inside, locate, position, react, wall
 from lattice import Air, sample
-from settings import G, Kind, Options
+from settings import G, Kind, Options, log
 from voxel import Canvas
 
 STENCIL = tuple(wp.vec3i(x, y, z) for x in (-1, 0, 1) for y in (-1, 0, 1) for z in (-1, 0, 1)
@@ -903,5 +903,6 @@ class Liquid:
         if drift or cells.min() < 0 or cells.max() > UNITS:
             raise ArithmeticError(f"VOF drift {drift}, range {cells.min()} to {cells.max()}")
         scale = self.grid.h ** 3 / UNITS
-        print(f"Liquid {liquid * scale:.9g} m3, steam {vapor * scale * self.w.density:.9g} kg, "
-              f"phi [{cells.min() / UNITS:g}, {cells.max() / UNITS:g}], relative drift {drift:g}")
+        log.info("Liquid %.9g m3, steam %.9g kg, phi [%g, %g], relative drift %g",
+                 liquid * scale, vapor * scale * self.w.density,
+                 cells.min() / UNITS, cells.max() / UNITS, drift)

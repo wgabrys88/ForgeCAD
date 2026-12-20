@@ -12,7 +12,7 @@ from elasticity import Elasticity
 from lattice import Wind
 from liquid import Liquid
 from rigid import Dynamics
-from settings import CFL, FPS, G, Kind, Options
+from settings import CFL, FPS, G, Kind, Options, log
 from voxel import Canvas
 
 
@@ -131,4 +131,4 @@ class Simulation:
         if self.pool:
             self.pool.balance()
         self.frame += 1
-        print(f"Frame {self.frame} at {self.frame / FPS:.6f} s, {self.steps * self.stride} fine steps", flush=True)
+        log.info("Frame %s at %.6f s, %s fine steps", self.frame, self.frame / FPS, self.steps * self.stride)

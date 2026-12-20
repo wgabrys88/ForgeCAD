@@ -50,25 +50,33 @@ def transfer(w: Water, src: int, dst: int, limit: int) -> None:
 
 
 @wp.kernel
-def displace(g: Geometry, w: Water, axis: int, step: wp.vec3i) -> None:
-    line = wp.vec3i(g.box.n[0], g.box.n[1], g.box.n[2])
-    line[axis] = 1
-    p = coord(wp.tid(), line)
-    for k in range(g.box.n[axis]):
-        p[axis] = k
-        i = index(p, g.box.n)
+def displace(g: Geometry, w: Water) -> None:
+    if wp.tid() != 0:
+        return
+    limit = wp.max(g.box.n[0], wp.max(g.box.n[1], g.box.n[2]))
+    for i in range(g.box.n[0] * g.box.n[1] * g.box.n[2]):
         if g.owner[i] < 0 or w.units[i] == 0:
             continue
-        q = p + step
-        while inside(q, g.box.n):
-            j = index(q, g.box.n)
-            if g.owner[j] < 0:
-                transfer(w, i, j, w.units[i])
+        p = coord(i, g.box.n)
+        for r in range(1, limit):
+            for dx in range(-r, r + 1):
+                for dy in range(-r, r + 1):
+                    for dz in range(-r, r + 1):
+                        if wp.max(wp.abs(dx), wp.max(wp.abs(dy), wp.abs(dz))) != r:
+                            continue
+                        q = p + wp.vec3i(dx, dy, dz)
+                        if inside(q, g.box.n):
+                            j = index(q, g.box.n)
+                            if g.owner[j] < 0 and w.units[j] < UNITS:
+                                transfer(w, i, j, w.units[i])
+                                if w.units[i] == 0:
+                                    break
+                    if w.units[i] == 0:
+                        break
                 if w.units[i] == 0:
                     break
-            elif g.owner[j] != g.owner[i]:
+            if w.units[i] == 0:
                 break
-            q += step
 
 
 @wp.kernel
@@ -151,8 +159,7 @@ def surface_theta(w: Water, i: int) -> float:
 
 
 @wp.kernel
-def predict(g: Geometry, b: Bodies, a: Air, w: Water, dt: float, velocity: wp.array(dtype=wp.vec3),
-            faces: wp.array(dtype=wp.vec3)) -> None:
+def predict(g: Geometry, b: Bodies, a: Air, w: Water, dt: float, velocity: wp.array(dtype=wp.vec3)) -> None:
     i = wp.tid()
     p = coord(i, g.box.n)
     v = advect(g, velocity, p, dt)
@@ -167,6 +174,14 @@ def predict(g: Geometry, b: Bodies, a: Air, w: Water, dt: float, velocity: wp.ar
                     exposure = wp.max(exposure, 1.0 - fraction(w, cell))
         wind = sample(a, p) - v
         v += wind * (exposure * w.drag * a.density / w.density * wp.length(wind) * dt / g.box.h)
+    velocity[i] = v
+
+
+@wp.kernel
+def mac_faces(g: Geometry, b: Bodies, w: Water, velocity: wp.array(dtype=wp.vec3),
+              faces: wp.array(dtype=wp.vec3)) -> None:
+    i = wp.tid()
+    p = coord(i, g.box.n)
     out = wp.vec3(0.0)
     for axis in range(3):
         step = wp.static(DIRECTIONS[2 * axis + 1])
@@ -177,8 +192,17 @@ def predict(g: Geometry, b: Bodies, a: Air, w: Water, dt: float, velocity: wp.ar
             if body >= 0:
                 x = position(g.box, p) + wp.vec3(step) * (0.5 * g.box.h)
                 out[axis] = wall(b, body, x)[axis]
-            elif w.units[i] > 0 or w.units[j] > 0:
-                out[axis] = v[axis]
+            else:
+                wet_i = wet_liquid(g, w, i)
+                wet_j = wet_liquid(g, w, j)
+                if wet_i and wet_j:
+                    out[axis] = 0.5 * (velocity[i][axis] + velocity[j][axis])
+                elif wet_i:
+                    out[axis] = velocity[i][axis]
+                elif wet_j:
+                    out[axis] = velocity[j][axis]
+                elif w.units[i] > 0 or w.units[j] > 0:
+                    out[axis] = 0.5 * (velocity[i][axis] + velocity[j][axis])
     faces[i] = out
 
 
@@ -274,7 +298,41 @@ def project(g: Geometry, b: Bodies, w: Water, dt: float, faces: wp.array(dtype=w
                         theta = surface_theta(w, i)
                         pj = -(1.0 - theta) / theta * pressure[i]
                     result[k // 2] -= (pj - pressure[i]) * dt / (w.density * h)
+        faces[i] = result
     velocity[i] = result
+
+
+@wp.kernel
+def collocate(g: Geometry, b: Bodies, w: Water, faces: wp.array(dtype=wp.vec3),
+              velocity: wp.array(dtype=wp.vec3)) -> None:
+    i = wp.tid()
+    if g.owner[i] >= 0:
+        velocity[i] = wp.vec3(0.0)
+        return
+    p = coord(i, g.box.n)
+    h = g.box.h
+    v = wp.vec3(0.0)
+    for axis in range(3):
+        plus = faces[i][axis]
+        minus = plus
+        q = p - wp.static(DIRECTIONS[2 * axis + 1])
+        if inside(q, g.box.n):
+            j = index(q, g.box.n)
+            if g.owner[j] >= 0:
+                x = position(g.box, q) + wp.vec3(wp.static(DIRECTIONS[2 * axis + 1])) * (0.5 * h)
+                minus = wall(b, g.owner[j], x)[axis]
+            else:
+                minus = faces[j][axis]
+        v[axis] = 0.5 * (minus + plus)
+    if w.units[i] == 0:
+        wet_neighbor = int(0)
+        for k in range(6):
+            nq = p + wp.static(DIRECTIONS[k])
+            if inside(nq, g.box.n) and w.units[index(nq, g.box.n)] > 0:
+                wet_neighbor = 1
+        if wet_neighbor == 0:
+            v = wp.vec3(0.0)
+    velocity[i] = v
 
 
 @wp.kernel
@@ -364,10 +422,7 @@ class Liquid:
         wp.launch(pressure_combine, self.grid.size, [x, y, z, alpha, beta, self.diag, 1])
 
     def move(self, geo: Geometry) -> None:
-        for k in (5, 0, 1, 2, 3, 4):
-            axis = k // 2
-            count = self.grid.size // int(self.grid.shape[axis])
-            wp.launch(displace, count, [geo, self.w, axis, DIRECTIONS[k]])
+        wp.launch(displace, 1, [geo, self.w])
         for _ in range(int(self.grid.shape.max())):
             if not np.any(self.w.units.numpy()[geo.owner.numpy() >= 0]):
                 break
@@ -378,12 +433,14 @@ class Liquid:
     def advance(self, c: Canvas, air: Air, dt: float) -> None:
         n, g, w = self.grid.size, c.geo, self.w
         self.canvas_geo = g
-        wp.launch(predict, n, [g, c.bodies, air, w, dt, self.velocity, self.faces])
+        wp.launch(predict, n, [g, c.bodies, air, w, dt, self.velocity])
+        wp.launch(mac_faces, n, [g, c.bodies, w, self.velocity, self.faces])
         wp.launch(pressure_rhs, n, [g, w, dt, self.faces, self.rhs, self.diag])
         linear.cg(self.A, self.rhs, self.unknown, M=self.M, tol=1e-5, atol=1e-4,
-                  maxiter=self.iterations, check_every=0)
+                  maxiter=self.iterations, check_every=0, use_graph=False)
         wp.launch(pressure_store, n, [self.unknown, self.pressure, w, g])
         wp.launch(project, n, [g, c.bodies, w, dt, self.faces, self.pressure, self.velocity])
+        wp.launch(collocate, n, [g, c.bodies, w, self.faces, self.velocity])
         wp.launch(extend, n, [g, w, self.velocity])
         for k in range(6):
             side = k if self.parity == 0 else 5 - k

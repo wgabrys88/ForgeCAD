@@ -1,8 +1,8 @@
 import numpy as np
 import warp as wp
 
-from domain import Bodies, Box, CORNERS, Geometry, Grid, Matter, Sources, coord, index, inside, pack, position, react, vector, wall
-from settings import G, Options
+from domain import Bodies, Box, CORNERS, Geometry, Grid, Matter, Sources, UNITS, coord, index, inside, pack, position, react, vector, wall
+from settings import CFL, G, Options
 from voxel import Canvas
 
 AXES = tuple(wp.vec3i(*e) for e in ((1, 0, 0), (0, 1, 0), (0, 0, 1), (1, 1, 0), (1, -1, 0),
@@ -31,6 +31,21 @@ class Air:
     ambient: float
     density: float
     viscosity: float
+    water: wp.array(dtype=int)
+    current: wp.array(dtype=wp.vec3)
+
+
+@wp.func
+def wet(a: Air, g: Geometry, site: wp.vec3i, stride: int) -> bool:
+    if a.water.shape[0] == 0:
+        return False
+    for x in range(stride):
+        for y in range(stride):
+            for z in range(stride):
+                q = site + wp.vec3i(x, y, z)
+                if inside(q, g.box.n) and a.water[index(q, g.box.n)] > UNITS // 2:
+                    return True
+    return False
 
 
 @wp.func
@@ -81,13 +96,15 @@ def seed(l: Level, p: wp.vec3i, v: wp.vec4) -> None:
 
 
 @wp.kernel
-def initialize(l: Level, g: Geometry, old: wp.array(dtype=int), wind: wp.vec3, first: int) -> None:
+def initialize(l: Level, a: Air, g: Geometry, old: wp.array(dtype=int), first: int) -> None:
     p = coord(wp.tid(), l.box.n)
     i = index(l.offset + p * l.stride, g.box.n)
     if first != 0 or old[i] != g.owner[i]:
-        velocity = wind / l.speed
+        velocity = a.wind / l.speed
         if g.owner[i] >= 0:
             velocity = wp.vec3(0.0)
+        elif wet(a, g, l.offset + p * l.stride, l.stride):
+            velocity = a.current[i] / l.speed
         seed(l, p, pack(velocity, 0.0))
 
 
@@ -114,12 +131,16 @@ def incoming(l: Level, a: Air, g: Geometry, b: Bodies, history: wp.array(dtype=w
                 closed = closed | (a.walls & (2 << (2 * j)))
         if closed == 0:
             u = vector(l.flow[index(p, l.box.n)])
-            if wp.dot(a.wind, normal) < 0.0 or wp.dot(u, normal) < 0.0:
+            if wp.dot(a.wind, normal) < 0.0:
                 u = a.wind / l.speed
+            speed = wp.length(u)
+            if speed > CFL:
+                u = u * (CFL / speed)
             value = equilibrium(-e, w, pack(u, 0.0))
     else:
         j2 = index(other, g.box.n)
         body = g.owner[j2]
+        obstacle = wet(a, g, other, l.stride)
         if body >= 0:
             dist = g.distance[index(site, g.box.n)]
             fraction = wp.clamp(dist / (dist - g.distance[j2]), 0.001, 1.0)
@@ -140,6 +161,10 @@ def incoming(l: Level, a: Air, g: Geometry, b: Bodies, history: wp.array(dtype=w
             if nested != 0 or l.stride == 1 or not inside(site - a.inner.offset, a.inner.box.n):
                 h = l.box.h
                 react(b, body, hit, e * ((value + f0) * a.density * h * h * h * l.speed))
+        elif obstacle:
+            reverse = decode(l.f[slot(l, p, axis, k, 1 - side)])
+            motion = wp.dot(a.current[j2], e) / l.speed
+            value = 0.5 * (value + reverse) - 6.0 * w * motion
         elif not inside(next_cell, l.box.n):
             parent = wp.vec3i(other[0] // 2, other[1] // 2, other[2] // 2)
             if inside(parent, a.outer.box.n):
@@ -158,8 +183,18 @@ def links(l: Level, a: Air, g: Geometry, b: Bodies, history: wp.array(dtype=wp.v
     i = index(site, g.box.n)
     if g.owner[i] >= 0:
         return
-    if g.distance[i] > 1.42 * l.box.h and inside(p - wp.vec3i(1), l.box.n - wp.vec3i(2)):
+    if wet(a, g, site, l.stride):
         return
+    if g.distance[i] > 1.42 * l.box.h and inside(p - wp.vec3i(1), l.box.n - wp.vec3i(2)):
+        near_water = int(0)
+        if a.water.shape[0] > 0:
+            for k in range(9):
+                axis = wp.static(AXES[k])
+                for side in range(2):
+                    if wet(a, g, site + axis * (1 - 2 * side) * l.stride, l.stride):
+                        near_water = 1
+        if near_water == 0:
+            return
     for k in range(9):
         for side in range(2):
             incoming(l, a, g, b, history, p, wp.static(AXES[k]), k, side, wp.static(WEIGHTS[k]), blend, nested)
@@ -171,6 +206,10 @@ def collide(l: Level, a: Air, g: Geometry, m: Matter, sources: Sources) -> None:
     p = coord(i, l.box.n)
     j = index(l.offset + p * l.stride, g.box.n)
     if g.owner[j] >= 0:
+        return
+    site = l.offset + p * l.stride
+    if wet(a, g, site, l.stride):
+        seed(l, p, pack(a.current[j] / l.speed, 0.0))
         return
     pop = Populations()
     pop[0] = decode(l.f[i])
@@ -200,20 +239,20 @@ def collide(l: Level, a: Air, g: Geometry, m: Matter, sources: Sources) -> None:
             u = vector(jet) / l.speed
         if wp.dot(vector(port), vector(port)) > 0.0:
             dr = 3.0 * port[3] / (a.density * l.speed * l.speed)
-            u -= vector(port) * (dr / 3.0)
         u /= 1.0 + dt * (drag[0] + drag[1] * wp.length(u) * l.speed)
     v = pack(u, dr)
     l.flow[i] = v
     tau = 0.5 + 3.0 * a.viscosity * dt / (l.box.h * l.box.h)
-    norm = float(0.0)
+    pi = wp.mat33(0.0)
     pop[0] -= equilibrium(wp.vec3(0.0), 1.0 / 3.0, prior)
     for k in range(9):
         direction = wp.vec3(wp.static(AXES[k]))
         for side in range(2):
             q = 2 * k + 1 + side
-            pop[q] -= equilibrium(direction * float(1 - 2 * side), wp.static(WEIGHTS[k]), prior)
-            norm += pop[q] * pop[q]
-    tau = 0.5 * (tau + wp.sqrt(tau * tau + 1.8 * wp.sqrt(norm)))
+            e = direction * float(1 - 2 * side)
+            pop[q] -= equilibrium(e, wp.static(WEIGHTS[k]), prior)
+            pi += wp.outer(e, e) * pop[q]
+    tau = 0.5 * (tau + wp.sqrt(tau * tau + 1.8 * wp.sqrt(wp.ddot(pi, pi))))
     relax = 1.0 - 1.0 / tau
     l.f[i] = encode(equilibrium(wp.vec3(0.0), 1.0 / 3.0, v) + relax * pop[0])
     for k in range(9):
@@ -256,6 +295,8 @@ class Wind:
         a.outer, a.inner = self.levels[0], self.levels[-1]
         a.wind, a.walls = wp.vec3(*cfg.wind.tolist()), cfg.walls
         a.ambient, a.density, a.viscosity = cfg.ambient, cfg.air["density"], cfg.air["viscosity"]
+        a.water = wp.empty(0, dtype=int)
+        a.current = wp.zeros(1, dtype=wp.vec3)
         self.history = wp.empty_like(a.outer.flow)
         self.cover = levels[-1].shape // 2
         self.refresh(canvas, True)
@@ -270,7 +311,7 @@ class Wind:
 
     def refresh(self, canvas: Canvas, first: bool = False) -> None:
         for l in self.levels:
-            wp.launch(initialize, len(l.flow), [l, canvas.geo, canvas.previous, self.air.wind, int(first)])
+            wp.launch(initialize, len(l.flow), [l, self.air, canvas.geo, canvas.previous, int(first)])
 
     def step(self, canvas: Canvas, sources: Sources, sub: int) -> None:
         if sub == 0 and len(self.levels) == 2:

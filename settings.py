@@ -13,6 +13,7 @@ HERE = Path(__file__).resolve().parent
 FPS = 24
 K = 273.15
 G = 9.81
+CFL = 0.18
 FACES = ("x-", "x+", "y-", "y+", "z-", "z+")
 
 

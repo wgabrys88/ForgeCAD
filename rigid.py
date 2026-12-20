@@ -34,8 +34,6 @@ def probes(x: wp.array(dtype=wp.vec3), triangles: wp.array(dtype=int), to_mesh: 
         closest = wp.mesh_eval_position(target, query.face, query.u, query.v)
         offset = p - closest
         sign = query.sign
-        if skin > 0.0:
-            sign = 1.0
         depth = skin - sign * wp.length(offset)
         if depth > 0.0:
             n = wp.normalize(offset) * sign

@@ -1,12 +1,10 @@
 *
 !/.gitignore
-!/README.md
 !/forgecad.py
 !/physics.py
 !/scene.py
 !/view.py
 !/world.json
-!/docs/
-!/docs/*.png
-!/docs/showcase.gif
-!/docs/showcase-phase3.gif
+!/next/
+!/next/*.py
+!/next/world.json

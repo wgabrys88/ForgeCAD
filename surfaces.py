@@ -1,6 +1,7 @@
 import bpy
 import numpy as np
 import warp as wp
+import warp.geometry
 
 from assembly import Part, link
 from domain import DIRECTIONS, Geometry, UNITS, coord, index, inside, locate
@@ -149,12 +150,10 @@ class WaterSurface:
         self.field = wp.empty(tuple((pool.grid.shape + 2).tolist()), dtype=float)
 
     def publish(self, geo: Geometry) -> None:
-        import warp.fem
-
         g = self.pool.grid
         wp.launch(signed_field, self.field.shape, [geo, self.pool.w.units, self.field])
-        vertices, indices = wp.fem.IsoSurfaceNets.extract(self.field, 0.0, lower=tuple(g.lo - 0.5 * g.h),
-                                                         upper=tuple(g.hi + 0.5 * g.h))
+        vertices, indices = wp.geometry.IsoSurfaceNets.extract(self.field, 0.0, lower=tuple(g.lo - 0.5 * g.h),
+                                                              upper=tuple(g.hi + 0.5 * g.h))
         v, f = vertices.numpy(), indices.numpy().reshape(-1, 3)
         self.mesh.clear_geometry()
         if len(f):

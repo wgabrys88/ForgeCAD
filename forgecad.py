@@ -5,15 +5,14 @@ from pathlib import Path
 from time import perf_counter
 
 HERE = Path(__file__).resolve().parent
-ROOT = HERE.parent
-sys.path[:0] = [str(HERE), str(ROOT / ".warp")]
+sys.path[:0] = [str(HERE), str(HERE / ".warp")]
 sys.path.append(site.getusersitepackages())
 
 import bpy
 import numpy as np
 import warp as wp
 
-wp.config.kernel_cache_dir = str(ROOT / ".warp-cache")
+wp.config.kernel_cache_dir = str(HERE / ".warp-cache")
 wp.config.enable_backward = False
 wp.init()
 wp.set_device("cuda:0")

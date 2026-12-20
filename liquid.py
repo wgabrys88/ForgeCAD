@@ -92,18 +92,32 @@ def untrap(g: Geometry, w: Water) -> None:
         transfer(w, i, best, w.units[i])
 
 
-@wp.kernel
 def hydrostatic(g: Geometry, w: Water, pressure: wp.array(dtype=float)) -> None:
-    x, y = wp.tid()
-    depth = float(0.0)
-    for k in range(g.box.n[2]):
-        i = index(wp.vec3i(x, y, g.box.n[2] - 1 - k), g.box.n)
-        if w.units[i] > 0:
-            layer = fraction(w, i) * g.box.h
-            pressure[i] = w.density * G * (depth + 0.5 * layer)
-            depth += layer
-        elif g.owner[i] < 0:
-            depth = 0.0
+    shape = tuple(int(v) for v in g.box.n)
+    units = w.units.numpy().reshape(shape)
+    owner = g.owner.numpy().reshape(shape)
+    wet = units > UNITS // 2
+    surface = np.full(shape[:2], -1, np.int32)
+    for z in range(shape[2]):
+        open_above = np.ones(shape[:2], bool) if z + 1 == shape[2] else ~wet[:, :, z + 1] & (owner[:, :, z + 1] < 0)
+        surface[wet[:, :, z] & open_above] = z
+    covered = np.any(wet, axis=2) & (surface < 0)
+    while covered.any():
+        near = surface.copy()
+        near[1:] = np.maximum(near[1:], surface[:-1])
+        near[:-1] = np.maximum(near[:-1], surface[1:])
+        near[:, 1:] = np.maximum(near[:, 1:], surface[:, :-1])
+        near[:, :-1] = np.maximum(near[:, :-1], surface[:, 1:])
+        surface[covered] = near[covered]
+        covered = np.any(wet, axis=2) & (surface < 0)
+    field = np.zeros(shape, np.float32)
+    z = np.arange(shape[2])
+    phi = units / UNITS
+    theta = np.maximum(phi - 0.5, 0.001) / np.maximum(phi, 0.001)
+    top = np.take_along_axis(theta, np.clip(surface, 0, shape[2] - 1)[:, :, None], axis=2)
+    depth = (surface[:, :, None] - z) * g.box.h + top * g.box.h
+    field[wet] = (w.density * G * depth)[wet]
+    pressure.assign(field.ravel())
 
 
 @wp.func
@@ -126,14 +140,24 @@ def advect(g: Geometry, velocity: wp.array(dtype=wp.vec3), p: wp.vec3i, dt: floa
     return result
 
 
+@wp.func
+def wet_liquid(g: Geometry, w: Water, i: int) -> bool:
+    return g.owner[i] < 0 and w.units[i] > UNITS // 2
+
+
+@wp.func
+def surface_theta(w: Water, i: int) -> float:
+    return wp.max(fraction(w, i) - 0.5, 0.001) / wp.max(fraction(w, i), 0.001)
+
+
 @wp.kernel
 def predict(g: Geometry, b: Bodies, a: Air, w: Water, dt: float, velocity: wp.array(dtype=wp.vec3),
             faces: wp.array(dtype=wp.vec3)) -> None:
     i = wp.tid()
     p = coord(i, g.box.n)
     v = advect(g, velocity, p, dt)
-    v[2] -= G * dt
-    if w.units[i] > 0:
+    if wet_liquid(g, w, i):
+        v[2] -= G * dt
         exposure = 1.0 - fraction(w, i)
         for k in range(6):
             neighbor = p + wp.static(DIRECTIONS[k])
@@ -158,11 +182,6 @@ def predict(g: Geometry, b: Bodies, a: Air, w: Water, dt: float, velocity: wp.ar
     faces[i] = out
 
 
-@wp.func
-def wet_liquid(g: Geometry, w: Water, i: int) -> bool:
-    return g.owner[i] < 0 and w.units[i] > 0
-
-
 @wp.kernel
 def pressure_rhs(g: Geometry, w: Water, dt: float, faces: wp.array(dtype=wp.vec3),
                  rhs: wp.array(dtype=wp.float64), diagonal: wp.array(dtype=wp.float64)) -> None:
@@ -179,12 +198,13 @@ def pressure_rhs(g: Geometry, w: Water, dt: float, faces: wp.array(dtype=wp.vec3
         q = p + step
         if inside(q, g.box.n):
             j = index(q, g.box.n)
-            if g.owner[j] < 0:
-                degree += 1.0
             face = faces[i] if k % 2 == 1 else faces[j]
             div += wp.dot(wp.vec3(step), face)
-        else:
-            degree += 1.0
+            if g.owner[j] < 0:
+                if wet_liquid(g, w, j):
+                    degree += 1.0
+                else:
+                    degree += 1.0 / surface_theta(w, i)
     if degree > 0.0:
         rhs[i] = wp.float64(-w.density * g.box.h * div / dt)
         diagonal[i] = wp.float64(degree)
@@ -204,12 +224,10 @@ def pressure_multiply(g: Geometry, w: Water, x: wp.array(dtype=wp.float64),
         if inside(q, g.box.n):
             j = index(q, g.box.n)
             if g.owner[j] < 0:
-                if w.units[j] > 0:
+                if wet_liquid(g, w, j):
                     total += x[i] - x[j]
                 else:
-                    total += x[i]
-        else:
-            total += x[i]
+                    total += x[i] / wp.float64(surface_theta(w, i))
     result[i] = total
 
 
@@ -251,8 +269,31 @@ def project(g: Geometry, b: Bodies, w: Water, dt: float, faces: wp.array(dtype=w
                     stress = wp.max(0.0, pressure[i] - normal[2] * 0.5 * h * w.density * G)
                     react(b, body, point, normal * (stress * h * h * dt * fraction(w, i)))
                 elif body < 0 and k % 2 == 1:
-                    result[k // 2] -= (pressure[j] - pressure[i]) * dt / (w.density * h)
+                    pj = pressure[j]
+                    if not wet_liquid(g, w, j):
+                        theta = surface_theta(w, i)
+                        pj = -(1.0 - theta) / theta * pressure[i]
+                    result[k // 2] -= (pj - pressure[i]) * dt / (w.density * h)
     velocity[i] = result
+
+
+@wp.kernel
+def extend(g: Geometry, w: Water, velocity: wp.array(dtype=wp.vec3)) -> None:
+    i = wp.tid()
+    if g.owner[i] >= 0 or w.units[i] == 0 or wet_liquid(g, w, i):
+        return
+    p = coord(i, g.box.n)
+    total = wp.vec3(0.0)
+    weight = float(0.0)
+    for k in range(6):
+        q = p + wp.static(DIRECTIONS[k])
+        if inside(q, g.box.n):
+            j = index(q, g.box.n)
+            if wet_liquid(g, w, j):
+                total += velocity[j]
+                weight += 1.0
+    if weight > 0.0:
+        velocity[i] = total / weight
 
 
 @wp.kernel
@@ -311,7 +352,8 @@ class Liquid:
         self.initial = int(w.units.numpy().sum(dtype=np.int64))
         if self.initial == 0:
             raise ValueError("No liquid cells resolved outside solids")
-        wp.launch(hydrostatic, tuple(g.shape[:2].tolist()), [canvas.geo, w, self.pressure])
+        hydrostatic(canvas.geo, w, self.pressure)
+        self.unknown.assign(self.pressure.numpy().astype(np.float64))
         self.balance()
 
     def multiply(self, x: wp.array, y: wp.array, z: wp.array, alpha: float, beta: float) -> None:
@@ -342,12 +384,12 @@ class Liquid:
                   maxiter=self.iterations, check_every=0)
         wp.launch(pressure_store, n, [self.unknown, self.pressure, w, g])
         wp.launch(project, n, [g, c.bodies, w, dt, self.faces, self.pressure, self.velocity])
+        wp.launch(extend, n, [g, w, self.velocity])
         for k in range(6):
             side = k if self.parity == 0 else 5 - k
             wp.launch(sweep, n, [g, w, self.velocity, side // 2, side % 2, dt])
         self.parity ^= 1
-        for direction in DIRECTIONS:
-            wp.launch(quench, n, [g, c.bodies, c.state, w, direction, dt])
+        wp.launch(quench, n, [g, c.bodies, c.state, w, dt])
 
     def balance(self) -> None:
         cells = self.w.units.numpy()

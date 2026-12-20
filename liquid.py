@@ -1,5 +1,6 @@
 import numpy as np
 import warp as wp
+import warp.optim.linear as linear
 
 from assembly import Assembly
 from boiling import Water, fraction, quench, water_fields
@@ -7,6 +8,9 @@ from domain import Bodies, CORNERS, DIRECTIONS, Geometry, UNITS, coord, index, i
 from lattice import Air, sample
 from settings import G, Kind, Options
 from voxel import Canvas
+
+STENCIL = tuple(wp.vec3i(x, y, z) for x in (-1, 0, 1) for y in (-1, 0, 1) for z in (-1, 0, 1)
+                if x or y or z)
 
 
 @wp.kernel
@@ -65,6 +69,27 @@ def displace(g: Geometry, w: Water, axis: int, step: wp.vec3i) -> None:
             elif g.owner[j] != g.owner[i]:
                 break
             q += step
+
+
+@wp.kernel
+def untrap(g: Geometry, w: Water) -> None:
+    i = wp.tid()
+    if g.owner[i] < 0 or w.units[i] == 0:
+        return
+    p = coord(i, g.box.n)
+    best = i
+    best_room = int(0)
+    for k in range(26):
+        q = p + wp.static(STENCIL[k])
+        if inside(q, g.box.n):
+            j = index(q, g.box.n)
+            if g.owner[j] < 0:
+                room = UNITS - w.units[j]
+                if room > best_room:
+                    best_room = room
+                    best = j
+    if best != i:
+        transfer(w, i, best, w.units[i])
 
 
 @wp.kernel
@@ -133,15 +158,20 @@ def predict(g: Geometry, b: Bodies, a: Air, w: Water, dt: float, velocity: wp.ar
     faces[i] = out
 
 
+@wp.func
+def wet_liquid(g: Geometry, w: Water, i: int) -> bool:
+    return g.owner[i] < 0 and w.units[i] > 0
+
+
 @wp.kernel
-def poisson(g: Geometry, w: Water, dt: float, faces: wp.array(dtype=wp.vec3), src: wp.array(dtype=float),
-            dst: wp.array(dtype=float)) -> None:
+def pressure_rhs(g: Geometry, w: Water, dt: float, faces: wp.array(dtype=wp.vec3),
+                 rhs: wp.array(dtype=wp.float64), diagonal: wp.array(dtype=wp.float64)) -> None:
     i = wp.tid()
-    dst[i] = 0.0
-    if w.units[i] == 0:
+    rhs[i] = wp.float64(0.0)
+    diagonal[i] = wp.float64(1.0)
+    if not wet_liquid(g, w, i):
         return
     p = coord(i, g.box.n)
-    total = float(0.0)
     div = float(0.0)
     degree = float(0.0)
     for k in range(6):
@@ -151,13 +181,54 @@ def poisson(g: Geometry, w: Water, dt: float, faces: wp.array(dtype=wp.vec3), sr
             j = index(q, g.box.n)
             if g.owner[j] < 0:
                 degree += 1.0
-                if w.units[j] > 0:
-                    total += src[j]
             face = faces[i] if k % 2 == 1 else faces[j]
             div += wp.dot(wp.vec3(step), face)
+        else:
+            degree += 1.0
     if degree > 0.0:
-        pressure = (total - w.density * g.box.h * div / dt) / degree
-        dst[i] = wp.lerp(src[i], wp.max(0.0, pressure), 0.8)
+        rhs[i] = wp.float64(-w.density * g.box.h * div / dt)
+        diagonal[i] = wp.float64(degree)
+
+
+@wp.kernel
+def pressure_multiply(g: Geometry, w: Water, x: wp.array(dtype=wp.float64),
+                      result: wp.array(dtype=wp.float64)) -> None:
+    i = wp.tid()
+    if not wet_liquid(g, w, i):
+        result[i] = x[i]
+        return
+    p = coord(i, g.box.n)
+    total = wp.float64(0.0)
+    for k in range(6):
+        q = p + wp.static(DIRECTIONS[k])
+        if inside(q, g.box.n):
+            j = index(q, g.box.n)
+            if g.owner[j] < 0:
+                if w.units[j] > 0:
+                    total += x[i] - x[j]
+                else:
+                    total += x[i]
+        else:
+            total += x[i]
+    result[i] = total
+
+
+@wp.kernel
+def pressure_combine(x: wp.array(dtype=wp.float64), y: wp.array(dtype=wp.float64), z: wp.array(dtype=wp.float64),
+                     alpha: wp.float64, beta: wp.float64, diagonal: wp.array(dtype=wp.float64), scale: int) -> None:
+    i = wp.tid()
+    v = alpha * x[i]
+    if scale != 0:
+        v /= diagonal[i]
+    if beta != wp.float64(0.0):
+        v += beta * y[i]
+    z[i] = v
+
+
+@wp.kernel
+def pressure_store(src: wp.array(dtype=wp.float64), dst: wp.array(dtype=float), w: Water, g: Geometry) -> None:
+    i = wp.tid()
+    dst[i] = float(src[i]) if wet_liquid(g, w, i) else 0.0
 
 
 @wp.kernel
@@ -201,16 +272,38 @@ def sweep(g: Geometry, w: Water, velocity: wp.array(dtype=wp.vec3), axis: int, p
     src = i if v >= 0.0 else j
     dst = j if v >= 0.0 else i
     courant = wp.min(1.0, wp.abs(v) * dt / g.box.h)
-    transfer(w, src, dst, int(courant * float(w.units[src])))
+    phi = fraction(w, src)
+    left = float(0.0)
+    right = float(0.0)
+    ps = coord(src, g.box.n)
+    back = ps
+    back[axis] -= 1
+    fwd = ps
+    fwd[axis] += 1
+    if inside(back, g.box.n):
+        left = fraction(w, index(back, g.box.n))
+    if inside(fwd, g.box.n):
+        right = fraction(w, index(fwd, g.box.n))
+    slab0 = 0.0 if left >= right else 1.0 - phi
+    slab1 = slab0 + phi
+    out0 = 1.0 - courant if v >= 0.0 else 0.0
+    out1 = 1.0 if v >= 0.0 else courant
+    flux = wp.max(0.0, wp.min(slab1, out1) - wp.max(slab0, out0))
+    transfer(w, src, dst, int(flux * float(UNITS)))
 
 
 class Liquid:
     def __init__(self, cfg: Options, scene: Assembly, canvas: Canvas) -> None:
         self.grid = g = canvas.grid
+        self.canvas_geo = canvas.geo
         self.iterations = cfg.liquid["pressure_iterations"]
         self.w = w = water_fields(cfg, g.size)
         self.velocity, self.faces = (wp.zeros(g.size, dtype=wp.vec3) for _ in range(2))
-        self.pressure, self.work = (wp.zeros(g.size, dtype=float) for _ in range(2))
+        self.pressure = wp.zeros(g.size, dtype=float)
+        self.unknown, self.rhs, self.diag, self.product = (
+            wp.zeros(g.size, dtype=wp.float64) for _ in range(4))
+        self.A = linear.LinearOperator((g.size, g.size), wp.float64, self.unknown.device, self.multiply)
+        self.M = linear.LinearOperator((g.size, g.size), wp.float64, self.unknown.device, self.jacobi)
         self.parity = 0
         boxes = [(s.center - s.radius, s.center + s.radius, 0, cfg.ambient) for s in cfg.regions if s.kind == Kind.WATER]
         for lo, hi, mesh, t in boxes + [(*p.extent, p.mesh.id, p.temperature) for p in scene.pools]:
@@ -221,20 +314,33 @@ class Liquid:
         wp.launch(hydrostatic, tuple(g.shape[:2].tolist()), [canvas.geo, w, self.pressure])
         self.balance()
 
+    def multiply(self, x: wp.array, y: wp.array, z: wp.array, alpha: float, beta: float) -> None:
+        wp.launch(pressure_multiply, self.grid.size, [self.canvas_geo, self.w, x, self.product])
+        wp.launch(pressure_combine, self.grid.size, [self.product, y, z, alpha, beta, self.diag, 0])
+
+    def jacobi(self, x: wp.array, y: wp.array, z: wp.array, alpha: float, beta: float) -> None:
+        wp.launch(pressure_combine, self.grid.size, [x, y, z, alpha, beta, self.diag, 1])
+
     def move(self, geo: Geometry) -> None:
         for k in (5, 0, 1, 2, 3, 4):
             axis = k // 2
             count = self.grid.size // int(self.grid.shape[axis])
             wp.launch(displace, count, [geo, self.w, axis, DIRECTIONS[k]])
+        for _ in range(int(self.grid.shape.max())):
+            if not np.any(self.w.units.numpy()[geo.owner.numpy() >= 0]):
+                break
+            wp.launch(untrap, self.grid.size, [geo, self.w])
         if np.any(self.w.units.numpy()[geo.owner.numpy() >= 0]):
-            raise ValueError("Movement trapped liquid without free capacity along a grid axis")
+            raise ValueError("Movement trapped liquid without free capacity in the 26-cell neighborhood")
 
     def advance(self, c: Canvas, air: Air, dt: float) -> None:
         n, g, w = self.grid.size, c.geo, self.w
+        self.canvas_geo = g
         wp.launch(predict, n, [g, c.bodies, air, w, dt, self.velocity, self.faces])
-        for _ in range(self.iterations):
-            wp.launch(poisson, n, [g, w, dt, self.faces, self.pressure, self.work])
-            self.pressure, self.work = self.work, self.pressure
+        wp.launch(pressure_rhs, n, [g, w, dt, self.faces, self.rhs, self.diag])
+        linear.cg(self.A, self.rhs, self.unknown, M=self.M, tol=1e-5, atol=1e-4,
+                  maxiter=self.iterations, check_every=0)
+        wp.launch(pressure_store, n, [self.unknown, self.pressure, w, g])
         wp.launch(project, n, [g, c.bodies, w, dt, self.faces, self.pressure, self.velocity])
         for k in range(6):
             side = k if self.parity == 0 else 5 - k

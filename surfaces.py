@@ -4,7 +4,7 @@ import warp as wp
 import warp.geometry
 
 from assembly import Part, link
-from domain import DIRECTIONS, Geometry, UNITS, coord, index, inside, locate
+from domain import Geometry, UNITS, coord, index, inside, locate
 from elasticity import Elasticity
 from liquid import Liquid
 from settings import Options
@@ -123,14 +123,8 @@ def signed_field(g: Geometry, water: wp.array(dtype=int), field: wp.array3d(dtyp
     value = float(0.5)
     if inside(p, g.box.n):
         cell = index(p, g.box.n)
-        value -= float(water[cell]) / float(UNITS)
-        if g.owner[cell] >= 0:
-            wet = float(0.0)
-            for side in range(6):
-                q = p + wp.static(DIRECTIONS[side])
-                if inside(q, g.box.n):
-                    wet = wp.max(wet, float(water[index(q, g.box.n)]) / float(UNITS))
-            value -= wet
+        if g.owner[cell] < 0:
+            value -= float(water[cell]) / float(UNITS)
     field[i, j, k] = value
 
 
